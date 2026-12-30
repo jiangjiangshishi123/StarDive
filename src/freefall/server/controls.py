@@ -415,6 +415,11 @@ def resolve(request, table, chosen=None):
         matched = tuple(c for c in pool if chosen.same(c))
         return Proposal(request, matched, len(matched) == 1)
     exact = [c for c in items if not request.target or norm(c.name) == request.target]
+    if request.side and exact and literal_items:
+        # A literal title may compete on position only if it also qualifies for
+        # the requested role. Keep literal-only fallbacks and undirected ambiguity.
+        eligible = {c.n for c in items}
+        literal_items = [c for c in literal_items if c.n in eligible]
     if literal_items:
         for c in literal_items:
             if norm(c.name) == request.raw_target and not any(c.n == x.n and c.uid == x.uid for x in exact):
