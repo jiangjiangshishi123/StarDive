@@ -140,8 +140,15 @@ struct OverlayRootView: View {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
             if let aura = model.mainCursorAura {
-                MainCursorAuraView(aura: aura, origin: origin, time: pose.time)
-                    .allowsHitTesting(false)
+                let auraLocal = local(aura.point)
+                let auraOnThisScreen = displays.isEmpty
+                    ? screen.insetBy(dx: -48, dy: -48).contains(auraLocal)
+                    : (OverlayPlacement.owner(of: aura.point, among: displays) == global
+                        || screen.insetBy(dx: -48, dy: -48).contains(auraLocal))
+                if auraOnThisScreen {
+                    MainCursorAuraView(aura: aura, origin: origin, safeRect: safe, time: pose.time)
+                        .allowsHitTesting(false)
+                }
             }
             if model.showsPointer && screen.insetBy(dx: -30, dy: -30).contains(tip) {
                 Group {
@@ -196,6 +203,7 @@ struct OverlayRootView: View {
 struct MainCursorAuraView: View {
     let aura: BuddyModel.MainCursorAura
     let origin: CGPoint
+    let safeRect: CGRect
     let time: Double
 
     private func local(_ p: CGPoint) -> CGPoint {
@@ -256,6 +264,12 @@ struct MainCursorAuraView: View {
                 }
             }
             if !aura.label.isEmpty {
+                let estWidth = min(220, max(64, CGFloat(aura.label.count) * 11 + 20))
+                let labelPos = BuddyModel.MainCursorAuraLayout.labelCenter(
+                    for: p,
+                    in: safeRect,
+                    labelSize: CGSize(width: estWidth, height: 24)
+                )
                 Text(aura.label)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.white)
@@ -265,7 +279,7 @@ struct MainCursorAuraView: View {
                         RoundedRectangle(cornerRadius: 7)
                             .fill(aura.state == .asking ? Color.orange.opacity(0.92) : Color.black.opacity(0.76))
                     )
-                    .position(x: p.x + 76, y: p.y - 20)
+                    .position(x: labelPos.x, y: labelPos.y)
             }
         }
         .allowsHitTesting(false)

@@ -12,6 +12,7 @@ from freefall.stardive.agent_os.conversation import (
     IngestResult,
 )
 from freefall.stardive.agent_os.memory_scope import (
+    AgentOSConsolidationScheduler,
     DeepSeekMemoryConsolidator,
     MemoryScopeManager,
 )
@@ -41,6 +42,7 @@ from freefall.stardive.agent_os.takeover_resume import (
 )
 
 __all__ = [
+    "AgentOSConsolidationScheduler",
     "AgentOSStore",
     "ArtifactRecord",
     "ContextViewBuilder",

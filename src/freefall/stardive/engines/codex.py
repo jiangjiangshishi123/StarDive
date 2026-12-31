@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
+import shlex
 import time
 import uuid
 from pathlib import Path
@@ -98,6 +100,85 @@ def build_codex_slow_brain_argv(
     return argv
 
 
+_IGNORED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", ".codex", "__pycache__", ".venv", "node_modules"})
+
+_CODEX_DELIVERABLE_RE = re.compile(
+    r"(?:(?:做|写|生成|制作|整理|导出|输出|修改|重构|开发|编写).{0,24}?"
+    r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|脚本|代码|程序|网页|html|markdown|报告文件))|"
+    r"(?:(?:用|交给|让)\s*codex\b)|"
+    r"(?:把第\s*[0-9一二三四五六七八九十百]+\s*页.{0,12}?(?:改|调整|精简|重写|删|加))",
+    re.I,
+)
+_CODEX_UI_ONLY_RE = re.compile(
+    r"^(?:打开|关闭|退出|切换|切到|点一下|点击|双击|按一下|滚动|截图|放大|缩小|返回)\s*\S{1,16}$",
+    re.I,
+)
+
+
+def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = False) -> bool:
+    """Return True when a request should delegate to the Codex slow-brain deliverable engine.
+
+    Pure desktop navigation clicks remain on the fast brain, and pure-text Q&A remains on longform.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or _CODEX_UI_ONLY_RE.match(cleaned):
+        return False
+    if _CODEX_DELIVERABLE_RE.search(cleaned):
+        return True
+    if has_matter_file_artifact and re.search(r"(?:改一下|修改|更新|重做|导出|加一页|删一页|润色文件)", cleaned):
+        return True
+    return False
+
+
+def _normalize_command_text(raw_command: Any, raw_params: dict[str, Any] | None = None) -> str:
+    """Normalize string or argv-list command payloads so destructive shell regexes cannot be bypassed."""
+    parts: list[str] = []
+    for candidate in (
+        raw_command,
+        (raw_params or {}).get("argv"),
+        (raw_params or {}).get("parsedCmd"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            parts.append(candidate.strip())
+        elif isinstance(candidate, (list, tuple)):
+            tokens = [str(x) for x in candidate if x is not None and str(x) != ""]
+            if tokens:
+                parts.append(shlex.join(tokens))
+                # Also join raw space-separated form so wrapped `["sh", "-c", "rm -rf /"]` matches directly.
+                parts.append(" ".join(tokens))
+    return "\n".join(dict.fromkeys(parts)).strip()
+
+
+def _snapshot_workdir(workdir: Path) -> dict[Path, tuple[int, int]]:
+    snap: dict[Path, tuple[int, int]] = {}
+    if not workdir.exists():
+        return snap
+    for p in workdir.rglob("*"):
+        if any(part in _IGNORED_WORKSPACE_DIRS for part in p.relative_to(workdir).parts):
+            continue
+        if p.is_file() and not p.is_symlink():
+            try:
+                st = p.stat()
+                snap[p.resolve()] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+    return snap
+
+
+def _extract_file_change_paths(item: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    if isinstance(item.get("path"), str) and item["path"].strip():
+        paths.append(item["path"].strip())
+    changes = item.get("changes")
+    if isinstance(changes, list):
+        for ch in changes:
+            if isinstance(ch, dict):
+                cp = ch.get("path") or ch.get("file") or ch.get("filePath")
+                if isinstance(cp, str) and cp.strip():
+                    paths.append(cp.strip())
+    return paths
+
+
 class CodexSlowBrainEngine(SlowBrainEngine):
     """Hosts Codex `app-server` under StarDive authority.
 
@@ -119,6 +200,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         tool_gate: ObservedDesktopToolGate | None = None,
         safety_gate: SafetyGate | None = None,
         effort: str = "low",
+        turn_timeout_s: float = 600.0,
     ) -> None:
         self.coord = coordinator
         self.store = coordinator.store
@@ -126,6 +208,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         self.safety_gate = safety_gate or SafetyGate(risk_profile="payment_only")
         self.tool_gate = tool_gate or ObservedDesktopToolGate(coordinator, safety_gate=self.safety_gate)
         self.effort = effort
+        self.turn_timeout_s = max(1.0, float(turn_timeout_s))
         self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
         # task_id -> (client, thread_id, turn_id, run_id)
 
@@ -181,13 +264,13 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
     async def _default_approval(self, req: EngineApprovalRequest) -> EngineApprovalDecision:
         """Apply StarDive's `payment_only` policy by default to engine command/file approvals."""
-        cmd_text = (req.command or req.reason or "").strip()
+        cmd_text = _normalize_command_text(req.command, req.raw_params) or (req.reason or "").strip()
         if req.method == "item/commandExecution/requestApproval" and cmd_text:
             from freefall.commands import Command
 
             v = self.safety_gate.rule_check(Command("type", {"text": cmd_text}, raw=cmd_text))
             if v is not None and v.action == "deny":
-                return EngineApprovalDecision(approved=False, reason=v.reason)
+                return EngineApprovalDecision(approved=False, reason=f"denied:{v.reason}")
             pay = self.safety_gate.payment_floor(Command("type", {"text": cmd_text}, raw=cmd_text))
             if pay:
                 return EngineApprovalDecision(approved=False, reason=f"payment_confirm_required:{pay}")
@@ -258,6 +341,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         progress_callback: ProgressCallback | None,
     ) -> EngineTaskResult:
         workdir.mkdir(parents=True, exist_ok=True)
+        pre_turn_files = _snapshot_workdir(workdir)
         run_id = task.run_id or f"run-{uuid.uuid4().hex[:10]}"
         snapshot_epoch = view.privacy_epoch
         transcript: list[dict[str, Any]] = []
@@ -320,69 +404,114 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             delivered_files: list[dict[str, Any]] = []
             turn_status = "completed"
             evidence_state = EvidenceState.VERIFIED
+            denied_in_turn = False
 
-            while True:
-                msg = await q.get()
-                if msg is None:
-                    turn_status = "interrupted"
-                    evidence_state = EvidenceState.UNKNOWN
-                    break
-                method = str(msg.get("method") or "")
-                p = msg.get("params") or {}
-                transcript.append({"ts": time.time(), "method": method})
+            try:
+                async with asyncio.timeout(self.turn_timeout_s):
+                    while True:
+                        msg = await q.get()
+                        if msg is None:
+                            turn_status = "interrupted"
+                            evidence_state = EvidenceState.UNKNOWN
+                            break
+                        method = str(msg.get("method") or "")
+                        p = msg.get("params") or {}
+                        transcript.append({"ts": time.time(), "method": method})
 
-                if "id" in msg:
-                    req = EngineApprovalRequest(
-                        method=method,
-                        command=str(p.get("command") or ""),
-                        reason=str(p.get("reason") or ""),
-                        raw_params=dict(p),
-                    )
-                    decision = (
-                        await approval_callback(req)
-                        if approval_callback is not None
-                        else await self._default_approval(req)
-                    )
-                    transcript.append(
-                        {"ts": time.time(), "event": "approval", "method": method, "approved": decision.approved, "reason": decision.reason}
-                    )
-                    if decision.approved:
-                        await client.reply(msg, decision.response_payload or {"decision": "accept"})
-                    else:
-                        await client.reply(msg, {"decision": "decline"})
-                        if "payment" in decision.reason or "denied" in decision.reason:
-                            evidence_state = EvidenceState.DENIED
-                    continue
+                        if "id" in msg:
+                            cmd_norm = _normalize_command_text(p.get("command"), dict(p))
+                            req = EngineApprovalRequest(
+                                method=method,
+                                command=cmd_norm,
+                                reason=str(p.get("reason") or ""),
+                                raw_params=dict(p),
+                            )
+                            decision = (
+                                await approval_callback(req)
+                                if approval_callback is not None
+                                else await self._default_approval(req)
+                            )
+                            transcript.append(
+                                {
+                                    "ts": time.time(),
+                                    "event": "approval",
+                                    "method": method,
+                                    "approved": decision.approved,
+                                    "reason": decision.reason,
+                                }
+                            )
+                            if decision.approved:
+                                await client.reply(msg, decision.response_payload or {"decision": "accept"})
+                            else:
+                                await client.reply(msg, {"decision": "decline"})
+                                denied_in_turn = True
+                                evidence_state = EvidenceState.DENIED
+                            continue
 
-                if method == "item/completed":
-                    item = p.get("item") or {}
-                    itype = str(item.get("type") or "")
-                    if itype == "agentMessage" and item.get("text"):
-                        messages.append(str(item["text"]))
-                    elif itype == "artifactDelivered" and item.get("path"):
-                        delivered_files.append(dict(item))
-                    if progress_callback is not None:
-                        cb_res = progress_callback({"task_id": task.task_id, "method": method, "item_type": itype})
-                        if inspect.isawaitable(cb_res):
-                            await cb_res
+                        if method == "item/completed":
+                            item = p.get("item") or {}
+                            itype = str(item.get("type") or "")
+                            if itype == "agentMessage" and item.get("text"):
+                                messages.append(str(item["text"]))
+                            elif itype == "artifactDelivered" and item.get("path"):
+                                delivered_files.append(dict(item))
+                            elif itype == "fileChange":
+                                for changed_path in _extract_file_change_paths(item):
+                                    delivered_files.append({"path": changed_path})
+                            if progress_callback is not None:
+                                cb_res = progress_callback({"task_id": task.task_id, "method": method, "item_type": itype})
+                                if inspect.isawaitable(cb_res):
+                                    await cb_res
 
-                if method == "turn/completed":
-                    turn_obj = p.get("turn") or {}
-                    raw_status = str(turn_obj.get("status") or "completed")
-                    if raw_status in ("interrupted", "cancelled"):
-                        turn_status = "interrupted"
-                        evidence_state = EvidenceState.NOT_EXECUTED
-                    elif raw_status == "failed":
-                        turn_status = "failed"
-                        evidence_state = EvidenceState.UNKNOWN
-                    break
+                        if method == "turn/completed":
+                            turn_obj = p.get("turn") or {}
+                            raw_status = str(turn_obj.get("status") or "completed")
+                            if raw_status in ("interrupted", "cancelled"):
+                                turn_status = "interrupted"
+                                evidence_state = EvidenceState.DENIED if denied_in_turn else EvidenceState.NOT_EXECUTED
+                            elif raw_status == "failed":
+                                turn_status = "failed"
+                                evidence_state = EvidenceState.DENIED if denied_in_turn else EvidenceState.UNKNOWN
+                            elif denied_in_turn:
+                                evidence_state = EvidenceState.DENIED
+                            break
+            except TimeoutError:
+                turn_status = "timeout"
+                evidence_state = EvidenceState.UNKNOWN
+                transcript.append({"ts": time.time(), "event": "turn_timeout", "timeout_s": self.turn_timeout_s})
+                try:
+                    await self.interrupt_task(task)
+                except Exception as exc:
+                    _log.debug("codex_timeout_interrupt_err err=%s", type(exc).__name__)
+
+            # Also discover real workspace file creations/updates produced by Codex even without explicit artifact items.
+            seen_paths: set[Path] = set()
+            for df in delivered_files:
+                fp = Path(str(df["path"]))
+                if not fp.is_absolute():
+                    fp = (workdir / fp).resolve()
+                else:
+                    fp = fp.resolve()
+                seen_paths.add(fp)
+            if turn_status == "completed":
+                post_turn_files = _snapshot_workdir(workdir)
+                for fpath, meta in sorted(post_turn_files.items()):
+                    if fpath not in seen_paths and pre_turn_files.get(fpath) != meta:
+                        delivered_files.append({"path": str(fpath)})
+                        seen_paths.add(fpath)
 
             registered: list[ArtifactRecord] = []
+            registered_paths: set[Path] = set()
             for df in delivered_files:
                 fpath = Path(str(df["path"]))
                 if not fpath.is_absolute():
                     fpath = (workdir / fpath).resolve()
+                else:
+                    fpath = fpath.resolve()
+                if fpath in registered_paths:
+                    continue
                 if fpath.exists() and fpath.is_file():
+                    registered_paths.add(fpath)
                     art = self.coord.register_artifact(
                         artifact_id=df.get("artifact_id"),
                         matter_id=task.matter_id,

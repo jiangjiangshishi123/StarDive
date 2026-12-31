@@ -796,3 +796,249 @@ def test_case12_manual_edit_evidence_grades_and_longform_no_screen(tmp_path: Pat
     assert out == "纯文字总结结果"
     assert seen_images == []
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# Case 13: P1 regressions (plain rules.md edits, task-rule forget, payment_only
+#          BACKS_OUT + unlabeled payment context, Codex list argv + fileChange + timeout)
+# ---------------------------------------------------------------------------
+
+
+def test_case13_store_plain_markdown_import_and_task_rule_forget(tmp_path: Path):
+    md_root = tmp_path / "md"
+    store = AgentOSStore(db_path=tmp_path / "os.sqlite", markdown_dir=md_root)
+    matter = store.upsert_matter(matter_id="M-plain", title="星辰客户")
+    assert matter is not None
+
+    # Task-scoped rule belonging to a task of this matter must also be removed on forget_matter.
+    store.upsert_task(TaskRecord(task_id="T-orphan", matter_id=matter.matter_id, goal="做方案", status="running"))
+    store.upsert_rule(
+        scope_kind=RuleScope.TASK,
+        scope_id="T-orphan",
+        rule_key="deadline",
+        value="今晚 8 点前交稿",
+    )
+    assert len(store.list_rules(scope_kind=RuleScope.TASK, scope_id="T-orphan")) == 1
+
+    # User manually appends a plain Markdown bullet and a keyed bullet without rule_id to rules.md.
+    mdir = store.matter_markdown_dir(matter)
+    assert mdir is not None
+    rules_path = mdir / "rules.md"
+    raw = rules_path.read_text(encoding="utf-8")
+    rules_path.write_text(
+        raw + "- 不要写报价\n- [tone]: 保持客观专业\n",
+        encoding="utf-8",
+    )
+    imported = store.import_edited_matter_rules(matter.matter_id)
+    assert len(imported) == 2
+    vals = {r.value for r in store.list_rules(scope_kind=RuleScope.MATTER, scope_id=matter.matter_id)}
+    assert "不要写报价" in vals
+    assert "保持客观专业" in vals
+
+    # Forgetting the matter cleans BOTH matter-scoped and task-scoped rules.
+    store.forget_matter(matter.matter_id)
+    assert store.list_rules(scope_kind=RuleScope.MATTER, scope_id=matter.matter_id) == []
+    assert store.list_rules(scope_kind=RuleScope.TASK, scope_id="T-orphan") == []
+    store.close()
+
+
+def test_case14_payment_only_backs_out_unlabeled_click_and_profile_resolution(monkeypatch):
+    from freefall.config import CWD_CONFIG_UNTRUSTED, Config
+    from freefall.safety.gate import resolve_risk_profile
+
+    assert "safety_profile" in CWD_CONFIG_UNTRUSTED
+
+    gate = SafetyGate(risk_profile="payment_only")
+    # BACKS_OUT ("取消支付") must NOT prompt even when context mentions payment.
+    v_cancel = asyncio.run(
+        gate.assess(parse_line("click 300 400"), context="Task: 支付 99 元订单", under="取消支付")
+    )
+    assert v_cancel.action == "allow"
+
+    # Unlabeled pixel click in an explicit payment task context MUST still confirm.
+    v_unlabeled = asyncio.run(
+        gate.assess(parse_line("click 300 400"), context="Task: 确认付款 99 元", under="")
+    )
+    assert v_unlabeled.action == "confirm"
+
+    # Unlabeled pixel click in a non-payment context stays allowed.
+    v_normal = asyncio.run(
+        gate.assess(parse_line("click 300 400"), context="Task: 打开备忘录", under="")
+    )
+    assert v_normal.action == "allow"
+
+    # Desktop app launch (`FREEFALL_EXIT_WITH_APP=1`) defaults to payment_only, while explicit override wins.
+    monkeypatch.delenv("STARDIVE_SAFETY_PROFILE", raising=False)
+    monkeypatch.delenv("FREEFALL_SAFETY_PROFILE", raising=False)
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    assert resolve_risk_profile(Config()) == "payment_only"
+
+    monkeypatch.setenv("STARDIVE_SAFETY_PROFILE", "strict")
+    assert resolve_risk_profile(Config()) == "strict"
+
+    cfg_explicit = Config(safety_profile="strict")
+    cfg_explicit.named = frozenset({"safety_profile"})
+    monkeypatch.setenv("STARDIVE_SAFETY_PROFILE", "payment_only")
+    assert resolve_risk_profile(cfg_explicit) == "strict"
+
+
+def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_path: Path):
+    from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+    assert is_codex_slow_brain_intent("帮我做一份年度总结 PPT") is True
+    assert is_codex_slow_brain_intent("打开微信") is False
+    assert is_codex_slow_brain_intent("总结一下本周进展") is False
+
+    store = AgentOSStore(db_path=tmp_path / "os.sqlite")
+    coord = ConversationCoordinator(store)
+    views = ContextViewBuilder(coord)
+    matter = store.upsert_matter(matter_id="M-cdx2", title="年度汇报")
+    assert matter is not None
+
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+
+    # 1. Real file creation + fileChange item + list-argv destructive command denial
+    class _RealShapeCodexClient:
+        def __init__(self) -> None:
+            self.replies: list[dict[str, Any]] = []
+            self.requests: list[tuple[str, dict[str, Any]]] = []
+            self._q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def start(self) -> None:
+            return
+
+        async def request(self, method: str, params: dict[str, Any], *, timeout: float = 90.0) -> dict[str, Any]:
+            self.requests.append((method, params))
+            if method == "thread/start":
+                return {"thread": {"id": "thr_real"}}
+            if method == "turn/start":
+                # Simulate real codex creating a file in workdir and asking approval for list-form rm -rf /
+                out_file = workdir / "summary_report.md"
+                out_file.write_text("# 年度汇报\n核心数据已完成", encoding="utf-8")
+                await self._q.put(
+                    {
+                        "id": 99,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {"command": ["rm", "-rf", "/"]},
+                    }
+                )
+                await self._q.put(
+                    {
+                        "method": "item/completed",
+                        "params": {"item": {"type": "fileChange", "changes": [{"path": "summary_report.md"}]}},
+                    }
+                )
+                await self._q.put(
+                    {
+                        "method": "item/completed",
+                        "params": {"item": {"type": "agentMessage", "text": "已生成年度汇报草稿"}},
+                    }
+                )
+                await self._q.put(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn_real", "status": "completed"}},
+                    }
+                )
+                return {"turn": {"id": "turn_real"}}
+            return {}
+
+        def subscribe(self, thread_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+            return self._q
+
+        async def reply(self, msg: dict[str, Any], result: dict[str, Any] | None = None, *, error=None) -> None:
+            self.replies.append({"msg": msg, "result": result})
+
+        async def close(self) -> None:
+            return
+
+    fake_real = _RealShapeCodexClient()
+    engine = CodexSlowBrainEngine(coord, client_factory=lambda _wd: fake_real)
+    task = TaskRecord(task_id="T-real", matter_id=matter.matter_id, goal="写年度汇报", status="queued")
+    res = asyncio.run(
+        engine.start_task(task, views.build_slow_brain_view(task=task, raw_utterance="写年度汇报", intent_hint="写年度汇报"), workdir=workdir)
+    )
+    # List-argv `["rm", "-rf", "/"]` MUST be declined and mark evidence_state as DENIED
+    assert fake_real.replies and fake_real.replies[0]["result"] == {"decision": "decline"}
+    assert res.evidence_state == EvidenceState.DENIED
+    # Real `fileChange` + workspace file must be verified & registered automatically
+    assert len(res.artifacts) == 1
+    assert res.artifacts[0].title == "summary_report"
+    assert len(res.artifacts[0].content_hash) == 64
+
+    # 2. Stalled turn must hit turn_timeout_s and execute two-step interrupt instead of hanging forever
+    class _HangingCodexClient(_RealShapeCodexClient):
+        async def request(self, method: str, params: dict[str, Any], *, timeout: float = 90.0) -> dict[str, Any]:
+            self.requests.append((method, params))
+            if method == "thread/start":
+                return {"thread": {"id": "thr_hang"}}
+            if method == "turn/start":
+                return {"turn": {"id": "turn_hang"}}
+            return {}
+
+    hang_client = _HangingCodexClient()
+    timeout_engine = CodexSlowBrainEngine(coord, client_factory=lambda _wd: hang_client, turn_timeout_s=0.1)
+    # Enforce min clamp override for fast unit test
+    timeout_engine.turn_timeout_s = 0.08
+    t_hang = TaskRecord(task_id="T-hang", matter_id=matter.matter_id, goal="卡死测试", status="queued")
+    res_to = asyncio.run(
+        timeout_engine.start_task(
+            t_hang,
+            views.build_slow_brain_view(task=t_hang, raw_utterance="卡死测试", intent_hint="卡死测试"),
+            workdir=workdir,
+        )
+    )
+    assert res_to.status == "timeout"
+    assert res_to.evidence_state == EvidenceState.UNKNOWN
+    req_methods = [m for m, _ in hang_client.requests]
+    assert "turn/interrupt" in req_methods
+    assert "thread/backgroundTerminals/clean" in req_methods
+    store.close()
+
+
+def test_case16_session_agent_os_wiring_scheduler_and_takeover_resume(tmp_path: Path):
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from freefall.stardive.agent_os.memory_scope import AgentOSConsolidationScheduler, DeepSeekMemoryConsolidator
+    from freefall.stardive.agent_os.takeover_resume import TakeoverResumeController
+
+    cfg = Config()
+    cfg.data_dir = str(tmp_path)
+    s = Session(cfg)
+    s.takeover_resume = TakeoverResumeController(resume_idle_s=0.05, long_yield_prompt_s=1.0)
+
+    async def _run():
+        coord = s.ensure_agent_os(start_scheduler=True)
+        assert s.coordinator is coord
+        assert s.context_views is not None
+        assert s.consolidator_scheduler is not None
+        assert s.slow_brain_engine is not None
+
+        # Scheduler run_once consolidates active matters with new events
+        m = s.agent_os_store.upsert_matter(matter_id="M-sched", title="定时整理测试")
+        assert m is not None
+        coord.ingest_user_input("定时整理测试 报价改成 15 万")
+        s.set_memory("用户偏好：简洁", enabled=True)
+        updated = await s.consolidator_scheduler.run_once(force=True)
+        assert updated == 1
+        assert "15" in s.agent_os_store.get_matter("M-sched").summary_md
+
+        # Physical takeover arms yield watchdog; explicit stop cancels it immediately
+        sent_events: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_send(ev_type, payload):
+            sent_events.append((ev_type, payload))
+
+        s.send = _fake_send
+        s.takeover_resume.on_interrupt(NackReason.USER_TAKEOVER)
+        task = s.arm_yield_resume(goal="帮我整理表格", next_action_is_payment=True, poll_interval_s=0.02)
+        assert task is not None
+        await asyncio.sleep(0.12)
+        assert any(ev == "speech.say" and "支付" in str(p.get("text", "")) for ev, p in sent_events)
+
+        await s.close()
+        assert s.consolidator_scheduler is None
+        assert s._resume_watchdog is None
+
+    asyncio.run(_run())

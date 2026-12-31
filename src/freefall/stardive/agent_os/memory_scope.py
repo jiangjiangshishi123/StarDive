@@ -27,6 +27,10 @@ _NEW_SCOPE_CUE_RE = re.compile(
     re.I,
 )
 _GLOBAL_PREF_CUE_RE = re.compile(r"(?:所有项目|全局|以后一律|无论哪个|平时习惯|称呼我|叫我)", re.I)
+_EXPLICIT_RULE_CUE_RE = re.compile(
+    r"(?:以后|记住|统一|默认|一律|不要再|别再|禁止|必须|称呼我|叫我|不要放|别放)",
+    re.I,
+)
 
 
 def _match_condition(condition: str, query_text: str) -> tuple[bool, int]:
@@ -245,6 +249,35 @@ class MemoryScopeManager:
             expected_privacy_epoch=expected_privacy_epoch,
         )
 
+    def maybe_capture_explicit_rule(
+        self,
+        utterance: str,
+        *,
+        matter_id: str | None,
+        task_id: str | None = None,
+        source_event_id: str = "",
+        expected_privacy_epoch: int | None = None,
+    ) -> MemoryRule | None:
+        """Capture Grade C explicit user rules from live speech/text without inferring implicit habits."""
+        text = (utterance or "").strip()
+        if not text or len(text) > 220 or not _EXPLICIT_RULE_CUE_RE.search(text):
+            return None
+        rule_key = "preference"
+        if any(k in text for k in ("称呼我", "叫我")):
+            rule_key = "address_style"
+        elif any(k in text for k in ("价格", "报价", "金额", "费用")):
+            rule_key = "pricing_policy"
+        elif any(k in text for k in ("格式", "模板", "字体", "排版", "中文", "英文", "PDF", "pdf")):
+            rule_key = "output_style"
+        return self.record_explicit_user_rule(
+            matter_id=matter_id,
+            task_id=task_id,
+            rule_key=rule_key,
+            value=text,
+            source_event_id=source_event_id,
+            expected_privacy_epoch=expected_privacy_epoch,
+        )
+
     def record_verified_file_diff(
         self,
         *,
@@ -404,3 +437,72 @@ class DeepSeekMemoryConsolidator:
             elif kind == "artifact_registered" and payload.get("ref"):
                 lines.append(f"- 产出物 `{payload['ref']}`：{payload.get('title', '')}")
         return "\n".join(lines[-40:]).strip()
+
+
+class AgentOSConsolidationScheduler:
+    """Quiet background scheduler running 5-minute incremental & daily full DeepSeek consolidations.
+
+    Never runs while desktop execution is busy or when memory is disabled, and always respects
+    `privacy_epoch` fencing inside `DeepSeekMemoryConsolidator`.
+    """
+
+    def __init__(
+        self,
+        consolidator: DeepSeekMemoryConsolidator,
+        *,
+        is_idle: Callable[[], bool] | None = None,
+        is_enabled: Callable[[], bool] | None = None,
+        idle_interval_s: float = 300.0,
+        daily_interval_s: float = 86400.0,
+    ) -> None:
+        self.consolidator = consolidator
+        self._is_idle = is_idle or (lambda: True)
+        self._is_enabled = is_enabled or (lambda: True)
+        self.idle_interval_s = max(0.05, float(idle_interval_s))
+        self.daily_interval_s = max(self.idle_interval_s, float(daily_interval_s))
+        self._task: asyncio.Task[None] | None = None
+        self._last_daily_at: float = time.monotonic()
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def run_once(self, *, force: bool = False) -> int:
+        if not force and (not self._is_enabled() or not self._is_idle()):
+            return 0
+        updated = 0
+        for matter in self.consolidator.store.list_matters(status="active"):
+            latest = self.consolidator.store.latest_seq(matter_id=matter.matter_id)
+            if latest <= matter.summary_covered_seq:
+                continue
+            try:
+                if await self.consolidator.consolidate_matter(matter.matter_id):
+                    updated += 1
+            except Exception as exc:
+                _log.debug("agent_os_consolidate_matter_err matter=%s err=%s", matter.matter_id, type(exc).__name__)
+        return updated
+
+    def start(self, loop: asyncio.AbstractEventLoop | None = None) -> asyncio.Task[None]:
+        if self.running and self._task is not None:
+            return self._task
+        eff_loop = loop or asyncio.get_running_loop()
+
+        async def _runner() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(self.idle_interval_s)
+                    now_m = time.monotonic()
+                    daily_due = (now_m - self._last_daily_at) >= self.daily_interval_s
+                    await self.run_once(force=False)
+                    if daily_due:
+                        self._last_daily_at = now_m
+            except asyncio.CancelledError:
+                return
+
+        self._task = eff_loop.create_task(_runner(), name="agent-os-consolidator")
+        return self._task
+
+    def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()

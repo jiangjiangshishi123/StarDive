@@ -227,6 +227,36 @@ public final class BuddyModel: ObservableObject {
         }
     }
 
+    public enum MainCursorAuraLayout {
+        /// Compute a screen-safe center for the floating cursor aura pill so it flips
+        /// cleanly near right/top edges and never clips outside `safeRect`.
+        public static func labelCenter(
+            for localPoint: CGPoint,
+            in safeRect: CGRect,
+            labelSize: CGSize = CGSize(width: 140, height: 24)
+        ) -> CGPoint {
+            let halfW = labelSize.width / 2
+            let halfH = labelSize.height / 2
+            let margin: CGFloat = 12
+            var x = localPoint.x + halfW + 18
+            if x + halfW > safeRect.maxX - margin {
+                x = localPoint.x - halfW - 18
+            }
+            var y = localPoint.y - halfH - 12
+            if y - halfH < safeRect.minY + margin {
+                y = localPoint.y + halfH + 18
+            }
+            let minX = safeRect.minX + halfW + margin
+            let maxX = max(minX, safeRect.maxX - halfW - margin)
+            let minY = safeRect.minY + halfH + margin
+            let maxY = max(minY, safeRect.maxY - halfH - margin)
+            return CGPoint(
+                x: min(max(x, minX), maxX),
+                y: min(max(y, minY), maxY)
+            )
+        }
+    }
+
     @Published public var state: BuddyState = .idle
     @Published public var mainCursorAura: MainCursorAura? = nil
     @Published public var labelText: String = ""
@@ -252,6 +282,7 @@ public final class BuddyModel: ObservableObject {
     /// True when no animation, countdown, bubble, ink or pointer motion requires 60 Hz redraws.
     public var isIdleStatic: Bool {
         if holdUntil != nil { return false }
+        if mainCursorAura != nil { return false }
         if confirm != nil || bubble != nil || !ink.isEmpty || burstStart != nil { return false }
         if errorStart != nil || stateReset != nil || rawLevel > 0.002 || micLevel > 0.002 { return false }
         if state != .idle { return false }
@@ -277,6 +308,17 @@ public final class BuddyModel: ObservableObject {
     public static var now: Double { CACurrentMediaTime() }
 
     // MARK: - Commands from the session
+
+    public func setMainCursorAura(_ aura: MainCursorAura?) {
+        onNeedsDisplay?()
+        mainCursorAura = aura
+    }
+
+    public func clearMainCursorAura() {
+        guard mainCursorAura != nil else { return }
+        onNeedsDisplay?()
+        mainCursorAura = nil
+    }
 
     public func setLabel(_ label: String, detail: String? = nil) {
         let s = BuddyState(label: label)

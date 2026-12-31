@@ -970,4 +970,64 @@ struct ClientContractClientTests {
             #expect((nacksSent > 0) == c.expect_nack_sent, "\(c.id): unexpected nack count \(nacksSent)")
         }
     }
+
+    @MainActor
+    @Test("CAP-PROTO-04 & CAP-UX-07: NackReason disambiguation, 7-state aura wake, and label edge clamping")
+    func swiftCapProto04AndCapUx07Parity() async throws {
+        #expect(BuddyModel.MainCursorAuraState.allCases.count == 7)
+
+        let model = BuddyModel(initialPointer: CGPoint(x: 200, y: 200))
+        model.islandMode = true
+        #expect(model.isIdleStatic == true)
+        model.setMainCursorAura(.init(state: .clicking, label: "点击", point: CGPoint(x: 200, y: 200), rippleStart: 1.0))
+        #expect(model.isIdleStatic == false)
+        model.clearMainCursorAura()
+        #expect(model.isIdleStatic == true)
+
+        let safe = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let labelSize = CGSize(width: 140, height: 24)
+        for pt in [
+            CGPoint(x: 1275, y: 5),
+            CGPoint(x: 5, y: 5),
+            CGPoint(x: 1275, y: 795),
+            CGPoint(x: 640, y: 400),
+        ] {
+            let c = BuddyModel.MainCursorAuraLayout.labelCenter(for: pt, in: safe, labelSize: labelSize)
+            #expect(c.x - labelSize.width / 2 >= safe.minX)
+            #expect(c.x + labelSize.width / 2 <= safe.maxX)
+            #expect(c.y - labelSize.height / 2 >= safe.minY)
+            #expect(c.y + labelSize.height / 2 <= safe.maxY)
+        }
+
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        cfg.confirmations = false
+        cfg.mainCursorAuraEnabled = true
+        let overlay = OverlayController(model: BuddyModel(initialPointer: CGPoint(x: 200, y: 200)))
+        let session = ClientSession(config: cfg, overlay: overlay, poster: RecordingPoster())
+        defer { session.close() }
+
+        var reasons: [(NackScope, NackReason?)] = []
+        session.connection.sentTap = { env in
+            if env.type == EventType.inputNack, let nack = try? env.payload(InputNack.self) {
+                reasons.append((nack.scope, nack.reason))
+            }
+        }
+        session.halt(nack: .userInput, reason: .userTakeover, forceNack: true)
+        #expect(overlay.model.mainCursorAura?.state == .yielding)
+        session.stopLiveTask()
+        #expect(overlay.model.mainCursorAura == nil)
+        session.halt(nack: .userInput, reason: .sleep, forceNack: true)
+        session.halt(nack: .userInput, reason: nil, forceNack: true)
+        session.userStop()
+
+        #expect(reasons.count >= 5)
+        #expect(reasons[0].0 == .userInput && reasons[0].1 == .userTakeover)
+        #expect(reasons[1].0 == .userInput && reasons[1].1 == .explicitStop)
+        #expect(reasons[2].0 == .userInput && reasons[2].1 == .sleep)
+        #expect(reasons[3].0 == .userInput && reasons[3].1 == .explicitStop)
+        #expect(reasons[4].0 == .escape && reasons[4].1 == .escape)
+    }
 }

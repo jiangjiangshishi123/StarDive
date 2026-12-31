@@ -34,9 +34,14 @@ from freefall.stardive.long_term_memory import _INJECTION_RE
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff._-]+")
 _MD_RULE_LINE_RE = re.compile(
-    r"^\s*-\s*`(?P<rule_id>[A-Za-z0-9_-]+)`\s*\[(?P<key>[^\]]+)\]"
+    r"^\s*[-*]\s*`(?P<rule_id>[A-Za-z0-9_-]+)`\s*\[(?P<key>[^\]]+)\]"
     r"(?:\s*\(条件[:：]\s*(?P<cond>[^)]+)\))?\s*[:：]\s*(?P<val>.+?)\s*$"
 )
+_MD_KEYED_BULLET_RE = re.compile(
+    r"^\s*[-*]\s*\[(?P<key>[^\]]+)\]"
+    r"(?:\s*\(条件[:：]\s*(?P<cond>[^)]+)\))?\s*[:：]\s*(?P<val>.+?)\s*$"
+)
+_MD_PLAIN_BULLET_RE = re.compile(r"^\s*[-*]\s+(?P<val>.+?)\s*$")
 
 
 def _slugify(name: str, fallback: str) -> str:
@@ -1263,12 +1268,28 @@ class AgentOSStore:
         updated: list[MemoryRule] = []
         for line in raw.splitlines():
             m = _MD_RULE_LINE_RE.match(line)
-            if not m:
-                continue
-            rid = m.group("rule_id").strip()
-            key = m.group("key").strip()
-            cond = (m.group("cond") or "").strip()
-            val = m.group("val").strip()
+            if m:
+                rid = m.group("rule_id").strip()
+                key = m.group("key").strip()
+                cond = (m.group("cond") or "").strip()
+                val = m.group("val").strip()
+            else:
+                km = _MD_KEYED_BULLET_RE.match(line)
+                if km:
+                    key = km.group("key").strip()
+                    cond = (km.group("cond") or "").strip()
+                    val = km.group("val").strip()
+                    rid = f"R-md-{hashlib.sha256(f'{matter_id}:{key}:{cond}:{val}'.encode('utf-8')).hexdigest()[:8]}"
+                else:
+                    pm = _MD_PLAIN_BULLET_RE.match(line)
+                    if not pm:
+                        continue
+                    val = pm.group("val").strip()
+                    if not val or val.startswith("<!--"):
+                        continue
+                    key = "custom"
+                    cond = ""
+                    rid = f"R-md-{hashlib.sha256(f'{matter_id}:{val}'.encode('utf-8')).hexdigest()[:8]}"
             parsed_ids.add(rid)
             existing = self.get_rule(rid)
             if existing is None or existing.value != val or existing.condition != cond or existing.rule_key != key:
@@ -1300,6 +1321,14 @@ class AgentOSStore:
         matter = self.get_matter(matter_id)
         with self._lock, self.db:
             new_epoch = self._bump_privacy_epoch_locked()
+            self.db.execute(
+                """
+                DELETE FROM os_memory_rules
+                WHERE scope_kind = 'task'
+                  AND scope_id IN (SELECT task_id FROM os_tasks WHERE matter_id = ?)
+                """,
+                (matter_id,),
+            )
             self.db.execute("DELETE FROM os_events WHERE matter_id = ?", (matter_id,))
             self.db.execute("DELETE FROM os_tasks WHERE matter_id = ?", (matter_id,))
             self.db.execute("DELETE FROM os_artifacts WHERE matter_id = ?", (matter_id,))

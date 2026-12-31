@@ -1509,6 +1509,21 @@ impl<T: Transport> Client<T> {
         self.halt(NackScope::UserInput, Some(NackReason::ExplicitStop))
     }
 
+    /// Display sleep or lock halts active work with `reason = "sleep"` so the brain never auto-resumes.
+    pub fn on_display_sleep(&mut self) -> Result<(), String> {
+        let has_active = !self.queue.is_empty()
+            || self.active_task_id.is_some()
+            || self.dialogue_confirm.is_some();
+        if !has_active || self.stopped() {
+            return Ok(());
+        }
+        self.interrupted = true;
+        self.takeover_pending = true;
+        self.clear_transient_observations();
+        self.sync_active_task(None);
+        self.halt(NackScope::UserInput, Some(NackReason::Sleep))
+    }
+
     fn clear_transient_observations(&mut self) {
         self.dialogue_confirm = None;
         self.last_ax_focus = None;

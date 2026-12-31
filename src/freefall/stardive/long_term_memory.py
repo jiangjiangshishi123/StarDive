@@ -778,6 +778,7 @@ class LongTermMemoryStore:
         core_prefs: int = DEFAULT_CORE_PREFS,
         max_chars: int = MAX_RECALL_BLOCK_CHARS,
         now: float | None = None,
+        matter_id: str | None = None,
     ) -> str:
         from freefall.stardive.context import sanitize_vfs_untrusted_text
 
@@ -787,6 +788,7 @@ class LongTermMemoryStore:
             top_k=top_k,
             core_prefs=core_prefs,
             now=now,
+            matter_id=matter_id,
         )
         if not recalled:
             return ""

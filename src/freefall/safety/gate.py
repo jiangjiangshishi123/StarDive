@@ -2204,16 +2204,46 @@ def resolve_risk_profile(cfg: object = None, *, default: str = "strict") -> str:
       2. Catastrophic destructive shell/system commands (`DENY_TEXT`, hard deny).
     Outgoing messages/submits, ordinary deletes/closes, logins, and ordinary terminal commands
     do not pop confirmation cards under `payment_only`.
+
+    Precedence:
+      1. Explicitly configured `cfg.safety_profile` (user config / CLI / FREEFALL_SAFETY_PROFILE);
+      2. Explicit `STARDIVE_SAFETY_PROFILE` environment variable;
+      3. App-managed desktop brain (`FREEFALL_EXIT_WITH_APP=1`) defaults to `payment_only`;
+      4. Headless CLI / unit-test fallback defaults to `strict`.
     """
     import os
 
-    raw = getattr(cfg, "safety_profile", None) if cfg is not None else None
+    named = getattr(cfg, "named", None) if cfg is not None else None
+    raw: object = None
+    if cfg is not None:
+        cfg_val = getattr(cfg, "safety_profile", None)
+        if isinstance(named, (set, frozenset)):
+            if "safety_profile" in named:
+                raw = cfg_val
+            elif cfg_val and str(cfg_val).strip().lower() != "strict":
+                raw = cfg_val
+        elif cfg_val:
+            raw = cfg_val
     if not raw:
-        raw = os.environ.get("STARDIVE_SAFETY_PROFILE", "")
+        raw = os.environ.get("STARDIVE_SAFETY_PROFILE", "") or os.environ.get("FREEFALL_SAFETY_PROFILE", "")
+    if not raw and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        raw = "payment_only"
     norm = str(raw or "").strip().lower()
     if norm in VALID_RISK_PROFILES:
         return norm
     return default if default in VALID_RISK_PROFILES else "strict"
+
+
+_PAYMENT_BACKS_OUT = re.compile(
+    r"^(?:(?:取消|放弃|暂不|不|关闭|返回)(?:支付|付款|下单|转账|购买|结算|结账)|"
+    r"cancel\s+(?:payment|pay|checkout|order|transfer|purchase))$",
+    re.I,
+)
+
+
+def _is_payment_back_out(text: str) -> bool:
+    stripped = (text or "").strip()
+    return bool(BACKS_OUT.match(stripped) or _PAYMENT_BACKS_OUT.match(stripped))
 
 
 class SafetyGate:
@@ -2371,7 +2401,7 @@ class SafetyGate:
         if cmd.verb in TEXT_VERBS:
             candidates.append(str(cmd.args.get("text", "")))
         for raw in candidates:
-            if raw and not BACKS_OUT.match(raw.strip()) and payment_risky(raw):
+            if raw and not _is_payment_back_out(raw) and payment_risky(raw):
                 return f"payment or financial transaction: {raw[:80]}"
         return ""
 
@@ -2614,8 +2644,22 @@ class SafetyGate:
             pay_reason = self.payment_floor(cmd, under, targets)
             if pay_reason:
                 return Verdict("confirm", pay_reason, 1.0, 0.0, "payment_only")
-            if context and cmd.verb in ("click", "double", "el_press", "press") and payment_risky(under or ""):
-                return Verdict("confirm", f"payment or financial transaction: {under[:80]}", 1.0, 0.0, "payment_only")
+            # Fail safe for unlabeled pixel clicks/focus presses when the active task context
+            # explicitly concerns payment/funds transfer, while honoring BACKS_OUT when a label exists.
+            if (
+                context
+                and cmd.verb in ("click", "double", "el_press", "press")
+                and not (under or "").strip()
+                and not self._elements(cmd, targets)
+                and payment_risky(context)
+            ):
+                return Verdict(
+                    "confirm",
+                    f"payment or financial transaction: {context[:80]}",
+                    1.0,
+                    0.0,
+                    "payment_only",
+                )
             return Verdict("allow", "payment_only profile", 0.0, 0.0, "payment_only")
         if v is None and self.needs_risk_check(cmd, held):
             if (

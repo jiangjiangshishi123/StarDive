@@ -2913,6 +2913,7 @@ class ContextManager:
         query: str | None = None,
         frontmost_app: str | None = None,
         max_chars: int = 900,
+        matter_id: str | None = None,
     ) -> str:
         eff_query = self._ltm_recall_query if query is None else (query or "").strip()
         eff_app = self._ltm_recall_app if frontmost_app is None else (frontmost_app or "").strip()
@@ -2920,6 +2921,7 @@ class ContextManager:
             query=eff_query,
             frontmost_app=eff_app,
             max_chars=max_chars,
+            matter_id=matter_id,
         )
 
     def dialogue_payload(self) -> str:
