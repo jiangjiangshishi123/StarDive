@@ -123,6 +123,7 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from freefall.stardive.agent_os.models import evidence_from_receipt
 from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
@@ -2074,7 +2075,18 @@ class QwenDirectLiveAgent:
             return None, "none"
 
         dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
-        live_context = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
+        coord = getattr(self.s, "coordinator", None)
+        views = getattr(self.s, "context_views", None)
+        longform_view = (
+            views.build_longform_view(query_text=query, allow_screen=needs_hires_screen_for_qa(query))
+            if (coord is not None and views is not None)
+            else None
+        )
+        live_context = (
+            self.s.live_context(matter_scoped=bool(coord is not None and coord.current_matter_id))
+            if getattr(self.s, "memory_on", False)
+            else ""
+        )
         state_for_ltm = getattr(self.s, "state", None)
         fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
         ltm_block = self.context.long_term_memory_block(query=query, frontmost_app=fg_for_ltm)
@@ -2094,13 +2106,25 @@ class QwenDirectLiveAgent:
                 dialogue_history=dialogue_history,
                 live_context=live_context,
                 long_term_memory_block=ltm_block,
+                agent_os_context=longform_view.context_block if longform_view is not None else "",
                 frame=frame,
+                allow_screen=longform_view.allow_screen if longform_view is not None else None,
                 max_tokens=max(2400, cfg_max_tokens),
                 cancel_event=self._cancel_event,
                 on_partial=None if text_input else _emit_partial,
             )
         finally:
             self._in_readonly_slow_brain = False
+        if reply and coord is not None:
+            coord.record_assistant_reply(
+                text=reply,
+                path_kind="longform",
+                referenced_artifact_ref=(
+                    longform_view.referenced_artifact.ref
+                    if (longform_view is not None and longform_view.referenced_artifact is not None)
+                    else ""
+                ),
+            )
 
         saw_input_takeover = self._slow_brain_saw_input_takeover
         self._slow_brain_saw_input_takeover = False
@@ -4726,6 +4750,9 @@ class QwenDirectLiveAgent:
             pending is not None and _pending_confirm_verb(pending) == "quit_self" and not declining and confirm_reply
         )
         if not confirm_reply:
+            coord = getattr(self.s, "coordinator", None)
+            if coord is not None:
+                coord.ingest_user_input(cleaned, source="text", modality="text")
             self._reset_replay_state()
             if pending is not None:
                 # An unrelated new request supersedes the paused confirmation before fast-lane runs.
@@ -8459,7 +8486,8 @@ class QwenDirectLiveAgent:
                             if cmd.verb in ("open", "type", "key", "ui", "copy"):
                                 safe_act = sanitize_action_for_memory(cmd.raw)
                                 if safe_act:
-                                    turn_action_summaries.append(safe_act)
+                                    ev_state = evidence_from_receipt(ok=True, receipt=rcpt)
+                                    turn_action_summaries.append(f"{safe_act} [{ev_state.label_zh()}]")
                             if cmd.verb in _MUTATING_HIRES_VERIFY_VERBS:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False

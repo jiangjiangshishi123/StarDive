@@ -186,7 +186,49 @@ public final class BuddyModel: ObservableObject {
     /// How long Guide ink and points stay up (seconds), fading at the end.
     public static let guideInkSeconds = 6.0
 
+    /// Symmetric 7-state main-screen visual aura overlaid around the user's real OS cursor
+    /// (`CAP-UX-07` / `R-PROD-21`). Drawn strictly on `OverlayPanel` (`sharingType = .none`,
+    /// `ignoresMouseEvents = true`), never modifying the OS cursor icon or entering AI captures.
+    public enum MainCursorAuraState: String, Codable, Equatable, Sendable, CaseIterable {
+        case acting
+        case moving
+        case clicking
+        case dragging
+        case yielding
+        case resuming
+        case asking
+    }
+
+    public struct MainCursorAura: Equatable, Sendable {
+        public var state: MainCursorAuraState
+        public var label: String
+        public var point: CGPoint
+        public var countdownProgress: Double
+        public var trail: [CGPoint]
+        public var dragPath: [CGPoint]
+        public var rippleStart: Double?
+
+        public init(
+            state: MainCursorAuraState,
+            label: String = "",
+            point: CGPoint = .zero,
+            countdownProgress: Double = 0,
+            trail: [CGPoint] = [],
+            dragPath: [CGPoint] = [],
+            rippleStart: Double? = nil
+        ) {
+            self.state = state
+            self.label = label
+            self.point = point
+            self.countdownProgress = min(1, max(0, countdownProgress))
+            self.trail = trail
+            self.dragPath = dragPath
+            self.rippleStart = rippleStart
+        }
+    }
+
     @Published public var state: BuddyState = .idle
+    @Published public var mainCursorAura: MainCursorAura? = nil
     @Published public var labelText: String = ""
     @Published public private(set) var pose = Pose()
     @Published public var bubble: Bubble?

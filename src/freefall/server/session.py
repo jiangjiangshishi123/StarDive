@@ -844,6 +844,12 @@ class Session:
         self.windows_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
+        self.agent_os_store = None
+        self.coordinator = None
+        self.context_views = None
+        from freefall.stardive.agent_os.takeover_resume import TakeoverResumeController
+
+        self.takeover_resume = TakeoverResumeController()
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self.roi_ring = FrameRing(4)
@@ -2253,6 +2259,12 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                from freefall.stardive.agent_os.takeover_resume import parse_nack_reason
+
+                nack_reason = parse_nack_reason(d.get("scope"), d.get("reason"))
+                self.takeover_resume.on_interrupt(nack_reason)
+                if self.coordinator is not None:
+                    self.coordinator.invalidate_observations(f"input_nack:{nack_reason.value}")
                 scope = "escape" if d.get("scope") == "escape" else "input"
                 active_live = self.live or getattr(self, "_qwen_text_agent", None)
                 if (
@@ -2944,6 +2956,8 @@ class Session:
                 agent.revoke_memory()
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
+            if purge and self.coordinator is not None:
+                self.coordinator.purge_all_memory(purge_cold_store=False)
             if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
@@ -3017,15 +3031,32 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
+    def ensure_agent_os(self, *, db_path: str | None = None, markdown_dir: str | None = None):
+        """Lazily attach the session-scoped Agent OS v2 store, coordinator, and context views."""
+        if self.coordinator is not None and self.agent_os_store is not None and self.context_views is not None:
+            return self.coordinator
+        from freefall.stardive.agent_os.context_view import ContextViewBuilder
+        from freefall.stardive.agent_os.conversation import ConversationCoordinator
+        from freefall.stardive.agent_os.store import AgentOSStore
+
+        self.agent_os_store = AgentOSStore(
+            db_path=db_path or ":memory:",
+            markdown_dir=markdown_dir,
+        )
+        self.coordinator = ConversationCoordinator(self.agent_os_store, conversation_id=self.id)
+        self.context_views = ContextViewBuilder(self.coordinator)
+        return self.coordinator
+
     def live_preferences(self) -> str:
         return self.live_context(include_recent=False)
 
-    def live_context(self, *, include_recent: bool = True) -> str:
+    def live_context(self, *, include_recent: bool = True, matter_scoped: bool = False) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
         memory = self.memory
-        if not include_recent:
+        if not include_recent or matter_scoped:
             # MemoryStore.context sends preferences first, then one bounded task list.
+            # When matter_scoped=True, strip cross-task recent history to prevent cross-client bleed.
             memory = memory.partition("Recent tasks (newest first):")[0].strip()
         if memory:
             parts.append(memory_hint(memory))

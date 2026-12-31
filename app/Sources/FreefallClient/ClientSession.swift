@@ -1104,7 +1104,7 @@ public final class ClientSession {
             || initialRequest != nil
             || overlay?.model.confirm != nil || pendingConfirmApproval != nil
         if hasActiveWork {
-            halt(nack: .userInput, forceNack: true)
+            halt(nack: .userInput, reason: .sleep, forceNack: true)
         }
     }
 
@@ -4117,11 +4117,11 @@ public final class ClientSession {
         switch d {
         case .ignore: return
         case .interrupt:
-            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded,
+            halt(nack: .userInput, reason: .userTakeover, at: eventTime, alreadyRecorded: alreadyRecorded,
                  preReleased: preReleased, releaseHandle: releaseHandle)
         case .killAll:
             stopped = true
-            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded,
+            halt(nack: .escape, reason: .escape, at: eventTime, alreadyRecorded: alreadyRecorded,
                  preReleased: preReleased, releaseHandle: releaseHandle)
             showStoppedHint()
         }
@@ -4132,18 +4132,18 @@ public final class ClientSession {
     public func stopLiveTask() {
         stopSpeaking()
         flushVoice()
-        halt(nack: .userInput, forceNack: true)
+        halt(nack: .userInput, reason: .explicitStop, forceNack: true)
     }
 
     public func userStop() {
         stopped = true
-        halt(nack: .escape)
+        halt(nack: .escape, reason: .escape)
     }
 
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
+    func halt(nack scope: NackScope?, reason: NackReason? = nil, forceNack: Bool = false, at interruptTs: Double? = nil,
               alreadyRecorded: Bool = false, preReleased: [String] = [],
               preservePendingConfirm: Bool = false,
               releaseHandle: EmergencyReleaseHandle? = nil) {
@@ -4244,8 +4244,15 @@ public final class ClientSession {
             }
             let id = Envelope.newID()
             if scope == .escape && requiresAudioEndID { pendingEscapeID = id }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released), id: id)
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            let resolvedReason: NackReason? = reason ?? {
+                switch scope {
+                case .escape: return .escape
+                case .permission: return .permission
+                case .userInput: return .explicitStop
+                }
+            }()
+            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released, reason: resolvedReason), id: id)
+            events.log("nack \(scope.rawValue) reason=\(resolvedReason?.rawValue ?? "none") cmds=\(ids) released=\(released)")
         }
     }
 

@@ -355,7 +355,7 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "escape", "cmd_ids": [], "released": []})
+        json!({"scope": "escape", "reason": "escape", "cmd_ids": [], "released": []})
     );
     assert!(c.stopped());
     let r = command(
@@ -750,7 +750,7 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
     let nack = brain.expect("computer.input.nack");
     assert_eq!(
         nack,
-        json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+        json!({"scope": "user-input", "reason": "user_takeover", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
     let results = brain.expect("computer.command.results")["results"]
         .as_array()
@@ -781,7 +781,7 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     c.pump(T).unwrap();
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "escape", "cmd_ids": ["c2", "c3"], "released": []})
+        json!({"scope": "escape", "reason": "escape", "cmd_ids": ["c2", "c3"], "released": []})
     );
     let results = brain.expect("computer.command.results")["results"]
         .as_array()
@@ -1020,7 +1020,7 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+        json!({"scope": "user-input", "reason": "user_takeover", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
     assert!(brain.idle(), "nack is the sole receipt for c2/c3");
 

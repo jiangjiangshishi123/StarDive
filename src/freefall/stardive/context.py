@@ -1662,6 +1662,35 @@ class ColdMemoryStore:
                 for table in ("history_items", "history_blobs", "files", "tasks"):
                     cur = self.db.execute(f"DELETE FROM {table}")
                     removed[table] = max(0, cur.rowcount or 0)
+                existing_os = {
+                    row[0]
+                    for row in self.db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'os_%'"
+                    ).fetchall()
+                }
+                if "os_meta" in existing_os:
+                    row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
+                    next_epoch = (int(row[0]) if row else 1) + 1
+                    self.db.execute(
+                        "INSERT INTO os_meta (key, value) VALUES ('privacy_epoch', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (str(next_epoch),),
+                    )
+                    self.db.execute(
+                        "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
+                        "ON CONFLICT(key) DO UPDATE SET value = '0'"
+                    )
+                for os_tbl in (
+                    "os_events",
+                    "os_tasks",
+                    "os_artifacts",
+                    "os_memory_rules",
+                    "os_engine_runs",
+                    "os_matters",
+                ):
+                    if os_tbl in existing_os:
+                        cur = self.db.execute(f"DELETE FROM {os_tbl}")
+                        removed[os_tbl] = max(0, cur.rowcount or 0)
                 max_row = self.db.execute("SELECT COALESCE(MAX(revision), 0) FROM state_revisions").fetchone()
                 next_rev = int(max_row[0] or 0) + 1
                 self.db.execute("DELETE FROM state_revisions")
