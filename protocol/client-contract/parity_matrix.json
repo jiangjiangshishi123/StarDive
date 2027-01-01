@@ -349,6 +349,26 @@
       }
     },
     {
+      "id": "CAP-UX-09",
+      "area": "ux",
+      "rule": "R-PROD-23",
+      "summary": "The shared Live brain requests evidence of the correct target, content and outcome only on explicit read-only completion checks. No extra request, frame, desktop input or answer rewriting.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/stardive/completion_evidence.py", "src/freefall/stardive/context.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/stardive/slow_brain.py"],
+        "tests": ["tests/test_readonly_completion.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "app/Sources/FreefallCore/FinalReviewGate.swift"],
+        "tests": ["tests/test_readonly_completion.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "clients/core/src/final_gate.rs"],
+        "tests": ["tests/test_readonly_completion.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-UX-01",
       "area": "ux",
       "rule": "R-PROD-12",
