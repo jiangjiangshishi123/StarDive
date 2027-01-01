@@ -1661,6 +1661,8 @@ def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, local, 
     "client, platform, key, opens",
     [
         ("StarDive.app/0.0", None, "cmd+a", True),
+        ("StarDive.app/0.99", None, "cmd+a", True),
+        ("StarDive.app/1.0", None, "cmd+a", True),
         ("StarDive.app/0.0", "windows", "ctrl+a", False),
         ("StarDive.app/0.0", "linux", "ctrl+a", False),
         ("StarDive.app/0.0-extra", None, "tab", False),
@@ -1731,6 +1733,129 @@ def test_local_live_session_keeps_its_own_keyboard_without_open(monkeypatch, hos
             assert 'open "Name"' not in backend.system
         finally:
             await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "reply, confirm_token, expect_not_executed, expect_pre_press_veto",
+    [
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "hid-events", "posted": "1", "pre_press_veto": "1"},
+            },
+            None,
+            False,
+            True,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "pid-events", "posted": "1", "pre_press_veto": "1"},
+            },
+            None,
+            False,
+            True,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "hid-events", "posted": "1"},
+            },
+            None,
+            False,
+            False,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "none", "posted": "0"},
+            },
+            None,
+            True,
+            False,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "hid-events", "posted": "1", "pre_press_veto": "1"},
+            },
+            "cfm_approved",
+            False,
+            False,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_context",
+                "observed": {"via": "hid-events", "posted": "1", "pre_press_veto": "1"},
+            },
+            None,
+            False,
+            False,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "none", "posted": "1", "pre_press_veto": "1"},
+            },
+            None,
+            False,
+            False,
+        ),
+        (
+            {
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "hid-events", "posted": "1", "pre_press_veto": "0"},
+            },
+            None,
+            False,
+            False,
+        ),
+    ],
+)
+def test_dispatch_parses_pre_press_veto_without_overwriting_delivery_facts(
+    reply, confirm_token, expect_not_executed, expect_pre_press_veto
+):
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import LiveStep, WireSink
+
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
+        s.local = False
+        s.mode = "drive"
+        s.modes = {"drive", "background"}
+        s.platform = "macos"
+        s.cmd_id = "c1"
+        frame = Frame(
+            jpeg=jpeg(),
+            width=1280,
+            height=831,
+            t=s.clock.now(),
+            seq=1,
+            meta={"meta_received": True, "display": 1, "region": [0, 0, 1280, 831]},
+        )
+        s.ring.push(frame)
+        s.request = AsyncMock(return_value=reply)
+        step = LiveStep(frame, "drive", confirm_token=confirm_token)
+        sink = WireSink(s)
+        sink.live_step = step
+        try:
+            res = await sink.execute(parse_line("click 640 400"), frame)
+            assert res.error == reply["error"]
+            assert step.sent is True
+            assert step.not_executed is expect_not_executed
+            assert step.pre_press_veto is expect_pre_press_veto
+        finally:
             await s.close()
 
     asyncio.run(run())

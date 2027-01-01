@@ -500,3 +500,82 @@ def test_backward_compat_check_roi_mutation_accepts_frames_and_bytes():
 
     mut_b, score_b = check_roi_mutation(f1.jpeg, f2.jpeg, xn, yn)
     assert mut_b is True and score_b > 0
+
+
+@pytest.mark.parametrize("with_grid", [True, False])
+def test_ambient_tiles_ignore_neighbor_animation_but_keep_center_and_non_ambient_guards(with_grid):
+    """Ambient background tiles in the 3x3 neighborhood outside `(center_gx, center_gy)` are
+    ignored when `ambient_tiles` is passed, while any mutation on the clicked center tile itself
+    or on any non-ambient neighbor tile still triggers `mutated=True`."""
+    w, h = 1280, 800
+    base = Image.new("RGB", (w, h), (240, 242, 245))
+    center_gx, center_gy = 16, 16
+    ambient_gx, ambient_gy = 17, 16
+    non_ambient_gx, non_ambient_gy = 15, 16
+
+    def _tile_rect(gx: int, gy: int) -> tuple[int, int, int, int]:
+        x0 = (gx * w) // TILE_GRID_COLS
+        y0 = (gy * h) // TILE_GRID_ROWS
+        x1 = ((gx + 1) * w) // TILE_GRID_COLS - 1
+        y1 = ((gy + 1) * h) // TILE_GRID_ROWS - 1
+        return x0, y0, x1, y1
+
+    cx = ((center_gx * w) // TILE_GRID_COLS + ((center_gx + 1) * w) // TILE_GRID_COLS) // 2
+    cy = ((center_gy * h) // TILE_GRID_ROWS + ((center_gy + 1) * h) // TILE_GRID_ROWS) // 2
+    xn, yn = _norm_of(cx, cy, w, h)
+    f_base = _make_frame(base, seq=1, with_grid=with_grid)
+
+    # 1. Mutation solely on ambient neighbor tile `(17, 16)`:
+    #    - without `ambient_tiles` -> mutated=True
+    #    - with `ambient_tiles=[(17, 16)]` -> mutated=False!
+    img_ambient = base.copy()
+    ImageDraw.Draw(img_ambient).rectangle(_tile_rect(ambient_gx, ambient_gy), fill=(230, 40, 40))
+    f_ambient = _make_frame(img_ambient, seq=2, with_grid=with_grid)
+    assert check_frame_roi_mutation(f_base, f_ambient, xn, yn).mutated is True
+    res_ignored = check_frame_roi_mutation(
+        f_base,
+        f_ambient,
+        xn,
+        yn,
+        ambient_tiles=[(ambient_gx, ambient_gy)],
+    )
+    assert res_ignored.mutated is False, f"ambient neighbor should be ignored: {res_ignored}"
+
+    # 2. Mutation on the exact clicked center tile `(16, 16)` MUST STILL trigger even if listed in `ambient_tiles`!
+    img_center = base.copy()
+    ImageDraw.Draw(img_center).rectangle(_tile_rect(center_gx, center_gy), fill=(230, 40, 40))
+    f_center = _make_frame(img_center, seq=3, with_grid=with_grid)
+    res_center = check_frame_roi_mutation(
+        f_base,
+        f_center,
+        xn,
+        yn,
+        ambient_tiles=[(center_gx, center_gy), (ambient_gx, ambient_gy)],
+    )
+    assert res_center.mutated is True, f"center tile mutation must never be ignored: {res_center}"
+
+    # 3. Sudden non-ambient neighbor mutation `(15, 16)` MUST STILL trigger!
+    img_non_ambient = base.copy()
+    ImageDraw.Draw(img_non_ambient).rectangle(_tile_rect(non_ambient_gx, non_ambient_gy), fill=(30, 120, 240))
+    f_non_ambient = _make_frame(img_non_ambient, seq=4, with_grid=with_grid)
+    res_non_ambient = check_frame_roi_mutation(
+        f_base,
+        f_non_ambient,
+        xn,
+        yn,
+        ambient_tiles=[(ambient_gx, ambient_gy)],
+    )
+    assert res_non_ambient.mutated is True, f"non-ambient neighbor mutation must trigger: {res_non_ambient}"
+
+    # Direct `check_tile_grid_roi_mutation` verification with `ambient_tiles`.
+    if with_grid:
+        gb = f_base.meta["tile_grid_rgb"]
+        ga_amb = f_ambient.meta["tile_grid_rgb"]
+        ga_ctr = f_center.meta["tile_grid_rgb"]
+        assert check_tile_grid_roi_mutation(gb, ga_amb, xn, yn, ambient_tiles={(ambient_gx, ambient_gy)}).mutated is False
+        assert (
+            check_tile_grid_roi_mutation(
+                gb, ga_ctr, xn, yn, ambient_tiles={(center_gx, center_gy), (ambient_gx, ambient_gy)}
+            ).mutated
+            is True
+        )

@@ -9,7 +9,7 @@ from typing import Any
 
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.memory_scope import summary_excerpt
-from freefall.stardive.agent_os.models import ArtifactRecord, MatterRecord, MemoryRule, TaskRecord
+from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState, MatterRecord, MemoryRule, TaskRecord
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,23 @@ class _RecentHistory:
     covered_seq: int = 0
     facts: tuple[str, ...] = ()
     exchanges: tuple[dict[str, Any], ...] = ()
+    epoch: int = 0
+    rules: tuple[MemoryRule, ...] = ()
+    tasks: tuple[TaskRecord, ...] = ()
+    artifact: ArtifactRecord | None = None
+    artifacts: tuple[ArtifactRecord, ...] = ()
+    threads: tuple[str, ...] = ()
+
+
+CODEX_USER_FACING_INSTRUCTIONS: str = (
+    "你是 StarDive 的文档与演示文稿制作引擎，直接面向最终用户完成演示文稿、幻灯片、表格与文档的制作和修改。\n"
+    "请严格遵守以下交付与沟通规范：\n"
+    "1. 使用平实、自然、简洁的中文回复最终用户；最终答复控制在 2–3 句，简明交代完成了几页（或哪几个部分）以及核心板块即可。\n"
+    "2. 严禁暴露技术术语与实现细节：不要提及 PPTX、python-pptx、脚本、沙盒、命令行、终端、代码、Python、依赖库或底层文件路径，统称为「演示文稿 / 幻灯片 / 表格 / 文档」。\n"
+    "3. 产出文件必须使用有意义的中文或清晰表意的文件名（如 新年贺词.pptx、季度复盘表格.xlsx），禁止使用 output.pptx、test.pptx、demo.pptx 等无意义占位名称。\n"
+    "4. 若制作过程中收到用户补充的新要求，请立即融入当前作品继续完成，并在最终说明中体现。\n"
+    "5. 若受限于环境依赖确实无法生成真实可打开的演示文稿或文档文件，请明确、诚实地说明原因，并直接提供一份结构清晰的逐页文字大纲，绝不编造成功或输出程序员报错。"
+)
 
 
 @dataclass(frozen=True)
@@ -71,53 +88,203 @@ class ContextViewBuilder:
     """Constructs authorized per-brain views from StarDive's single runtime source of truth."""
 
     def __init__(
-        self, coordinator: ConversationCoordinator, *, can_read_history: Callable[[], bool] | None = None
+        self,
+        coordinator: ConversationCoordinator,
+        *,
+        can_read_history: Callable[[], bool] | None = None,
+        current_access: Callable[[], str] | None = None,
+        session_generation: Callable[[], str] | None = None,
     ) -> None:
         self.coord = coordinator
         self.store = coordinator.store
         self.scope = coordinator.scope
+        self._cold_store = self.store.cold_store
         self._can_read_history = can_read_history or (lambda: True)
+        self._current_access = current_access or (lambda: "")
+        self._session_generation = session_generation or (lambda: "")
 
-    def _recent_history(self, matter_id: str | None, epoch: int, *, exchange_limit: int = 0) -> _RecentHistory:
-        """Use one event watermark for both reads. Never serve an old summary without its corrections."""
-        if not self._can_read_history():
+    def _access(self) -> str:
+        if (
+            self.coord.store is not self.store
+            or self.coord.scope is not self.scope
+            or self.store.cold_store is not self._cold_store
+            or getattr(self._cold_store, "closed", False)
+        ):
+            return ""
+        if self._can_read_history() and not getattr(self._cold_store, "session_only", False):
+            return "history"
+        return self._current_access()
+
+    def _recent_history(
+        self,
+        matter_id: str | None,
+        query: str,
+        *,
+        exchange_limit: int = 0,
+        include_tasks: bool = False,
+        task: TaskRecord | None = None,
+        artifact_ref: str | None = None,
+        resolve_reference: bool = False,
+    ) -> _RecentHistory:
+        """Build one authorized snapshot, including indirect lookups and the final task brief."""
+        access = self._access()
+        if not access:
             return _RecentHistory()
+        generation = self._session_generation()
+        bound_matter = self.coord.current_matter_id
+        conversation = self.coord.conversation_id
+        try:
+            epoch = self.store.context_epoch()
+        except sqlite3.ProgrammingError:
+            # A borrowed database may already be closed before its owner detaches it.
+            return _RecentHistory()
+        if not epoch:
+            return _RecentHistory()
+
+        def valid() -> bool:
+            return (
+                self._access() == access
+                and self._session_generation() == generation
+                and self.coord.current_matter_id == bound_matter
+                and self.coord.conversation_id == conversation
+                and self.store.context_epoch() == epoch
+            )
+
+        if access != "history":
+            # An active task is not permission to import Markdown, replay exchanges,
+            # discover old files or resume an engine thread.
+            active = self.store.current_tasks(matter_id)
+            current = next(
+                (t for t in active if task and (t.task_id, t.run_id) == (task.task_id, task.run_id)),
+                None,
+            )
+            rules: tuple[MemoryRule, ...] = ()
+            if access == "session" or current:
+                rules = tuple(
+                    self.scope.resolve_effective_rules(
+                        matter_id=matter_id if access == "session" else None,
+                        task_id=current.task_id if current else None,
+                        query_text=query,
+                        include_global=access == "session",
+                        current_only=True,
+                    )
+                )
+            if not valid():
+                return _RecentHistory()
+            return _RecentHistory(epoch=epoch, rules=rules, tasks=tuple(active[:8]) if include_tasks else ())
+
         try:
             seq = self.store.latest_seq(matter_id=matter_id)
             matter = self.store.get_matter(matter_id) if matter_id else None
-            if matter_id and (matter is None or matter.status != "active" or matter.summary_covered_seq > seq):
+            if matter_id and matter is None:
+                # The engine can be given a fresh task before its first matter
+                # row exists. Preserve its current generation only, never any
+                # history, rules, artifact, or authority to resume a thread.
+                if (
+                    task is not None
+                    and task.status == "queued"
+                    and task.privacy_epoch == epoch
+                    and not task.engine_thread_id
+                    and not artifact_ref
+                    and not seq
+                    and bound_matter in (None, matter_id)
+                    and self.store.get_task(task.task_id) is None
+                    and valid()
+                ):
+                    return _RecentHistory(epoch=epoch)
+                return _RecentHistory()
+            if matter and (matter.status != "active" or matter.summary_covered_seq > seq):
                 return _RecentHistory()
             facts = self._immediate_facts_for_matter(matter, seq) if matter else ()
             exchanges = self._recent_exchanges(matter_id, seq, exchange_limit) if exchange_limit else ()
-            if not self._can_read_history() or self.store.privacy_epoch() != epoch:
-                return _RecentHistory()
-            return _RecentHistory(
-                seq, matter.summary_md if matter else "", matter.summary_covered_seq if matter else 0, facts, exchanges
-            )
         except (sqlite3.Error, OSError, ValueError):
             return _RecentHistory()
+        if not valid():
+            return _RecentHistory()
+        rules = tuple(
+            self.scope.resolve_effective_rules(
+                matter_id=matter_id,
+                task_id=task.task_id if task else None,
+                query_text=query,
+                include_global=True,
+            )
+        )
+        if not valid():
+            return _RecentHistory()
+        tasks = tuple(self.store.list_tasks(matter_id=matter_id, limit=8)) if include_tasks and matter_id else ()
+        if tasks and not valid():
+            return _RecentHistory()
+        artifact = self.store.get_artifact_by_ref(artifact_ref) if artifact_ref else None
+        if resolve_reference and not artifact_ref and matter_id:
+            artifact = self.coord.resolve_artifact_reference(query, matter_id=matter_id).resolved
+        if artifact is not None and artifact.matter_id != matter_id:
+            artifact = None
+        artifacts: tuple[ArtifactRecord, ...] = ()
+        threads: tuple[str, ...] = ()
+        if task and matter_id:
+            if artifact_ref and not valid():
+                return _RecentHistory()
+            artifacts = tuple(self.store.list_artifacts(matter_id=matter_id, latest_only=True, limit=10))
+            if not valid():
+                return _RecentHistory()
+            runs = self.store.list_authorized_engine_runs(matter_id=matter_id)
+            threads = tuple(dict.fromkeys(r.thread_id for r in runs if r.thread_id))
+        if not valid():
+            return _RecentHistory()
+        return _RecentHistory(
+            seq=seq,
+            summary=matter.summary_md if matter else "",
+            covered_seq=matter.summary_covered_seq if matter else 0,
+            facts=facts,
+            exchanges=exchanges,
+            epoch=epoch,
+            rules=rules,
+            tasks=tasks,
+            artifact=artifact,
+            artifacts=artifacts,
+            threads=threads,
+        )
 
     def _immediate_facts_for_matter(self, matter: MatterRecord, through_seq: int) -> tuple[str, ...]:
         events = self.store.list_recent_events(
             matter_id=matter.matter_id,
             after_seq=matter.summary_covered_seq,
             through_seq=through_seq,
-            kinds=("fact_update", "verified_edit_diff", "action_evidence", "artifact_registered"),
+            kinds=("fact_update", "verified_edit_diff", "artifact_registered"),
             limit=60,
         )
+        # Keep a bounded receipt budget even when many newer facts would fill the tail.
+        events.extend(self.store.latest_action_evidence(matter.matter_id, through_seq))
         facts: list[str] = []
-        for ev in events:
+        for ev in sorted(events, key=lambda event: event.seq):
             p = ev.payload
             if ev.kind == "fact_update" and p.get("fact"):
                 facts.append(f"[最新事实 seq={ev.seq}] {p['fact']}")
             elif ev.kind == "verified_edit_diff" and p.get("summary"):
                 facts.append(f"[已验证改动 {p.get('before_ref', '')}→{p.get('after_ref', '')}] {p['summary']}")
             elif ev.kind == "artifact_registered" and p.get("ref"):
-                facts.append(f"[产出物 {p['ref']}] {p.get('title', '')} ({p.get('artifact_type', '')}, {p.get('verification_status', '')})")
-            elif ev.kind == "action_evidence" and p.get("action_summary"):
-                # Preserve exact 6-state evidence; never claim dispatched/unknown is completed.
-                facts.append(f"[动作证据] {p['action_summary']} -> {p.get('evidence_label', p.get('evidence_state', ''))}")
-        return tuple(facts)
+                facts.append(
+                    f"[产出物 {p['ref']}] {p.get('title', '')} ({p.get('artifact_type', '')}, {p.get('verification_status', '')})"
+                )
+            elif ev.kind == "action_evidence":
+                state = EvidenceState(p["evidence_state"])
+                summary = p.get("action_summary")
+                action = summary[:180] if isinstance(summary, str) and summary.strip() else f"seq={ev.seq}"
+                facts.append(f"[动作证据] {action} -> {state.value}（{state.label_zh()}）")
+        return self._fact_tail(tuple(facts), 60)
+
+    @staticmethod
+    def _fact_tail(facts: tuple[str, ...], limit: int) -> tuple[str, ...]:
+        """Reserve space for action evidence without changing the chronology of corrections."""
+        remaining = limit - sum(f.startswith("[动作证据]") for f in facts)
+        out = []
+        for fact in reversed(facts):
+            if fact.startswith("[动作证据]"):
+                out.append(fact)
+            elif remaining > 0:
+                out.append(fact)
+                remaining -= 1
+        return tuple(reversed(out))
 
     def _recent_exchanges(self, matter_id: str | None, through_seq: int, limit: int) -> tuple[dict[str, Any], ...]:
         events = self.store.list_recent_events(
@@ -151,18 +318,13 @@ class ContextViewBuilder:
         since_state_seq: int = 0,
     ) -> FastBrainContextView:
         eff_matter = matter_id if matter_id is not None else self.coord.current_matter_id
-        epoch = self.store.privacy_epoch()
-        rules = tuple(
-            self.scope.resolve_effective_rules(
-                matter_id=eff_matter,
-                query_text=query_text,
-                include_global=True,
-            )
+        history = self._recent_history(
+            eff_matter, query_text, exchange_limit=8, include_tasks=True, artifact_ref=self.coord.focus_artifact_ref
         )
-        history = self._recent_history(eff_matter, epoch, exchange_limit=8)
+        epoch, rules, tasks = history.epoch, history.rules, history.tasks
         summary_md, facts, latest_seq = history.summary, history.facts, history.seq
-
-        tasks = self.store.list_tasks(matter_id=eff_matter, limit=8) if eff_matter else []
+        if not epoch:
+            eff_matter = matter_id
         task_deltas = tuple(
             {
                 "task_id": t.task_id,
@@ -176,13 +338,7 @@ class ContextViewBuilder:
             for t in tasks
             if t.updated_at >= 0
         )
-        focus_art = (
-            self.store.get_artifact_by_ref(self.coord.focus_artifact_ref)
-            if self.coord.focus_artifact_ref
-            else None
-        )
-        if focus_art is not None and focus_art.matter_id != eff_matter:
-            focus_art = None
+        focus_art = history.artifact
         blocks: list[str] = [f"[AGENT_OS_STATE seq={latest_seq} matter={eff_matter or 'unbound'} epoch={epoch}]"]
         if rules:
             blocks.append(
@@ -196,7 +352,7 @@ class ContextViewBuilder:
         if summary_md:
             blocks.append("事项摘要：\n" + summary_excerpt(summary_md, 800))
         if facts:
-            blocks.append("实时事实与动作证据（以最新 seq 为准）：\n" + "\n".join(facts[-10:]))
+            blocks.append("实时事实与动作证据（以最新 seq 为准）：\n" + "\n".join(self._fact_tail(facts, 10)))
         if task_deltas and latest_seq >= since_state_seq:
             blocks.append(
                 "活跃任务状态：\n"
@@ -232,35 +388,20 @@ class ContextViewBuilder:
     ) -> LongformContextView:
         """Pure-text view: screen attachment and desktop auto-insert are strictly opt-in (default False)."""
         eff_matter = matter_id if matter_id is not None else self.coord.current_matter_id
-        epoch = self.store.privacy_epoch()
-        rules = tuple(
-            self.scope.resolve_effective_rules(
-                matter_id=eff_matter,
-                query_text=query_text,
-                include_global=True,
-            )
+        history = self._recent_history(
+            eff_matter, query_text, exchange_limit=10, artifact_ref=artifact_ref, resolve_reference=True
         )
-        history = self._recent_history(eff_matter, epoch, exchange_limit=10)
+        epoch, rules, art = history.epoch, history.rules, history.artifact
         summary_md, facts = history.summary, history.facts
-        art: ArtifactRecord | None = None
-        if artifact_ref:
-            candidate = self.store.get_artifact_by_ref(artifact_ref)
-            if candidate is not None and candidate.matter_id == eff_matter:
-                art = candidate
-        elif eff_matter:
-            res = self.coord.resolve_artifact_reference(query_text, matter_id=eff_matter)
-            art = res.resolved
-
+        if not epoch:
+            eff_matter = matter_id
         parts: list[str] = []
         if rules:
-            parts.append(
-                "当前生效规则：\n"
-                + "\n".join(f"- [{r.rule_key}] {r.value}" for r in rules)
-            )
+            parts.append("当前生效规则：\n" + "\n".join(f"- [{r.rule_key}] {r.value}" for r in rules))
         if summary_md:
             parts.append("事项背景：\n" + summary_excerpt(summary_md, 1200))
         if facts:
-            parts.append("最新事实与证据：\n" + "\n".join(facts[-12:]))
+            parts.append("最新事实与证据：\n" + "\n".join(self._fact_tail(facts, 12)))
         if art is not None:
             parts.append(
                 f"当前引用产出物：{art.ref}（{art.title}，类型 {art.artifact_type}，状态 {art.verification_status}）\n"
@@ -288,24 +429,12 @@ class ContextViewBuilder:
     ) -> SlowBrainContextView:
         """Strictly isolated task view for Codex: only current matter rules, facts, and authorized threads."""
         eff_matter = task.matter_id
-        epoch = self.store.privacy_epoch()
-        rules = tuple(
-            self.scope.resolve_effective_rules(
-                matter_id=eff_matter,
-                task_id=task.task_id,
-                query_text=f"{raw_utterance} {intent_hint}",
-                include_global=True,
-            )
+        history = self._recent_history(
+            eff_matter, f"{raw_utterance} {intent_hint}", task=task, artifact_ref=target_artifact_ref
         )
-        history = self._recent_history(eff_matter, epoch)
+        epoch, rules = history.epoch, history.rules
         summary_md, covered_seq, facts = history.summary, history.covered_seq, history.facts
-        artifacts = tuple(self.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=10)) if eff_matter else ()
-        runs = self.store.list_authorized_engine_runs(matter_id=eff_matter) if eff_matter else []
-        thread_ids = tuple(dict.fromkeys(r.thread_id for r in runs if r.thread_id))
-
-        target_art = self.store.get_artifact_by_ref(target_artifact_ref) if target_artifact_ref else None
-        if target_art is not None and target_art.matter_id != eff_matter:
-            target_art = None
+        artifacts, thread_ids, target_art = history.artifacts, history.threads, history.artifact
 
         sections = [
             f"任务 ID：{task.task_id}（run_id={task.run_id}，target={task.target_id}）",
@@ -328,7 +457,7 @@ class ContextViewBuilder:
         if summary_md:
             sections.append(f"事项历史摘要（截至 seq={covered_seq}）：\n{summary_md}")
         if facts:
-            sections.append("摘要之后的最新实时事实（优先级高于旧摘要）：\n" + "\n".join(facts))
+            sections.append("最新事实与动作证据（优先级高于旧摘要）：\n" + "\n".join(facts))
         if artifacts:
             sections.append(
                 "本事项可用产出物版本：\n"

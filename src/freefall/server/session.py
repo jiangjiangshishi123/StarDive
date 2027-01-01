@@ -1192,8 +1192,12 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
-        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
-        self.live_mac_client = data.get("client") == "StarDive.app/0.0"
+        # Older Mac builds may omit `platform`. Accept any canonical `StarDive.app/<major>.<minor>`
+        # client label (matching `bump_version.py`), never as an authority check.
+        client_label = data.get("client")
+        self.live_mac_client = isinstance(client_label, str) and bool(
+            re.fullmatch(r"StarDive\.app/\d+\.\d+", client_label)
+        )
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -3126,15 +3130,36 @@ class Session:
             self.coordinator.set_current_matter(prev_matter)
         store = self.agent_os_store
 
-        def history_enabled() -> bool:
+        coord, bound_store = self.coordinator, store.cold_store
+
+        def attached() -> bool:
             return (
-                self.memory_on
+                self.coordinator is coord
+                and self.agent_os_store is store
+                and store.cold_store is bound_store
                 and not self._closed
                 and not self._pending_fastbrain_purge
-                and self.agent_os_store is store
+                and not getattr(bound_store, "closed", False)
             )
 
-        self.context_views = ContextViewBuilder(self.coordinator, can_read_history=history_enabled)
+        def history_enabled() -> bool:
+            return attached() and self.memory_on and not getattr(bound_store, "session_only", False)
+
+        def current_access() -> str:
+            if not attached() or self.memory_on:
+                return ""
+            if self._client_memory_enabled is None:
+                return "session"
+            if bound_store.path == ":memory:":
+                return "session" if getattr(bound_store, "session_only", False) else "task"
+            return ""
+
+        self.context_views = ContextViewBuilder(
+            coord,
+            can_read_history=history_enabled,
+            current_access=current_access,
+            session_generation=lambda: self.voice_session_id,
+        )
         # A retained, finished job permits local consolidation only. Keep the existing provider boundary.
         self.consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: self.job is None)
         self.consolidator_scheduler = AgentOSConsolidationScheduler(
@@ -4535,7 +4560,7 @@ class Session:
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
-                            eou_default_silence_ms=450,
+                            eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
                     candidate_agent = QwenDirectLiveAgent(

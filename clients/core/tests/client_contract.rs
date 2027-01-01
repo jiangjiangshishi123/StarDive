@@ -2224,6 +2224,27 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
 }
 
 #[test]
+fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("file_fallback_cases.json");
+    let BrainEvent::Error(text) = BrainEvent::parse(&file["text"].to_string()).unwrap() else {
+        panic!("expected a standalone task failure");
+    };
+    let BrainEvent::LiveTranscript(live) = BrainEvent::parse(&file["live"].to_string()).unwrap() else {
+        panic!("expected a non-final Live notice");
+    };
+    assert_eq!(text.code, "task");
+    assert_eq!(text.category.as_deref(), Some("task"));
+    assert_eq!(text.terminal, Some(true));
+    assert_eq!(text.message, "未能确认文件已生成。");
+    assert_eq!(live.role, brain::Speaker::Agent);
+    assert_eq!(live.is_final, Some(false));
+    assert_eq!(live.text, text.message);
+    assert!(live.kind.is_none());
+}
+
+#[test]
 fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
 
@@ -2295,6 +2316,21 @@ fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     assert_eq!(cap["rule"], "R-TIME-11");
     assert_eq!(cap["macos"]["status"], "implemented");
     assert_eq!(cap["windows"]["status"], "implemented");
+}
+
+#[test]
+fn matter_context_follows_the_explicit_memory_setting() {
+    let file: Value = load_contract_json("matter_context_cases.json");
+    let settings = file["settings"].as_array().unwrap();
+    assert_eq!(settings.len(), 2);
+    for (case, enabled) in settings.iter().zip([true, false]) {
+        assert_eq!(case["type"], ev::MEMORY_SET);
+        let data: brain::MemorySet = serde_json::from_value(case["data"].clone()).unwrap();
+        assert!(data.text.is_empty() && data.clear.is_none());
+        assert_eq!(data.enabled, Some(enabled));
+        assert_eq!(case["expected_history"], enabled);
+        assert_eq!(serde_json::to_value(data).unwrap(), case["data"]);
+    }
 }
 
 #[test]

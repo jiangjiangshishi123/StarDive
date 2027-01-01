@@ -42,6 +42,7 @@ _MD_KEYED_BULLET_RE = re.compile(
     r"(?:\s*\(条件[:：]\s*(?P<cond>[^)]+)\))?\s*[:：]\s*(?P<val>.+?)\s*$"
 )
 _MD_PLAIN_BULLET_RE = re.compile(r"^\s*[-*]\s+(?P<val>.+?)\s*$")
+_ACTIVE_TASK_STATUSES = ("running", "queued", "awaiting_approval", "pending_verification")
 
 
 def _slugify(name: str, fallback: str) -> str:
@@ -90,6 +91,9 @@ class AgentOSStore:
         markdown_dir: str | Path | None = None,
     ) -> None:
         self._owns_cold_store = cold_store is None
+        # Identify only writes made through this binding. Do not cache rule text or task contents.
+        self._local_rule_versions: dict[str, float] = {}
+        self._active_task_versions: dict[str, tuple[int, float]] = {}
         self.cold_store = cold_store or ColdMemoryStore(
             db_path,
             encrypt=encrypt,
@@ -151,6 +155,8 @@ class AgentOSStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_os_events_matter_seq
                     ON os_events(matter_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_os_action_evidence
+                    ON os_events(matter_id, seq) WHERE kind = 'action_evidence';
                 CREATE INDEX IF NOT EXISTS idx_os_events_conv_seq
                     ON os_events(conversation_id, seq);
                 CREATE TABLE IF NOT EXISTS os_tasks (
@@ -230,6 +236,14 @@ class AgentOSStore:
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
             return int(row[0]) if row else 1
+
+    def context_epoch(self) -> int:
+        """No view or summary can use a store in the middle of a clear."""
+        with self._lock:
+            values = dict(
+                self.db.execute("SELECT key, value FROM os_meta WHERE key IN ('privacy_epoch', 'pending_purge_epoch')")
+            )
+            return int(values.get("privacy_epoch", 0)) if values.get("pending_purge_epoch") == "0" else 0
 
     def _bump_privacy_epoch_locked(self) -> int:
         row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
@@ -391,6 +405,7 @@ class AgentOSStore:
         *,
         covered_seq: int,
         expected_privacy_epoch: int,
+        expected_covered_seq: int | None = None,
     ) -> bool:
         """Update async matter summary only if privacy_epoch matches and covered_seq advances."""
         if _is_unsafe_memory_text(summary_md):
@@ -407,16 +422,20 @@ class AgentOSStore:
             if row is None:
                 return False
             cur_covered = int(row[0] or 0)
-            if covered_seq < cur_covered:
+            if covered_seq < cur_covered or (expected_covered_seq is not None and cur_covered != expected_covered_seq):
                 return False
-            self.db.execute(
+            updated = self.db.execute(
                 """
                 UPDATE os_matters
                 SET summary_md_enc = ?, summary_covered_seq = ?, updated_at = ?
-                WHERE matter_id = ?
+                WHERE matter_id = ? AND status = 'active' AND summary_covered_seq = ?
+                  AND (SELECT value FROM os_meta WHERE key = 'privacy_epoch') = ?
+                  AND (SELECT value FROM os_meta WHERE key = 'pending_purge_epoch') = '0'
                 """,
-                (self._seal(safe_summary), int(covered_seq), now, matter_id),
+                (self._seal(safe_summary), int(covered_seq), now, matter_id, cur_covered, str(expected_privacy_epoch)),
             )
+            if not updated.rowcount:
+                return False
         self.sync_matter_markdown(matter_id)
         return True
 
@@ -497,12 +516,16 @@ class AgentOSStore:
             return [self._sanitize_payload(v) for v in value]
         return value
 
-    def _row_to_event(self, row: tuple[Any, ...]) -> EventRecord:
+    def _row_to_event(self, row: tuple[Any, ...], *, strict: bool = True) -> EventRecord:
         try:
+            if not isinstance(row[7], str):
+                raise ValueError("invalid event storage")
             payload = json.loads(self._open(row[7]))
             if not isinstance(payload, dict):
-                payload = {}
-        except ValueError:
+                raise ValueError("invalid event payload")
+        except (ValueError, RecursionError):
+            if strict:
+                raise ValueError("unreadable event") from None
             payload = {}
         return EventRecord(
             seq=int(row[0]),
@@ -525,9 +548,14 @@ class AgentOSStore:
         after_seq: int = 0,
         kinds: Sequence[str] = (),
         limit: int = 200,
+        strict: bool = False,
+        through_seq: int | None = None,
     ) -> list[EventRecord]:
         clauses = ["seq > ?"]
         params: list[Any] = [int(after_seq)]
+        if through_seq is not None:
+            clauses.append("seq <= ?")
+            params.append(through_seq)
         if conversation_id is not None:
             clauses.append("conversation_id = ?")
             params.append(conversation_id)
@@ -546,7 +574,7 @@ class AgentOSStore:
         params.append(max(1, int(limit)))
         with self._lock:
             rows = self.db.execute(sql, tuple(params)).fetchall()
-            return [self._row_to_event(r) for r in rows]
+            return [self._row_to_event(r, strict=strict) for r in rows]
 
     def list_recent_events(
         self,
@@ -571,15 +599,63 @@ class AgentOSStore:
         if conversation_id is not None:
             sql += " AND conversation_id = ?"
             params.append(conversation_id)
-        sql += " ORDER BY seq DESC LIMIT ?"
-        params.append(int(limit))
+        events: list[EventRecord] = []
         with self._lock:
-            rows = self.db.execute(sql, tuple(params)).fetchall()
-            events = [self._row_to_event(row) for row in reversed(rows)]
-            # The archival reader tolerates damaged JSON as {}. A live view cannot ignore a lost correction.
-            if any(not event.payload for event in events):
-                raise ValueError("unreadable recent event")
-            return events
+            for row in self.db.execute(sql + " ORDER BY seq DESC", tuple(params)):
+                event = self._row_to_event(row)
+                if event.payload:  # A valid empty object consumes no slot in the live tail.
+                    events.append(event)
+                    if len(events) == limit:
+                        break
+        return events[::-1]
+
+    def latest_action_evidence(self, matter_id: str, through_seq: int) -> list[EventRecord]:
+        """Read the newest valid receipt per action independently of summary coverage.
+
+        Keys are inside the protected payload. Preserve unresolved outcomes ahead of
+        settled ones and never equate two actions merely because their labels match.
+        """
+        pending: list[EventRecord] = []
+        other: dict[tuple[bool, str], EventRecord] = {}
+        seen: set[str] = set()
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT seq, event_id, conversation_id, matter_id, task_id, kind, source,
+                       payload_enc, privacy_epoch, created_at FROM os_events
+                WHERE matter_id = ? AND kind = 'action_evidence' AND seq <= ? ORDER BY seq DESC
+                """,
+                (matter_id, through_seq),
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                payload = event.payload
+                try:
+                    state = EvidenceState(payload.get("evidence_state"))
+                except ValueError:
+                    continue
+                raw_key = payload.get("action_key")
+                keyed = isinstance(raw_key, str) and bool(raw_key.strip()) and raw_key != "[redacted_secret]"
+                key = (keyed, str(raw_key) if keyed else event.event_id)
+                if keyed and key[1] in seen:
+                    continue
+                # A later unstarted attempt cannot clear a previous effect or refusal.
+                # Only an actual outcome updates ConversationCoordinator's replay guard.
+                if state in (EvidenceState.PLANNED, EvidenceState.NOT_EXECUTED):
+                    if len(other) < 2:
+                        other.setdefault(key, event)
+                    continue
+                if keyed:
+                    seen.add(key[1])
+                other.pop(key, None)
+                if state == EvidenceState.VERIFIED:
+                    if len(other) < 2:
+                        other[key] = event
+                else:
+                    pending.append(event)
+                    if len(pending) == 6:
+                        break
+        return [*pending, *other.values()]
 
     def latest_seq(self, *, matter_id: str | None = None) -> int:
         with self._lock:
@@ -662,7 +738,26 @@ class AgentOSStore:
                     now,
                 ),
             )
+            if task.status in _ACTIVE_TASK_STATUSES:
+                self._active_task_versions[task.task_id] = (next_rev, now)
+            else:
+                self._active_task_versions.pop(task.task_id, None)
         return self.get_task(task.task_id)
+
+    def current_tasks(self, matter_id: str | None) -> list[TaskRecord]:
+        """Restrict temporary task state to active revisions written by this binding."""
+        with self._lock:
+            tasks = []
+            for task_id, version in tuple(self._active_task_versions.items()):
+                task = self.get_task(task_id)
+                if (
+                    task
+                    and (task.revision, task.updated_at) == version
+                    and task.matter_id == matter_id
+                    and task.status in _ACTIVE_TASK_STATUSES
+                ):
+                    tasks.append(task)
+            return sorted(tasks, key=lambda t: t.updated_at, reverse=True)
 
     def _row_to_task(self, row: tuple[Any, ...]) -> TaskRecord:
         try:
@@ -1005,6 +1100,9 @@ class AgentOSStore:
                     now,
                 ),
             )
+            self._local_rule_versions[rid] = now
+            if effective_supersedes:
+                self._local_rule_versions.pop(effective_supersedes, None)
         rec = self.get_rule(rid)
         if scope_kind == RuleScope.MATTER and scope_id:
             self.sync_matter_markdown(scope_id)
@@ -1067,6 +1165,7 @@ class AgentOSStore:
         scope_id: str | None = None,
         active_only: bool = True,
         now: float | None = None,
+        current_only: bool = False,
     ) -> list[MemoryRule]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1088,7 +1187,9 @@ class AgentOSStore:
         cur_now = time.time() if now is None else now
         with self._lock:
             rows = self.db.execute(sql, tuple(params)).fetchall()
-            rules = [self._row_to_rule(r) for r in rows]
+            rules = [
+                self._row_to_rule(r) for r in rows if not current_only or self._local_rule_versions.get(r[0]) == r[12]
+            ]
         if active_only:
             rules = [r for r in rules if r.expires_at is None or r.expires_at > cur_now]
         return rules

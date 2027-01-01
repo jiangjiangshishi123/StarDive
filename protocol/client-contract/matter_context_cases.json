@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-24",
+  "settings": [
+    {"type": "memory.set", "data": {"text": "", "enabled": true}, "expected_history": true},
+    {"type": "memory.set", "data": {"text": "", "enabled": false}, "expected_history": false}
+  ],
+  "receipts": [
+    {"key": "submit", "state": "unknown", "label": "结果不明禁止重放"},
+    {"key": "share", "state": "denied", "label": "已拒绝禁止绕过"},
+    {"key": "send", "state": "dispatched", "label": "已派发待核实"}
+  ]
+}

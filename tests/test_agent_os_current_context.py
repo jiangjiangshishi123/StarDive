@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -403,3 +404,489 @@ def test_original_idle_path_keeps_provider_scope_and_redaction(tmp_path, monkeyp
             await session.close()
 
     asyncio.run(run())
+
+
+def _matter_cases():
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "protocol/client-contract/matter_context_cases.json"
+    return json.loads(source.read_text(encoding="utf-8"))
+
+
+def _prompts(coord):
+    fast, long = _views(coord)
+    brief = _brief(coord)
+    return ((fast, fast.prompt_tail_block), (long, long.context_block), (brief, brief.brief_text))
+
+
+def test_matter_context_keeps_receipts_after_digest_and_long_fact_tail(tmp_path):
+    from freefall.stardive.agent_os.models import EvidenceState
+
+    async def run():
+        session = _session(tmp_path)
+        try:
+            coord, store = session.coordinator, session.agent_os_store
+            coord.set_current_matter("A")
+            session.job = asyncio.create_task(asyncio.sleep(0))
+            await session.job
+            scheduler = session.consolidator_scheduler
+            covered = _event(store, fact="first")
+            assert await scheduler.run_once() == 1
+            for case in _matter_cases()["receipts"]:
+                assert coord.record_action_evidence(
+                    task_id="T",
+                    action_key=case["key"],
+                    action_summary=f"step-{case['key']}",
+                    evidence_state=EvidenceState(case["state"]),
+                    detail="private-detail",
+                )
+            assert await scheduler.run_once() == 0
+            assert store.get_matter("A").summary_covered_seq == covered
+            for i in range(402):
+                _event(store, fact=f"revision-{i}")
+            for _ in range(3):
+                assert await scheduler.run_once() == 1
+                for view, text in _prompts(coord):
+                    assert len(view.immediate_facts) <= 60
+                    assert "revision-401" in text and "private-detail" not in text
+                    for case in _matter_cases()["receipts"]:
+                        assert text.count(case["label"]) == 1
+                        assert any(case["label"] in line for line in view.immediate_facts)
+            assert await scheduler.run_once() == 0
+            # Reconnection keeps matter evidence, but never the previous conversation's raw dialogue.
+            _event(store, "user_input", raw_text="unrelated-raw-dialogue")
+            reconnected = ConversationCoordinator(store, conversation_id="next")
+            reconnected.set_current_matter("A")
+            for view, text in _prompts(reconnected):
+                assert "unrelated-raw-dialogue" not in str(view)
+                assert "结果不明禁止重放" in text
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["action_evidence", "fact_update", "assistant_reply", "visual_drift_notice"])
+def test_non_digestible_pages_do_not_starve_the_next_fact(coord, kind):
+    from freefall.stardive.agent_os.memory_scope import DeepSeekMemoryConsolidator
+
+    store = coord.store
+    coord.set_current_matter("A")
+    consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: False)
+    for i in range(405):
+        if kind == "action_evidence":
+            _event(store, kind, action_key="key", action_summary=f"operation-{i}", evidence_state="unknown")
+        else:
+            _event(store, kind)
+    assert not asyncio.run(consolidator.consolidate_matter("A"))
+    assert store.get_matter("A").summary_covered_seq == 0
+    final = _event(store, fact="visible-update")
+    assert asyncio.run(consolidator.consolidate_matter("A"))
+    matter = store.get_matter("A")
+    assert matter.summary_covered_seq == final and "visible-update" in matter.summary_md
+    if kind == "action_evidence":
+        for _, text in _prompts(coord):
+            assert "operation-404" in text and "operation-403" not in text
+
+
+def test_action_state_is_scoped_bounded_and_never_inferred_from_descriptions(coord):
+    coord.set_current_matter("A")
+    store = coord.store
+    for i in range(24):
+        _event(
+            store,
+            "action_evidence",
+            action_key=f"op{i}",
+            action_summary=f"step{i}-" + "较长的操作说明 " * 260,
+            evidence_state="denied",
+        )
+    _event(store, "action_evidence", action_key="pending", action_summary="same text", evidence_state="unknown")
+    _event(store, "action_evidence", action_key="other", action_summary="same text", evidence_state="dispatched")
+    _event(store, "action_evidence", action_key="other", action_summary="checked", evidence_state="verified")
+    _event(store, "action_evidence", action_key="pending", action_summary="bad", evidence_state="nonsense")
+    _event(
+        store, "action_evidence", matter="B", action_key="pending", action_summary="foreign", evidence_state="verified"
+    )
+    for view, text in _prompts(coord):
+        assert "same text -> unknown" in text and "checked -> verified" in text
+        assert "dispatched" not in text and "foreign" not in text and "nonsense" not in text
+        assert "step23-" in text and "step0-" not in text
+        assert len(view.immediate_facts) <= 8
+        assert len("\n".join(view.immediate_facts)) <= 2000
+    coord.set_current_matter("B")
+    for view in _views(coord):
+        assert not any("same text" in line for line in view.immediate_facts)
+
+
+def test_new_evidence_during_a_read_waits_for_the_next_view(coord, monkeypatch):
+    coord.set_current_matter("A")
+    store = coord.store
+    _event(store, "action_evidence", action_key="op", action_summary="first", evidence_state="unknown")
+    latest = store.latest_seq
+
+    def append(**kwargs):
+        cutoff = latest(**kwargs)
+        _event(store, "action_evidence", action_key="op", action_summary="second", evidence_state="verified")
+        return cutoff
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "latest_seq", append)
+        view = ContextViewBuilder(coord).build_fast_brain_view(query_text="query")
+    assert "first -> unknown" in view.prompt_tail_block and "second" not in view.prompt_tail_block
+    for _, text in _prompts(coord):
+        assert "second -> verified" in text and "first" not in text
+
+
+@pytest.mark.parametrize("kind", ["fact_update", "user_input", "assistant_reply", "action_evidence"])
+def test_empty_object_skipped_before_applying_view_limits(coord, kind):
+    coord.set_current_matter("A")
+    store = coord.store
+    assert store.update_matter_summary("A", "initial", covered_seq=0, expected_privacy_epoch=store.privacy_epoch())
+    _event(store, fact="correction")
+    _event(store, "user_input", raw_text="question")
+    for _ in range(72):
+        _event(store, kind)
+    for view, text in _prompts(coord):
+        assert "initial" in text and "correction" in text
+        if hasattr(view, "recent_exchanges"):
+            assert [row["text"] for row in view.recent_exchanges] == ["question"]
+
+
+@pytest.mark.parametrize("invalid", ["[]", "null", "truncated", "ENC:invalid"])
+def test_unreadable_payload_does_not_authorize_a_digest_or_stale_history(invalid):
+    from freefall.stardive.agent_os.memory_scope import DeepSeekMemoryConsolidator
+
+    with closing(AgentOSStore(encrypt=True)) as store:
+        coord = ConversationCoordinator(store, conversation_id="current")
+        coord.set_current_matter("A")
+        store.upsert_matter(matter_id="A", title="A")
+        assert store.update_matter_summary("A", "old", covered_seq=0, expected_privacy_epoch=store.privacy_epoch())
+        seq = _event(store, fact="lost")
+        with store.db:
+            store.db.execute("UPDATE os_events SET payload_enc=? WHERE seq=?", (invalid, seq))
+        _event(store, fact="another")
+        assert store.list_events()[0].payload == {}
+        for view, text in _prompts(coord):
+            assert not view.immediate_facts and "old" not in text
+        consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: False)
+        assert not asyncio.run(consolidator.consolidate_matter("A"))
+        assert store.get_matter("A").summary_covered_seq == 0
+
+
+def _add_history(coord):
+    from freefall.stardive.agent_os.models import EngineRunRecord, RuleScope
+
+    coord.set_current_matter("A")
+    store = coord.store
+    coord.scope.record_explicit_user_rule(matter_id=None, explicit_global=True, rule_key="format", value="prior-global")
+    coord.scope.record_explicit_user_rule(matter_id="A", rule_key="color", value="prior-color")
+    _event(store, "user_input", raw_text="prior-dialogue")
+    _event(store, fact="prior-fact")
+    task = TaskRecord(task_id="prior-task", matter_id="A", goal="prior-work", status="completed")
+    store.upsert_task(task)
+    store.upsert_rule(scope_kind=RuleScope.TASK, scope_id=task.task_id, rule_key="old", value="prior-rule")
+    art = coord.register_artifact(artifact_id="old", artifact_type="text", title="prior-file", summary="prior-body")
+    store.save_engine_run(EngineRunRecord("work", task.task_id, "A", "codex", "prior-thread", "completed"))
+    return art.ref
+
+
+def _context_views(views, ref):
+    task = TaskRecord(task_id="new", matter_id="A", goal="current-goal", status="queued")
+    return (
+        views.build_fast_brain_view(query_text="current"),
+        views.build_longform_view(query_text="current", artifact_ref=ref),
+        views.build_longform_view(query_text="current"),
+        views.build_slow_brain_view(task=task, raw_utterance="current", intent_hint="", target_artifact_ref=ref),
+    )
+
+
+@pytest.mark.parametrize("disk", [False, True])
+def test_history_callback_blocks_every_indirect_read(tmp_path, monkeypatch, disk):
+    with closing(AgentOSStore(db_path=tmp_path / "db" if disk else ":memory:")) as store:
+        store.upsert_matter(matter_id="A", title="A")
+        coord = ConversationCoordinator(store, conversation_id="current")
+        ref = _add_history(coord)
+        enabled = True
+        views = ContextViewBuilder(coord, can_read_history=lambda: enabled)
+        fast, long, auto, slow = _context_views(views, ref)
+        assert fast.task_deltas and fast.focus_artifact and fast.effective_rules
+        assert long.referenced_artifact and auto.referenced_artifact and slow.artifacts
+        assert slow.authorized_thread_ids == ("prior-thread",)
+        enabled = False
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("read from a disabled store")
+
+        for method in (
+            "list_tasks",
+            "get_artifact_by_ref",
+            "list_artifacts",
+            "list_authorized_engine_runs",
+            "list_rules",
+            "list_recent_events",
+            "import_edited_matter_rules",
+        ):
+            monkeypatch.setattr(store, method, forbidden)
+        result = _context_views(views, ref)
+        assert "prior-" not in str(result)
+        assert "current-goal" in result[-1].brief_text
+
+
+@pytest.mark.parametrize("change", ["disable", "pending", "forget", "switch"])
+@pytest.mark.parametrize("index", [0, 1, 3])
+def test_revocation_mid_view_discards_the_entire_snapshot(coord, monkeypatch, change, index):
+    store = coord.store
+    ref = _add_history(coord)
+    enabled = True
+    views = ContextViewBuilder(coord, can_read_history=lambda: enabled)
+    method = {0: "get_artifact_by_ref", 1: "get_artifact_by_ref", 3: "list_authorized_engine_runs"}[index]
+    original = getattr(store, method)
+
+    def revoke(*args, **kwargs):
+        nonlocal enabled
+        result = original(*args, **kwargs)
+        if change == "disable":
+            enabled = False
+        elif change == "pending":
+            with store.db:
+                store.db.execute("UPDATE os_meta SET value='1' WHERE key='pending_purge_epoch'")
+        elif change == "forget":
+            coord.forget_matter("A")
+        else:
+            coord.set_current_matter("B")
+        return result
+
+    monkeypatch.setattr(store, method, revoke)
+    if index == 0:
+        result = views.build_fast_brain_view(query_text="current")
+    elif index == 1:
+        result = views.build_longform_view(query_text="current", artifact_ref=ref)
+    else:
+        task = TaskRecord(task_id="new", matter_id="A", goal="current-goal", status="queued")
+        result = views.build_slow_brain_view(
+            task=task, raw_utterance="current", intent_hint="", target_artifact_ref=ref
+        )
+    assert "prior-" not in str(result)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("setting", _matter_cases()["settings"])
+def test_memory_setting_guards_persisted_context_without_erasing_records(tmp_path, platform, setting):
+    from freefall.stardive.context import ColdMemoryStore
+
+    async def run():
+        with closing(ColdMemoryStore(tmp_path / "test.db")) as cold:
+            session = _session(tmp_path, cold)
+            try:
+                ref = _add_history(session.coordinator)
+                session.platform = platform
+                await session.receive(json.dumps({"type": setting["type"], "data": setting["data"]}))
+                result = _context_views(session.context_views, ref)
+                assert ("prior-" in str(result)) is setting["expected_history"]
+                assert "current-goal" in result[-1].brief_text
+                assert session.agent_os_store.get_task("prior-task") is not None
+            finally:
+                await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["fresh", "unset", "off"])
+def test_only_current_constraints_survive_without_a_history_grant(tmp_path, mode):
+    from freefall.stardive.agent_os.models import RuleScope
+    from freefall.stardive.context import ColdMemoryStore
+
+    async def run():
+        with closing(ColdMemoryStore()) as cold:
+            session = Session(Config(provider="fake", stt="none", data_dir=str(tmp_path)))
+            if mode == "fresh":
+                session.set_memory("", enabled=False)
+                cold.session_only = True
+            coord = session.ensure_agent_os(cold_store=cold, start_scheduler=False)
+            try:
+                store = coord.store
+                store.upsert_matter(matter_id="A", title="A")
+                ref = _add_history(coord)
+                task = TaskRecord(task_id="new", matter_id="A", goal="current-goal", status="running")
+                store.upsert_task(task)
+                store.upsert_rule(scope_kind=RuleScope.TASK, scope_id="new", rule_key="style", value="current-task")
+                coord.scope.record_explicit_user_rule(
+                    matter_id=None, explicit_global=True, rule_key="format", value="current-style"
+                )
+                if mode == "off":
+                    session.set_memory("", enabled=False)
+                views = session.context_views
+                result = _context_views(views, ref)
+                assert [item["task_id"] for item in result[0].task_deltas] == ["new"]
+                assert "current-task" in result[-1].brief_text
+                for view in result:
+                    assert ("current-style" in str(view)) is (mode != "off")
+                    assert not view.immediate_facts
+                    for excluded in ("prior-thread", "prior-task", "prior-rule", "prior-file", "prior-dialogue"):
+                        assert excluded not in str(view)
+                assert await session.consolidator_scheduler.run_once() == 0
+                session.detach_agent_os_store(cold)
+                assert "current-style" not in str(_context_views(views, ref))
+            finally:
+                await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["summary", "pending"])
+def test_consolidation_drops_a_stale_write_at_the_same_watermark(coord, change):
+    from freefall.stardive.agent_os.memory_scope import DeepSeekMemoryConsolidator
+
+    store = coord.store
+    seq = _event(store, fact="current")
+
+    async def summarize(title, previous, events):
+        if change == "summary":
+            assert store.update_matter_summary(
+                "A", "winner", covered_seq=seq, expected_privacy_epoch=store.privacy_epoch()
+            )
+        else:
+            with store.db:
+                store.db.execute("UPDATE os_meta SET value='1' WHERE key='pending_purge_epoch'")
+        return "late"
+
+    runner = DeepSeekMemoryConsolidator(store, summarize_fn=summarize)
+    assert not asyncio.run(runner.consolidate_matter("A"))
+    assert store.get_matter("A").summary_md == ("winner" if change == "summary" else "")
+
+
+@pytest.mark.parametrize("disk", [True, False])
+def test_unset_memory_only_accepts_rules_written_through_this_binding(tmp_path, disk):
+    from freefall.stardive.context import ColdMemoryStore
+
+    async def run():
+        with closing(ColdMemoryStore(tmp_path / "temp.db" if disk else ":memory:")) as cold:
+            previous = ConversationCoordinator(AgentOSStore(cold))
+            previous.scope.record_explicit_user_rule(
+                matter_id=None, explicit_global=True, rule_key="old", value="prior-rule"
+            )
+            session = Session(Config(provider="fake", stt="none", data_dir=str(tmp_path)))
+            coord = session.ensure_agent_os(cold_store=cold, start_scheduler=False)
+            try:
+                coord.scope.record_explicit_user_rule(
+                    matter_id=None, explicit_global=True, rule_key="now", value="new-rule"
+                )
+                previous.scope.record_explicit_user_rule(
+                    matter_id=None, explicit_global=True, rule_key="late", value="foreign-rule"
+                )
+                fast = session.context_views.build_fast_brain_view(query_text="current")
+                assert [r.value for r in fast.effective_rules] == ["new-rule"]
+                session.set_memory("", enabled=False)
+                assert not session.context_views.build_fast_brain_view(query_text="current").effective_rules
+            finally:
+                await session.close()
+
+    asyncio.run(run())
+
+
+def test_closed_borrowed_store_never_leaks_an_old_view():
+    with closing(AgentOSStore()) as store:
+        coord = ConversationCoordinator(store, conversation_id="current")
+        store.upsert_matter(matter_id="A", title="A")
+        views = ContextViewBuilder(coord)
+        ref = _add_history(coord)
+        store.cold_store.close()
+        assert "prior-" not in str(_context_views(views, ref))
+
+
+def test_receipt_survives_many_settled_actions_and_a_corrupt_display_label(coord):
+    coord.set_current_matter("A")
+    store = coord.store
+    _event(
+        store,
+        "action_evidence",
+        action_key="first",
+        action_summary="unconfirmed",
+        evidence_state="unknown",
+        evidence_label="fake-success",
+    )
+    for i in range(410):
+        _event(
+            store, "action_evidence", action_key=f"done-{i}", action_summary=f"completed-{i}", evidence_state="verified"
+        )
+    for view, text in _prompts(coord):
+        assert "unconfirmed -> unknown" in text and "结果不明禁止重放" in text
+        assert "fake-success" not in text and len(view.immediate_facts) <= 8
+        assert "completed-409" in text
+
+
+def test_blank_fact_cannot_advance_an_existing_summary(coord):
+    from freefall.stardive.agent_os.memory_scope import DeepSeekMemoryConsolidator
+
+    store = coord.store
+    assert store.update_matter_summary("A", "first", covered_seq=0, expected_privacy_epoch=store.privacy_epoch())
+    _event(store, fact="  ")
+    consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: False)
+    assert not asyncio.run(consolidator.consolidate_matter("A"))
+    assert store.get_matter("A").summary_covered_seq == 0
+
+
+@pytest.mark.parametrize("attempt", ["planned", "not_executed"])
+def test_unstarted_attempt_cannot_verify_an_earlier_unknown_action(coord, attempt):
+    from freefall.stardive.agent_os.models import EvidenceState
+
+    coord.set_current_matter("A")
+    for state in (EvidenceState.UNKNOWN, EvidenceState(attempt)):
+        assert coord.record_action_evidence(
+            task_id="T", action_key="submission", action_summary="submit", evidence_state=state
+        )
+    assert not coord.can_replay_or_escalate("submission")[0]
+    for _, text in _prompts(coord):
+        assert "submit -> unknown" in text
+    assert coord.record_action_evidence(
+        task_id="T", action_key="submission", action_summary="submit", evidence_state=EvidenceState.VERIFIED
+    )
+    for _, text in _prompts(coord):
+        assert "submit -> verified" in text and "unknown" not in text
+
+
+def test_revoked_during_rule_resolution_does_not_read_artifacts_or_threads(coord, monkeypatch):
+    ref = _add_history(coord)
+    enabled = True
+    builder = ContextViewBuilder(coord, can_read_history=lambda: enabled)
+    resolve = coord.scope.resolve_effective_rules
+
+    def revoke(**kwargs):
+        nonlocal enabled
+        rules = resolve(**kwargs)
+        enabled = False
+        return rules
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("authorization ended during rule resolution")
+
+    monkeypatch.setattr(coord.scope, "resolve_effective_rules", revoke)
+    for method in ("get_artifact_by_ref", "list_artifacts", "list_authorized_engine_runs"):
+        monkeypatch.setattr(coord.store, method, forbidden)
+    task = TaskRecord(task_id="new", matter_id="A", goal="current-goal", status="queued")
+    view = builder.build_slow_brain_view(task=task, raw_utterance="current", intent_hint="", target_artifact_ref=ref)
+    assert "prior-" not in str(view)
+
+
+@pytest.mark.parametrize("case", ["new", "unrelated", "old_generation", "unreadable", "bound_elsewhere", "revoked"])
+def test_current_run_without_a_matter_has_no_implicit_history(case):
+    # An independent engine can receive a queued task before its matter row
+    # has been materialized. An empty view must not invalidate this new run.
+    with closing(AgentOSStore()) as store:
+        coord = ConversationCoordinator(store, conversation_id="current")
+        if case == "old_generation":
+            store.purge_all()
+        if case in ("unrelated", "bound_elsewhere"):
+            store.upsert_matter(matter_id="Other", title="Elsewhere")
+            _event(store, matter="Other", fact="earlier")
+            if case == "bound_elsewhere":
+                coord.set_current_matter("Other")
+        if case == "unreadable":
+            _event(store, matter="A", fact="orphaned")
+        reader = ContextViewBuilder(coord, can_read_history=lambda: case != "revoked")
+        task = TaskRecord(task_id="new", matter_id="A", goal="生成季度报告", status="queued", run_id="now")
+        view = reader.build_slow_brain_view(task=task, raw_utterance=task.goal, intent_hint="")
+        assert view.privacy_epoch == (store.privacy_epoch() if case in ("new", "unrelated") else 0)
+        assert not view.effective_rules and not view.immediate_facts and not view.artifacts
+        assert not view.authorized_thread_ids and not view.summary_covered_seq
+        assert "earlier" not in view.brief_text and "orphaned" not in view.brief_text

@@ -169,6 +169,7 @@ class MemoryScopeManager:
         task_id: str | None = None,
         query_text: str = "",
         include_global: bool = True,
+        current_only: bool = False,
     ) -> list[MemoryRule]:
         """Return only currently active, applicable rules in deterministic precedence order.
 
@@ -176,7 +177,7 @@ class MemoryScopeManager:
         unconditional rule ('普通品牌版本' or ''), and task rules override matter rules, which
         override global preferences.
         """
-        if matter_id:
+        if matter_id and not current_only:
             # Respect manual user edits to the matter's readable rules.md file.
             self.store.import_edited_matter_rules(matter_id)
 
@@ -191,7 +192,9 @@ class MemoryScopeManager:
 
         now = time.time()
         for scope_rank, skind, sid in scopes:
-            for rule in self.store.list_rules(scope_kind=skind, scope_id=sid, active_only=True, now=now):
+            for rule in self.store.list_rules(
+                scope_kind=skind, scope_id=sid, active_only=True, now=now, current_only=current_only
+            ):
                 matched, specificity = _match_condition(rule.condition, query_text)
                 if not matched:
                     continue
@@ -368,46 +371,67 @@ class DeepSeekMemoryConsolidator:
 
     async def consolidate_matter(self, matter_id: str, *, can_continue: Callable[[], bool] | None = None) -> bool:
         """Incrementally summarize events after `summary_covered_seq` with privacy_epoch fencing."""
-        snapshot_epoch = self.store.privacy_epoch()
+        snapshot_epoch = self.store.context_epoch()
+        if not snapshot_epoch:
+            return False
         matter = self.store.get_matter(matter_id)
         if matter is None or matter.status != "active":
             return False
 
-        new_events = self.store.list_events(
-            matter_id=matter_id,
-            after_seq=matter.summary_covered_seq,
-            limit=200,
-        )
-        if not new_events:
-            return False
-        target_seq = new_events[-1].seq
-        compact_events = [
-            {
-                "seq": e.seq,
-                "kind": e.kind,
-                "source": e.source,
-                "payload": e.payload,
-            }
-            for e in new_events
-        ]
+        # Only a local digest may look past an empty page. Never send later pages
+        # to the provider, and never move the persisted cursor without a new summary.
+        local_only = self._summarize_fn is None and self._allow_provider is not None and not self._allow_provider()
+        through_seq = self.store.latest_seq(matter_id=matter_id)
+        cursor = matter.summary_covered_seq
+        while cursor < through_seq:
+            if (can_continue is not None and not can_continue()) or self.store.context_epoch() != snapshot_epoch:
+                return False
+            try:
+                events = self.store.list_events(
+                    matter_id=matter_id,
+                    after_seq=cursor,
+                    through_seq=through_seq,
+                    kinds=("fact_update", "verified_edit_diff", "artifact_registered") if local_only else (),
+                    limit=200,
+                    strict=True,
+                )
+            except ValueError:
+                return False
+            if not events:
+                return False
+            cursor = events[-1].seq
+            compact_events = [
+                {"seq": e.seq, "kind": e.kind, "source": e.source, "payload": e.payload}
+                for e in events
+                if e.payload and e.kind != "action_evidence"
+            ]
+            if local_only:
+                new_summary = self._offline_digest(matter.summary_md, compact_events)
+            elif not compact_events:
+                local_only = True
+                continue
+            elif self._summarize_fn is not None:
+                res = self._summarize_fn(matter.title, matter.summary_md, compact_events)
+                new_summary = await res if inspect.isawaitable(res) else str(res)
+            else:
+                new_summary = await self._summarize_with_deepseek(matter.title, matter.summary_md, compact_events)
 
-        if self._summarize_fn is not None:
-            res = self._summarize_fn(matter.title, matter.summary_md, compact_events)
-            new_summary = await res if inspect.isawaitable(res) else str(res)
-        elif self._allow_provider is not None and not self._allow_provider():
-            new_summary = self._offline_digest(matter.summary_md, compact_events)
-        else:
-            new_summary = await self._summarize_with_deepseek(matter.title, matter.summary_md, compact_events)
-
-        if not (new_summary or "").strip() or (can_continue is not None and not can_continue()):
-            return False
-        # Privacy epoch guard: if memory was purged or matter forgotten while LLM was in flight, reject write.
-        return self.store.update_matter_summary(
-            matter_id,
-            new_summary.strip(),
-            covered_seq=target_seq,
-            expected_privacy_epoch=snapshot_epoch,
-        )
+            summary = (new_summary or "").strip()
+            if not summary or summary == matter.summary_md.strip():
+                if self._summarize_fn is not None:
+                    return False
+                local_only = True
+                continue
+            if can_continue is not None and not can_continue():
+                return False
+            return self.store.update_matter_summary(
+                matter_id,
+                summary,
+                covered_seq=cursor,
+                expected_privacy_epoch=snapshot_epoch,
+                expected_covered_seq=matter.summary_covered_seq,
+            )
+        return False
 
     async def _summarize_with_deepseek(
         self,
@@ -455,14 +479,16 @@ class DeepSeekMemoryConsolidator:
         for ev in events:
             kind = ev["kind"]
             payload = ev["payload"]
-            if kind == "fact_update" and payload.get("fact"):
+            if kind == "fact_update" and str(payload.get("fact") or "").strip():
                 lines.append(f"- 事实更新：{payload['fact']}")
-            elif kind == "verified_edit_diff" and payload.get("summary"):
-                lines.append(f"- 已验证改动（{payload.get('before_ref', '')}→{payload.get('after_ref', '')}）：{payload['summary']}")
-            elif kind == "artifact_registered" and payload.get("ref"):
+            elif kind == "verified_edit_diff" and str(payload.get("summary") or "").strip():
+                lines.append(
+                    f"- 已验证改动（{payload.get('before_ref', '')}→{payload.get('after_ref', '')}）：{payload['summary']}"
+                )
+            elif kind == "artifact_registered" and str(payload.get("ref") or "").strip():
                 lines.append(f"- 产出物 `{payload['ref']}`：{payload.get('title', '')}")
         if not lines:
-            return existing_summary.strip()
+            return ""
         lines = existing_summary.strip().removeprefix(_LOCAL_DIGEST).splitlines() + lines
         if len(lines) > 40:
             lines = [lines[0], "…", *lines[-38:]]
