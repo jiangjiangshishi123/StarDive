@@ -6353,6 +6353,7 @@ class QwenDirectLiveAgent:
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
         zero_action_plain_reply = False
+        turn_used_slow_brain: bool
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
 

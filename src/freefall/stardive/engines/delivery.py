@@ -106,7 +106,7 @@ def _workspace_path(workdir: Path, name: str) -> Path | None:
 
 
 def snapshot_workdir(workdir: Path) -> dict[Path, tuple[int, int, int]]:
-    files = {}
+    files: dict[Path, tuple[int, int, int]] = {}
     if workdir.is_symlink():
         return files
     for root, dirs, names in os.walk(workdir):

@@ -27,6 +27,7 @@ from freefall.safety.gate import SafetyGate
 from freefall.stardive.agent_os.context_view import SlowBrainContextView
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.models import (
+    ArtifactRecord,
     EngineRunRecord,
     EvidenceState,
     TaskRecord,
@@ -375,7 +376,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         final_text = ""
         delivered_files: list[dict[str, Any]] = []
         changed: set[Path] = set()
-        registered = ()
+        registered: tuple[ArtifactRecord, ...] = ()
         client = None
 
         def revoked() -> bool:
