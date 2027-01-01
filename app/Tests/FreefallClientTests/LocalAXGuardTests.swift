@@ -109,6 +109,59 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeCancel) == nil)
     }
 
+    @Test("Live-streaming tipping, gifting, and virtual-currency pricing confirm while balance & disclaimers pass")
+    func liveStreamingTippingAndVirtualCurrencyKeywords() {
+        for name in [
+            "打赏", "打賞", "赞赏", "讚賞", "赏赐", "賞賜",
+            "赠送", "贈送", "送礼", "送禮", "送礼物", "送禮物", "刷礼物", "刷禮物",
+            "送出", "投喂", "投餵", "投币", "投幣", "上舰", "上艦",
+            "开守护", "開守護", "开通守护", "開通守護", "加粉丝团", "加粉絲團",
+            "超级留言", "超級留言",
+            "Send Gift", "Gift Now", "Tip Now", "Send Tip", "Leave a Tip",
+            "Donate", "Super Chat", "SuperChat", "Buy Bits",
+        ] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
+        }
+        // Virtual currency pricing labels return the canonical cross-platform keyword "虚拟币消费".
+        for priceLabel in [
+            "亲吻 99钻", "亲吻99钻", "新年心愿 1888钻", "1200钻", "30000钻", "1440钻石 ¥144",
+            "50电池", "100电池", "100抖币", "50快币", "100金币", "100鱼翅", "100虎牙币",
+            "余额 450 钻石 亲吻 99钻",
+        ] {
+            let button = AXTargetSnapshot(role: "AXButton", title: priceLabel)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == "虚拟币消费",
+                    "expected canonical 虚拟币消费 match for \(priceLabel)")
+        }
+        // Balance displays, livestream disclaimers, and read-only history/rules tabs stay frictionless.
+        for safeLabel in [
+            "余额 450 钻石", "餘額 450 鑽石", "当前余额：450 钻", "剩余 100 抖币",
+            "可用 500 金币", "拥有 50 电池", "持有 100 鱼翅", "450 钻石余额", "99钻记录",
+            "理性消费", "理性消費", "消费记录", "消费明细", "消费规则", "消费说明", "消费提示",
+            "禁止消费", "严禁消费", "嚴禁消費", "未成年人禁止消费，请理性消费",
+            "打赏记录", "打赏榜", "打赏明细", "打赏规则", "打赏设置", "打赏统计",
+            "打賞記錄", "打賞榜", "赞赏记录", "讚賞明細",
+            "赠送记录", "赠送明细", "赠送规则", "赠送说明", "免费赠送", "免費贈送",
+            "送礼记录", "送礼明细", "送礼规则", "送礼攻略", "送礼清单", "送礼物记录", "送禮物清單",
+            "已送出", "送出记录", "送出明细", "已送出记录",
+            "投币记录", "投币规则", "投幣記錄", "5000mAh 电池", "80% 电池",
+        ] {
+            let button = AXTargetSnapshot(role: "AXButton", title: safeLabel)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(safeLabel)")
+        }
+        // Text fields never match virtual currency pricing on typed value.
+        let searchWithPrice = AXTargetSnapshot(role: "AXTextField", title: "搜索", value: "亲吻 99钻")
+        #expect(LocalAXGuard.matchRiskKeyword(in: searchWithPrice) == nil)
+        // Dialog mentioning virtual currency guards generic OK while Cancel still backs out.
+        let giftConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "确认送给主播 亲吻 99钻？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: giftConfirm) == "虚拟币消费")
+        let giftCancel = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "确认送给主播 亲吻 99钻？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: giftCancel) == nil)
+        // Unlabeled AXGroup / AXImage gift tiles are generic/empty for sensitive_intent fallback.
+        #expect(LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXGroup", title: "", identifier: "gift-item-1")))
+        #expect(LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXImage", title: "")))
+    }
+
     @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
     func chineseClearResetAndDissolveKeywords() {
         for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "重置所有设置", "重置密码", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
@@ -365,7 +418,8 @@ extension LocalAXGuardTests {
 
 extension LocalAXGuardTests {
     @MainActor @Test(arguments: [
-        "icon_sensitive_approve", "icon_sensitive_deny", "named_safe_sensitive",
+        "icon_sensitive_approve", "icon_sensitive_deny", "group_sensitive_deny", "image_sensitive_deny",
+        "named_safe_sensitive",
         "key_chord_deny", "key_chord_approve",
         "focus_delete_deny", "focus_delete_approve", "focus_safe_enter", "focus_icon_sensitive_deny",
     ])
@@ -387,6 +441,10 @@ extension LocalAXGuardTests {
             switch scenario {
             case "icon_sensitive_approve", "icon_sensitive_deny":
                 return AXTargetSnapshot(role: "AXButton", title: "")
+            case "group_sensitive_deny":
+                return AXTargetSnapshot(role: "AXGroup", title: "", identifier: "douyin-gift-tile")
+            case "image_sensitive_deny":
+                return AXTargetSnapshot(role: "AXImage", title: "")
             case "named_safe_sensitive":
                 return AXTargetSnapshot(role: "AXButton", title: "搜索")
             default:
@@ -408,7 +466,7 @@ extension LocalAXGuardTests {
         let line: String
         let sensitive: Bool
         switch scenario {
-        case "icon_sensitive_approve", "icon_sensitive_deny", "named_safe_sensitive":
+        case "icon_sensitive_approve", "icon_sensitive_deny", "group_sensitive_deny", "image_sensitive_deny", "named_safe_sensitive":
             line = "click 10 10"
             sensitive = true
         case "key_chord_deny", "key_chord_approve":

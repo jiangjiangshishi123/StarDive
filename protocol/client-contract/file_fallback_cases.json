@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "rule": "R-FILE-01",
+  "request": "帮我生成一份季度汇报 PPT",
+  "claims": ["已为您生成季度汇报PPT。", "I have generated the report."],
+  "text": {"type": "error", "data": {"code": "task", "message": "未能确认文件已生成。", "terminal": true, "category": "task"}},
+  "live": {"type": "live.transcript", "data": {"role": "agent", "text": "未能确认文件已生成。", "final": false}},
+  "next_answer": {"role": "agent", "text": "第四季度从十月开始。", "final": true},
+  "turn_end": "incomplete",
+  "goal": "incomplete"
+}
