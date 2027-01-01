@@ -42,6 +42,7 @@ from freefall.providers.base import ProviderError
 from freefall.redact import MARK as REDACT_MARK
 from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.audio import CHUNK_BYTES, wait_for_qwen_session
+from freefall.stardive.completion_evidence import COMPLETION_EVIDENCE
 from freefall.stardive.context import ContextManager, contains_sensitive_secret, sanitize_memory_text
 from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
@@ -2500,6 +2501,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
             if recall_anchor not in user_text:
                 user_text = f"{recall_anchor}\n{user_text}" if user_text else recall_anchor
+
+        # Model-only guidance belongs after recall and snapshot assembly. A speculative
+        # audio preview has no user text and must never inherit the last turn's request.
+        if initial_user_text and getattr(context, "verify_completion", False) is True:
+            user_text = f"{user_text}\n{COMPLETION_EVIDENCE}"
 
         # Snapshot turn audio bytes before `_prestreamed.clear()` so a completed
         # primary pure-audio turn can pin bounded PCM in RAM for zero-ASR reconnect recovery.

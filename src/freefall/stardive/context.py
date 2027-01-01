@@ -1128,6 +1128,7 @@ class TurnRecord:
     assistant_text: str = ""
     receipt: str = ""
     recalled_frame: ScaledFrame | None = None
+    verify_completion: bool = False  # Transient, excluded from goals, memory and archives.
 
 
 _WINDOWS_SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
@@ -3691,6 +3692,10 @@ class ContextManager:
 
     def latest_turn_text(self) -> str:
         return self._window_turns[-1].user_text if self._window_turns else ""
+
+    @property
+    def verify_completion(self) -> bool:
+        return bool(self._window_turns and self._window_turns[-1].verify_completion)
 
     def latest_recalled_frame(self) -> ScaledFrame | None:
         return self._window_turns[-1].recalled_frame if self._window_turns else None

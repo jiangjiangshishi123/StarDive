@@ -131,6 +131,7 @@ from freefall.stardive.dsl import (
     plain_reply,
     resolve_overlay_color,
 )
+from ..stardive.completion_evidence import needs_completion_evidence
 from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
 from ..stardive.memory_policy import (
@@ -2400,6 +2401,7 @@ class QwenDirectLiveAgent:
             reply = await run_slow_brain_answer(
                 provider=provider,
                 user_query=query,
+                verify_completion=needs_completion_evidence(query, readonly=readonly),
                 dialogue_history=dialogue_history,
                 live_context=live_context,
                 long_term_memory_block=ltm_block,
@@ -7866,6 +7868,11 @@ class QwenDirectLiveAgent:
                 pending_text = ""
                 pending_pcm = None
                 pending_prestreamed = False
+                # Already streaming native speech cannot be amended by issuing a second request.
+                if index == 0 and step_native_turn is None and not audio_only_confirm_step:
+                    turn_rec.verify_completion = needs_completion_evidence(
+                        user_note if text_input else voice_text or "", readonly=readonly_intent
+                    )
                 if not step_pcm and readonly_intent:
                     base_text = step_text or turn_rec.user_text
                     if _READONLY_HINT not in base_text:
