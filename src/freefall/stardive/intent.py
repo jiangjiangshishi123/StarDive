@@ -114,6 +114,64 @@ _READONLY_INTENT = re.compile(
 )
 
 
+# The reviewed state or acceptance criteria can name several desktop actions.
+# Require both a request to inspect and an explicit instruction not to act.
+_REVIEW_REQUEST = re.compile(
+    r"(?:(?:[请請][你您]?|麻[烦煩][你您]?|[帮幫替]我|先)[，, ]*){0,3}"
+    r"(?P<only>[只仅僅](?:需要?)?)?(?:核[对對实實查]|[检檢]查|判[断斷]|查[看验驗]|[复覆]核|"
+    r"[确確][认認]|看(?:一?下|看)?|[读讀]出)|"
+    r"(?:please\s+)?(?:(?:just|only)\s+)?(?:check|verify|inspect|review|assess|look\s+at)\b|"
+    r"(?:is|are|was|were|has|have|did)\s+[^?？]*[?？]",
+    re.I,
+)
+_NO_EXECUTION = re.compile(
+    r"(?:[请請]?(?:只看(?:不操作|不[执執]行|[不别別][动動])|[只仅僅][读讀](?![出取]))|"
+    r"(?:[请請]?不要?|不用|不需要|[无無]需|[请請切]勿|禁止|[别別])"
+    r"(?:[进進]行|[执執]行|[参參][与與]|做|替我|[帮幫]我)?(?:任何)?(?:操作|[执執]行|[动動](?:作|手|(?P<mouse>鼠[标標]|滑鼠))?)|"
+    r"\b(?:read\s?-?\s?only|without\s+taking\s+any\s+action|(?:please\s+)?(?:don\s?['’]?\s?t|do\s+not)\s+"
+    r"(?:(?:act|operate|execute|touch|interact)(?:\s+anything)?|do\s+anything|"
+    r"(?:take|perform)\s+(?:any\s+)?actions?|make\s+(?:any\s+)?changes))\b)"
+    r"[\s，,。.!！?？;；:：]*",
+    re.I,
+)
+_REVIEW_FOLLOWUP = re.compile(
+    r"我?[只仅僅](?:需要?)?(?:知道|告[诉訴]我|回答)|"
+    r"(?:[验驗]收)?(?:目[标標]|要求|[标標][准準]|[条條]件)\s*[是为為：:]|"
+    r"(?:goal|target|requirements?|acceptance criteria)\s*(?:is\b|are\b|:)",
+    re.I,
+)
+_KEYBOARD_REQUEST = re.compile(r"(?:用|[通透][过過]|按)(?:[键鍵][盘盤]|快捷[键鍵]|[热熱][键鍵])")
+# Fragment normalization can remove quotation marks from e.g. type “do not act”.
+_INPUT_VALUE = re.compile(r"(?:[输輸填写寫键鍵]入|粘贴|貼上|\b(?:type|write|paste))\s*$", re.I)
+
+
+def _is_no_action_review(text: str) -> bool:
+    for guard in _NO_EXECUTION.finditer(text):
+        if guard.start() == 0:
+            review = text[guard.end() :]
+        elif guard.end() == len(text) or _REVIEW_FOLLOWUP.match(text, guard.end()):
+            review = text[: guard.start()]
+            if _INPUT_VALUE.search(review):
+                continue
+        else:
+            # A specific object or a separate instruction follows the prohibition.
+            continue
+        request = _REVIEW_REQUEST.match(review)
+        if not request:
+            continue
+        # A mouse restriction alone does not cancel a keyboard or view request.
+        # Fall through to the existing gates, even when the action is unfamiliar.
+        if guard["mouse"]:
+            if _WRITE_INTENT.search(review) or _KEYBOARD_REQUEST.search(review):
+                continue
+            if not request["only"] and (
+                _DESKTOP_VIEW_ACTION_INTENT.search(review) or _QUIT_WRITE_INTENT.search(review)
+            ):
+                continue
+        return True
+    return False
+
+
 def is_readonly_intent(text: str | None) -> bool:
     """Keep observation and requests awaiting user consent free of desktop input."""
     cleaned = clean_transcript(text or "")
@@ -121,6 +179,8 @@ def is_readonly_intent(text: str | None) -> bool:
         return False
     # A waived or already satisfied condition says nothing about other clauses.
     if any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(cleaned)):
+        return True
+    if _is_no_action_review(cleaned):
         return True
     remaining, excluded = _NEGATED_OR_HOWTO.subn(" ", cleaned)
     if _WRITE_INTENT.search(remaining):

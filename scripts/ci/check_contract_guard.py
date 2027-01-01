@@ -63,7 +63,10 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/vision.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
+        "src/freefall/stardive/intent.py",  # R-TAKE-24 read-only recovery eligibility
         "src/freefall/stardive/engines/codex.py",
+        "src/freefall/stardive/fast_lane.py",
+        "src/freefall/stardive/readonly_guard.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/redact.py",
         "src/freefall/secrets_store.py",

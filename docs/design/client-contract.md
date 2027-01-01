@@ -158,6 +158,8 @@ Shared test cases live in [`open_resolution.json`](../../protocol/client-contrac
 
 ### 4.1 Five-Gate `FinalReviewGate` (`R-G1`, `R-G2`, `R-G3`, `R-G4`)
 
+**Explicit status checks (`R-G2-08`, `CAP-SAFE-06`)**. For [inspection requests that forbid execution](../../protocol/client-contract/readonly_review_cases.json), the shared brain treats action words in the reported state or acceptance criteria as descriptions. It blocks input before local shortcuts and model dispatch in Drive and Background for text and available voice transcripts. Gate 2 still vetoes mutating commands marked `readonly_mode`. A local prohibition on one control does not forbid a separate positive request. Each new task retains the usual confirmation and target checks.
+
 Shared cases live in [`gate1_cases.json`](../../protocol/client-contract/gate1_cases.json) and [`ax_guard_cases.json`](../../protocol/client-contract/ax_guard_cases.json):
 
 1. **Gate 1 — Temporal, Epoch & Cooldown Fence (`R-G1-01..07`)**: `effective_ts = min(frame_ts, captured_ts)` (non-finite/negative fails closed); `effective_ts < last_interrupt_ts` or `epoch < min_accepted_epoch` → `stale_context`; physical takeover cooldown `0.45 s` vetoes mutating actions after recording epoch; `advanceEpochFloor()` and `resetEpochForNewLiveRun()` obey exact state transitions; `ink.draw` also passes Gate 1; Gate 1 re-runs (`recordEpoch: false`) after Gate 4 AX reads.

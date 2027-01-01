@@ -199,6 +199,26 @@
       }
     },
     {
+      "id": "CAP-SAFE-06",
+      "area": "safety",
+      "rule": "R-G2-08",
+      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. New requests keep the normal input and confirmation gates.",
+      "brain": {
+        "code": ["src/freefall/stardive/intent.py", "src/freefall/stardive/fast_lane.py", "src/freefall/stardive/readonly_guard.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_readonly_review.py", "tests/test_stardive_readonly.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/FinalReviewGate.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/final_gate.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-05",
       "area": "safety",
       "rule": "R-G3-11",
