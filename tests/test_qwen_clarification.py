@@ -1,0 +1,432 @@
+"""A disambiguation choice identifies a target. Only a separate confirmation can authorize it."""
+
+import asyncio
+import json
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+import brain_host
+from freefall.live.qwen_direct import QwenDirectLiveAgent
+from test_stardive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
+
+_FIXTURE = Path(__file__).resolve().parents[1] / "protocol/client-contract/ax_guard_cases.json"
+_CASES = [c for c in json.loads(_FIXTURE.read_text(encoding="utf-8"))["cases"] if "clarification" in c]
+_ASK = "ask 哪个项目？ | 甲组 | 乙组"
+_DELETE = "帮我删掉旧草稿"
+_CLICK = "click 500 500"
+
+
+@asynccontextmanager
+async def _session(monkeypatch, replies, *, platform="macos", muted=False, review=False, db=":memory:"):
+    brain_host.as_brain_host(monkeypatch, platform)
+    holder = []
+
+    def receive(ws, session, cmd):
+        if review and not cmd.get("confirm_token"):
+            observed = {"via": "none", "posted": "0", "confirm_token": "once", "confirm_summary": "确认删除？"}
+            session.resolve(cmd["cmd_id"], {"ok": False, "error": "local_ax_guard_confirm", "observed": observed})
+            return
+        session.resolve(cmd["cmd_id"], {"ok": True, "at": session.clock.now(), "observed": {"via": "hid-events"}})
+        ws.seq += 1
+        _push_frame(session, ws.seq, 640, 400, _jpeg(640, 400, (ws.seq * 10, 90, 20)))
+
+    ws = _FakeMacWS(holder, on_command=receive)
+    s = _make_mac_session(ws, platform=platform)
+    s.capabilities.add("input.local_confirm")
+    s.owner_proof = "verified"
+    s.state.update(frontmost_app="Notebook", frontmost_bundle="org.test.notes" if platform == "macos" else "notes.exe")
+    holder.append(s)
+    adapter = _ScriptedAdapter(replies)
+    agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=db, heartbeat_s=0.05)
+    if muted:
+        s._qwen_text_agent = agent
+    else:
+        s.live = agent
+        await agent.start()
+    try:
+        _push_frame(s, 1, 640, 400, _jpeg(640, 400, (10, 20, 30)))
+        yield agent, ws, adapter
+    finally:
+        await agent.close()
+
+
+async def _turn(agent, text, channel="text", **kwargs):
+    if channel == "muted":
+        await agent.run_text_once(text)
+    elif channel == "voice":
+        await agent._run_utterance(bytes(640), local_transcript=text, **kwargs)
+    else:
+        await agent._run_utterance(None, text, text_input=True, **kwargs)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize(
+    "request_channel,answer_channel",
+    [
+        ("muted", "muted"),
+        ("voice", "voice"),
+        ("voice", "text"),
+        ("text", "voice"),
+    ],
+)
+@pytest.mark.parametrize("case", _CASES, ids=lambda c: c["id"])
+def test_gate4_after_clarification(monkeypatch, platform, request_channel, answer_channel, case):
+    async def run():
+        data = case["clarification"]
+        async with _session(
+            monkeypatch,
+            [data["ask"], _CLICK, "done ok"],
+            platform=platform,
+            muted=request_channel == "muted",
+            review=case["expect_review"],
+        ) as (a, ws, adapter):
+            await _turn(a, data["request"], request_channel)
+            assert ws.answers[-1]["options"] == ["甲组", "乙组"]
+            assert not ws.commands and a._pending_confirm is None
+            await _turn(a, data["choice"], answer_channel)
+            assert len(ws.commands) == 1
+            command = ws.commands[0]
+            assert command.get("sensitive_intent", False) is case["sensitive_intent"]
+            assert command.get("confirm_handoff") is True and "confirm_token" not in command
+            assert (a._pending_confirm is not None) is case["expect_review"]
+            if case["expect_review"]:
+                assert not ws.answers[-1].get("options")
+                assert data["request"] not in "\n".join(adapter.seen_texts[1:])
+                assert a._pending_confirm.sensitive_intent
+                await _turn(a, data["choice"], answer_channel)
+                assert len(ws.commands) == 1 and a._pending_confirm is not None
+                await _turn(a, "允许本次", answer_channel)
+                assert len(ws.commands) == 2
+                assert ws.commands[-1]["confirm_token"] == "once"
+                assert ws.commands[-1]["sensitive_intent"] is True
+                assert a._pending_confirm is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("channel", ["muted", "voice"])
+def test_readonly_survives_ordinal_choice(monkeypatch, channel):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"], muted=channel == "muted") as (a, ws, _):
+            await _turn(a, "只看不动，解释这个页面", channel)
+            await _turn(a, "选第二个", channel)
+            assert not ws.commands
+            assert a.stats["readonly_blocks"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "mode",
+        "display",
+        "frame_generation",
+        "app",
+        "focus",
+        "cancel",
+        "takeover",
+        "stop",
+        "revoke",
+        "stale_speech",
+        "ambiguous",
+        "cancel_word",
+        "private",
+        "unbound_voice",
+        "replacement_goal",
+        "reordered_options",
+        "memory_off",
+        "generation",
+    ],
+)
+def test_no_dispatch_for_invalid_clarification(monkeypatch, change):
+    async def run():
+        ask = "ask 哪个项目？ | 甲组 | 甲组。" if change == "ambiguous" else _ASK
+        async with _session(monkeypatch, [ask, _CLICK, "done ok"]) as (a, ws, adapter):
+            await _turn(a, "输入验证码 614790" if change == "private" else _DELETE)
+            assert ws.answers[-1]["options"]
+            if change == "mode":
+                a.s.mode = "background"
+            elif change == "display":
+                a.s.display = 2
+            elif change == "frame_generation":
+                a.s._frame_generation += 1
+            elif change == "app":
+                a.s.state["frontmost_bundle"] = "org.test.other"
+            elif change == "focus":
+                a.s.state["ax_focus"] = {"role": "AXTextField", "title": "另一个字段"}
+            elif change == "replacement_goal":
+                a.context.record_user_intent("另一项任务", force_new_goal=True, persist=False)
+            elif change == "reordered_options":
+                a._pending_ask_options.reverse()
+            elif change == "memory_off":
+                a.s._client_memory_enabled = False
+            elif change == "generation":
+                a.s.coordinator.invalidate_observations("new_window")
+            elif change == "cancel":
+                a.cancel_tools()
+            elif change == "takeover":
+                await a.takeover("input")
+            elif change == "stop":
+                await a._run_utterance(bytes(640), stop=True)
+            elif change == "revoke":
+                a.revoke_memory()
+            elif change == "cancel_word":
+                await _turn(a, "取消")
+            a._cancel_event.clear()  # The next worker turn starts with a fresh event.
+            if change == "stale_speech":
+                await _turn(a, "甲组", "voice", utterance_started_at=0.0)
+            elif change == "unbound_voice":
+                await _turn(a, "", "voice")
+            else:
+                await _turn(a, "甲组")
+            assert not ws.commands and a._pending_confirm is None
+            assert adapter.idx == 1
+            assert not a._pending_ask_options
+
+    asyncio.run(run())
+
+
+def test_new_request_mentioning_option_is_not_a_choice(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            await _turn(a, "帮我搜索甲组的资料")
+            assert len(ws.commands) == 1 and "sensitive_intent" not in ws.commands[0]
+            assert "用户已选择目标" not in adapter.seen_texts[1]
+            assert a.context.primary_goal.text == "帮我搜索甲组的资料"
+
+    asyncio.run(run())
+
+
+def test_choice_consumed_once_and_goal_kept_out_of_checkpoint(monkeypatch, tmp_path):
+    async def run():
+        async with _session(
+            monkeypatch, [_ASK, _CLICK, "done ok", _CLICK, "done ok"], db=tmp_path / "temporary.sqlite"
+        ) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            await _turn(a, "甲组")
+            assert a.context.primary_goal.text == _DELETE and a.context.primary_goal.status == "done"
+            assert not a.context.active_primary_goal_text
+            assert _DELETE not in a.context.checkpoint_payload()
+            assert all(_DELETE not in turn.user_text for turn in a.context._window_turns)
+            assert _DELETE not in a.context.build_recovery_packet()
+            assert _DELETE not in "\n".join(adapter.seen_texts[1:])
+            assert not a.context.dialogue_history
+            await a.context.writes.join()
+            assert not a.context.store.list_tasks(prefix=a.context._prefix)
+            assert _DELETE not in str(a.context.store.list_history(prefix=a.context._prefix))
+            await _turn(a, "甲组")
+            assert len(ws.commands) == 1 and adapter.idx == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_final_voice_choice_does_not_pin_transcript(monkeypatch, platform):
+    from test_qwen_native_vad import VOICE, _native_live, _NativeVadPeer, _RecordingClient, _until
+
+    async def run():
+        brain_host.as_brain_host(monkeypatch, platform)
+        client = _RecordingClient()
+        s = client.session
+        s.owner, s.owner_proof, s.platform = True, "verified", platform
+        s.capabilities.update({"seed.direct", "input.local_confirm"})
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": _DELETE, "reply": _ASK + "\n"},
+                {"transcript": "甲组", "reply": _CLICK + "\n"},
+            ],
+            manual_replies=["done ok\n"],
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+            assert a._pending_ask_options == ["甲组", "乙组"]
+            assert not a.adapter.has_pinned_voice_goal
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done() and a.stats["turns"] == 2)
+            assert dial.call_count == 1
+            commands = [m["data"]["cmds"][0] for m in client.all_events if m["type"] == "computer.commands"]
+            assert len(commands) == 1 and commands[0].get("sensitive_intent") is True
+            assert not a.adapter._active_voice_goal and not a.adapter._pinned_voice_transcript
+            assert _DELETE not in json.dumps(peer.sent + client.all_events, ensure_ascii=False)
+            assert not a.context.dialogue_history
+
+    asyncio.run(run())
+
+
+def test_late_target_switch_cancels_before_dispatch(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            adapter.on_turn = lambda _: a.s.state.update(frontmost_app="Other")
+            await _turn(a, "甲组")
+            assert not ws.commands and a._pending_confirm is None
+
+    asyncio.run(run())
+
+
+def test_choice_after_expiry_needs_a_new_request(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            # A delayed event-loop timer cannot extend the reply window.
+            clock = Mock(wraps=time)
+            clock.monotonic.return_value = time.monotonic() + 121
+            monkeypatch.setattr("freefall.live.qwen_direct.time", clock)
+            await _turn(a, "第二个")
+            assert not ws.commands and adapter.idx == 1
+            assert not a._pending_ask_options
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("switch", [False, True])
+def test_client_state_refresh_or_target_round_trip(monkeypatch, platform, switch):
+    fixtures = json.loads(_FIXTURE.with_name("client_state_cases.json").read_text(encoding="utf-8"))
+    states = [case["client_state"] for case in fixtures["cases"] if case["platform"] == platform]
+
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"], platform=platform) as (a, ws, _):
+
+            async def state(data):
+                await a.s.receive(json.dumps({"type": "client.state", "data": data}))
+
+            await state(states[-1])
+            await _turn(a, _DELETE)
+            if switch:
+                await state(states[0])
+            await state(states[-1])
+            await _turn(a, "甲组")
+            if switch:
+                assert not ws.commands
+            else:
+                assert len(ws.commands) == 1 and ws.commands[0].get("sensitive_intent") is True
+
+    asyncio.run(run())
+
+
+def test_second_question_has_its_own_deadline(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, "ask 哪个目录？ | 东区 | 西区", _CLICK, "done ok"]) as (a, ws, _):
+            loop = asyncio.get_running_loop()
+            schedule = loop.call_later
+            deadlines = []
+
+            def capture(delay, callback, *args, **kwargs):
+                if delay == 120:
+                    deadlines.append((callback, args))
+                return schedule(delay, callback, *args, **kwargs)
+
+            monkeypatch.setattr(loop, "call_later", capture)
+            await _turn(a, _DELETE)
+            await _turn(a, "甲组", "voice")
+            assert a._pending_ask_options == ["东区", "西区"]
+            assert len(deadlines) == 2
+            callback, args = deadlines[0]
+            callback(*args)
+            assert a._pending_ask_options == ["东区", "西区"]
+            await _turn(a, "西区")
+            assert len(ws.commands) == 1 and ws.commands[0].get("sensitive_intent") is True
+            assert a.context.primary_goal.text == _DELETE
+            callback, args = deadlines[-1]
+            callback(*args)
+            assert a.context.primary_goal is None
+
+    asyncio.run(run())
+
+
+def test_duplicate_suppression_is_bounded(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok", "done 新请求"]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            await _turn(a, "甲组")
+            await _turn(a, "甲组")
+            assert adapter.idx == 3 and len(ws.commands) == 1
+            clock = Mock(wraps=time)
+            clock.monotonic.return_value = time.monotonic() + 121
+            monkeypatch.setattr("freefall.live.qwen_direct.time", clock)
+            await _turn(a, "甲组")
+            assert adapter.idx == 4
+            assert a.context.primary_goal.text == "甲组"
+            assert _DELETE not in adapter.seen_texts[-1]
+
+    asyncio.run(run())
+
+
+def test_muted_redial_does_not_send_prior_sensitive_text(monkeypatch, capsys):
+    from unittest.mock import AsyncMock
+
+    from freefall.stardive.adapters import qwen_realtime
+    from test_fastbrain_f0_contract import _StubRealtimeSocket
+
+    async def run():
+        peers = [
+            _StubRealtimeSocket([_ASK + "\n"]),
+            _StubRealtimeSocket([_CLICK + "\n", "done ok\n"]),
+            _StubRealtimeSocket(["done 无关问答\n"]),
+        ]
+        dial = AsyncMock(side_effect=peers)
+        monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
+        async with _session(monkeypatch, [], muted=True) as (a, ws, _):
+            a.adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+            await a.run_text_once(_DELETE)
+            assert _DELETE not in str(a.context._goal)
+            assert a._pending_ask_options == ["甲组", "乙组"]
+            await a.run_text_once("甲组")
+            assert len(ws.commands) == 1 and ws.commands[0].get("sensitive_intent") is True
+            assert a.context.primary_goal.text == _DELETE
+            await a.run_text_once("解释当前页面")
+            assert dial.call_count == 3
+            assert _DELETE in json.dumps(peers[0].sent, ensure_ascii=False)
+            assert _DELETE not in json.dumps(peers[1].sent + peers[2].sent + ws.answers, ensure_ascii=False)
+            assert _DELETE not in a.context.checkpoint_payload()
+            assert _DELETE not in a.context.build_recovery_packet()
+            assert _DELETE not in str(capsys.readouterr())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply", ["甲组还是乙组", "第三个"])
+def test_multiple_or_out_of_range_choices_do_not_dispatch(monkeypatch, reply):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            await _turn(a, reply)
+            assert not ws.commands and adapter.idx == 1
+
+    asyncio.run(run())
+
+
+def test_duplex_choice_is_not_a_durable_steering_note(monkeypatch):
+    from test_fastbrain_full_duplex_e2e import SILENCE, _Peer, _Turn, live, until
+    from test_qwen_native_vad import _RecordingClient
+
+    async def run():
+        brain_host.as_brain_host(monkeypatch, "macos")
+        client = _RecordingClient()
+        s = client.session
+        s.owner, s.platform = True, "macos"
+        s.capabilities.add("seed.direct")
+        peer = _Peer([_Turn(_ASK), _Turn(_CLICK), _Turn("done ok")])
+        async with live(monkeypatch, [peer], client=client) as (a, _, mic, _):
+            assert a.submit_text(_DELETE)
+            await until(lambda: a.turn is not None and a.turn.done())
+            assert a._pending_ask_options == ["甲组", "乙组"]
+            mic.text = "甲组"
+            await mic.feed(12)
+            await mic.feed(30, SILENCE)
+            await until(lambda: a.stats["turns"] == 2 and a.turn.done())
+            commands = [m["data"]["cmds"][0] for m in client.all_events if m["type"] == "computer.commands"]
+            assert len(commands) == 1 and commands[0].get("sensitive_intent") is True
+            assert "甲组" not in a.context.checkpoint_payload()
+            assert _DELETE not in a.context.checkpoint_payload()
+
+    asyncio.run(run())

@@ -154,7 +154,11 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, and risky top-level window title promotion.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, and risky top-level window title promotion. One-shot choice replies preserve read-only and sensitive intent across typed and spoken turns. Selection grants no approval.",
+      "brain": {
+        "code": ["src/freefall/live/clarification.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/server/session.py"],
+        "tests": ["tests/test_qwen_clarification.py", "tests/test_fastbrain_f0_contract.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],

@@ -905,6 +905,7 @@ class Session:
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         self.state_seq = 0  # monotonic counter of accepted client.state updates
+        self.focus_generation = 0
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -2233,6 +2234,9 @@ class Session:
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
+                # A switch away and back still invalidates an outstanding choice.
+                if any(self.state.get(k) != d.get(k) for k in ("frontmost_app", "frontmost_bundle", "ax_focus")):
+                    self.focus_generation += 1
                 self.state.pop("ax_focus", None)
                 # Omitting frontmost_app or frontmost_bundle (e.g. focus moved to an
                 # unshared display) must clear stale values from earlier states.
