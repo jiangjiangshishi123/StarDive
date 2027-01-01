@@ -638,10 +638,11 @@
       "id": "CAP-INPUT-02",
       "area": "primitives",
       "rule": "R-PLAN-13",
-      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI.",
+      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI. Default prompts and combo recovery offer timed keys only in drive with input.timed_keys.v1 on both platforms.",
       "brain": {
         "code": [
           "src/freefall/commands.py",
+          "src/freefall/modes.py",
           "src/freefall/act/events.py",
           "src/freefall/safety/gate.py",
           "src/freefall/stardive/dsl.py",
@@ -650,6 +651,7 @@
         "tests": [
           "tests/test_client_contract.py",
           "tests/test_stardive_dsl_lines.py",
+          "tests/test_stardive_naming_guard.py",
           "tests/test_realtime_ws_clean_reset.py"
         ]
       },

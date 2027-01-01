@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from freefall.act import keys as act_keys
@@ -1104,6 +1105,72 @@ def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
             if attr in exp and getattr(actual, attr) != exp[attr]:
                 return f"expected {attr}={exp[attr]!r}, got {getattr(actual, attr)!r}"
     return None
+
+
+@pytest.mark.parametrize("platform", ("macos", "windows"))
+@pytest.mark.parametrize("case", _load_json("timed_input_cases.json")["prompt_cases"])
+def test_timed_key_guidance_in_prompt_and_combo_repair(monkeypatch, platform, case):
+    from unittest.mock import AsyncMock
+
+    import brain_host
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.stardive.adapters import qwen_realtime as wire
+    from test_qwen_live_text_input import _make_session
+    from test_stardive_ws_window import _Peer, _Turn
+
+    brain_host.as_brain_host(monkeypatch, platform)
+
+    async def run():
+        session, client = _make_session(monkeypatch, mode=case["mode"])
+        session.platform = platform
+        session.local = False
+        session.capabilities = set(case["capabilities"])
+        peer = _Peer([_Turn("combo\nwait 800\nend\n"), _Turn("done ok\n")])
+        monkeypatch.setattr(wire, "ws_connect", AsyncMock(return_value=peer))
+        agent = session._qwen_text_agent = QwenDirectLiveAgent(
+            session, adapter=wire.QwenRealtimeAdapter("offline"), db_path=":memory:"
+        )
+        monkeypatch.setattr(agent, "_resolve_slow_brain", lambda: None)
+        try:
+            await agent.run_text_once("页面中央是什么？")
+            assert not any(event["type"] == "computer.commands" for event in client.messages)
+            assert sum(e["type"] == "response.create" for e in peer.sent) == 2
+            [header] = [e["session"]["instructions"] for e in peer.sent if e["type"] == "session.update"]
+            _, repair = [e["item"]["content"][0]["text"] for e in peer.sent if e["type"] == "conversation.item.create"]
+            assert "combo_wait_exceeded" in repair
+            for text in (header, agent._effective_base_prompt(voice_turn=True), repair):
+                assert "combo ... end" in text
+                assert ("combo keys" in text) is case["expect_timed"]
+            assert "hold_key MOD" in header and "release_key MOD" in header
+            assert ("hold_key KEY MS" in header) is case["expect_timed"]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_timed_key_prompt_rechecks_session_and_preserves_custom_instructions():
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+    session = SimpleNamespace(platform="macos", cfg=SimpleNamespace(data_dir=""))
+    agent = QwenDirectLiveAgent(session, adapter=SimpleNamespace(), db_path=":memory:")
+    try:
+        assert "combo keys" not in agent.context.system_prompt
+        session.capabilities = {"input.timed_keys.v1"}
+        assert "combo keys" not in agent._effective_base_prompt()
+        session.mode = "drive"
+        assert "combo keys" in agent._effective_base_prompt()
+        session.mode = "background"
+        assert "combo keys" not in agent._effective_base_prompt()
+    finally:
+        agent.context.store.close()
+
+    custom = "Custom instructions / combo keys ... end"
+    agent = QwenDirectLiveAgent(session, adapter=SimpleNamespace(), system_prompt=custom, db_path=":memory:")
+    try:
+        assert agent.context.system_prompt == agent._effective_base_prompt(voice_turn=True) == custom
+    finally:
+        agent.context.store.close()
 
 
 def test_timed_input_cases_match_python_parser():

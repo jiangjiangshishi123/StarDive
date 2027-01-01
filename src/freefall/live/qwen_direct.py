@@ -42,6 +42,7 @@ from freefall.commands import (
     parse_line,
     quote,
 )
+from ..modes import ExecutionMode
 from ..platforms import resolve_platform
 from ..config import (
     LIVE_DEFAULT_CHECKPOINT_SECONDS,
@@ -2638,6 +2639,11 @@ class QwenDirectLiveAgent:
             return prompt
         return prompt[:start] + prompt[end:]
 
+    def _offers_timed_keys(self) -> bool:
+        if getattr(self.s, "mode", None) != ExecutionMode.DRIVE:
+            return False
+        return "input.timed_keys.v1" in getattr(self.s, "capabilities", ())
+
     def _effective_base_prompt(self, *, user_hint: str = "", voice_turn: bool = False) -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
@@ -2664,10 +2670,7 @@ class QwenDirectLiveAgent:
         if not voice_turn and not self._needs_contact_homophone_prompt(user_hint):
             base_prompt = self._strip_voice_homophone_block(base_prompt)
         prompt = base_prompt.replace("- key COMBO", key_hint)
-        timed_keys_enabled = (
-            getattr(self.s, "mode", None) == "drive"
-            and "input.timed_keys.v1" in getattr(self.s, "capabilities", ())
-        )
+        timed_keys_enabled = self._offers_timed_keys()
         if timed_keys_enabled:
             prompt = prompt.replace(
                 "- hold_key MOD (hold modifier ctrl/shift/alt/option/cmd for multi-select clicks or modified drags)",
@@ -2686,6 +2689,8 @@ class QwenDirectLiveAgent:
                 "  end)",
                 1,
             )
+        else:
+            prompt = prompt.replace(" / combo keys ... end", "", 1)
         prompt = prompt.replace(
             "- clear\n",
             "- clear\n"
@@ -8589,10 +8594,15 @@ class QwenDirectLiveAgent:
                                 return
                         if ev.kind == "cancelled" and ev.verb == "combo":
                             executed.append(f"combo->{ev.reason}")
+                            timed_hint = (
+                                "、combo keys 内所有键在 end 前释放且在允许键白名单内"
+                                if self._offers_timed_keys()
+                                else ""
+                            )
                             input_hint = (
                                 f"[combo 连招格式或约束校验失败（{ev.reason}），本批动作全部未执行。"
                                 f"请确保 combo ... end 闭合完整、不含嵌套、每批最多 {COMBO_MAX_ACTIONS} 条动作 / {COMBO_MAX_CLICKS} 次点击、"
-                                f"批内 wait <= {COMBO_MAX_WAIT_MS}ms、combo keys 内所有键在 end 前释放且在允许键白名单内，"
+                                f"批内 wait <= {COMBO_MAX_WAIT_MS}ms{timed_hint}，"
                                 "或改用单步动作重新执行。]"
                             )
                             control = "observe"
