@@ -52,6 +52,7 @@ from ..stardive.adapters.base import ModelSessionAdapter
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
+    TextScopeExpired,
     direct_error,
     fatal_hosted_status,
     fatal_telemetry_status,
@@ -6580,6 +6581,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        prepared_text_epoch = None
         turn_used_slow_brain = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
@@ -7379,6 +7381,23 @@ class QwenDirectLiveAgent:
                                     else None
                                 )
                             )
+                            if (
+                                index == 0
+                                and not ws_retry_count
+                                and text_input
+                                and not spoken_fallback
+                                and not had_pending_confirm
+                                and not pending_options
+                                and not sensitive_intent
+                                and not interrupted
+                                and pending_pcm is None
+                                and not pending_prestreamed
+                                and next_tier == "cruise"
+                                and in_place_ws
+                                and self is getattr(self.s, "_qwen_text_agent", None)
+                                and isinstance(self.duplex, QwenDuplex)
+                            ):
+                                prepared_text_epoch = self.duplex.prepare_text(turn_authority, raw_frame)
                             scaled = await self._run_vision(
                                 scale_frame,
                                 raw_frame.jpeg,
@@ -9534,6 +9553,8 @@ class QwenDirectLiveAgent:
                         query=step_recall_query,
                         frontmost_app=fg_step,
                     )
+                    if prepared_text_epoch is not None and index == 0 and not ws_retry_count:
+                        stream_kwargs["prepared_text_epoch"] = prepared_text_epoch
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -9904,6 +9925,17 @@ class QwenDirectLiveAgent:
                         )
                         _record_step_timing()
                         break
+                except TextScopeExpired:
+                    if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                        self.context._window_turns.pop()
+                    outcome = "error"
+                    turn_err = self.stats["last_error"] = "scope_changed"
+                    if _can_notify_frame_held():
+                        await self._emit_action_failure(
+                            "共享范围或权限已变化，请确认当前画面后再试一次。", text_input=True
+                        )
+                    _record_step_timing()
+                    break
                 except asyncio.CancelledError:
                     if _turn_has_discarded_frame() and self.duplex is not None:
                         self.duplex.keep_live_connection = False
@@ -10649,6 +10681,10 @@ class QwenDirectLiveAgent:
         finally:
             await self._release_held_keys()
             self.context.steering = prev_steering
+            # Uncommitted handshakes must retire even if the following history writes fail.
+            if prepared_text_epoch is not None and self.duplex is not None:
+                if self.duplex.transport.preparing_text(prepared_text_epoch):
+                    await self.duplex.transport.cancel(prepared_text_epoch, "text_abandoned")
             is_steering_barge = (
                 self._cancel_event.is_set()
                 and self._interrupt_reason == "voice_barge_in"
