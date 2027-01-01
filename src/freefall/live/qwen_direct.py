@@ -2741,6 +2741,11 @@ class QwenDirectLiveAgent:
         if probe is None:
             probe = await engine.probe()
             self.s._codex_probe_result = probe
+            print(
+                f"agent_os.codex probe installed={probe.installed} callable={probe.callable}",
+                file=sys.stderr,
+                flush=True,
+            )
         if not getattr(probe, "callable", False):
             return None, "none"
 
@@ -2798,10 +2803,17 @@ class QwenDirectLiveAgent:
                 )
         except Exception as exc:
             _log.warning("codex_slow_brain_failed err=%s", type(exc).__name__)
+            print(f"agent_os.codex failed err={type(exc).__name__}", file=sys.stderr, flush=True)
             return None, "none"
         finally:
             if getattr(self.s, "_active_slow_brain_task", None) is task:
                 self.s._active_slow_brain_task = None
+
+        print(
+            f"agent_os.codex done status={res.status} evidence={res.evidence_state.value} artifacts={len(res.artifacts)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
         parts: list[str] = []
         if res.final_text:
