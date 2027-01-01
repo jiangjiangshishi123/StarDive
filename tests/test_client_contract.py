@@ -55,6 +55,7 @@ from freefall.config import (
 )
 from freefall.live import seed_trace
 from freefall.server.dispatch import FOCUS_REPORT_LAG_S, WINDOWS_DRIVE_TYPE_CHARS, LiveStep, WireGate, WireSink
+from freefall.stardive.action_barrier import command_ack_timeout_s
 from freefall.types import DisplayGeometry, Frame
 
 CONTRACT_REL = Path("protocol/client-contract")
@@ -496,6 +497,11 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert list(inv["timed_keys_whitelist"]) == list(TIMED_KEYS_WHITELIST)
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
+    win_type = adapt["typing"]["windows"]
+    planned_ms = (WINDOWS_DRIVE_TYPE_CHARS - 1) * win_type["inter_chunk_gap_ms"]
+    assert round(command_ack_timeout_s("type", paced_type_chars=WINDOWS_DRIVE_TYPE_CHARS) * 1000) == (
+        planned_ms + win_type["brain_drive_ack_slack_ms"]
+    )
 
     py_events = sources["py_events"]
     swift_commands = sources["swift_commands"]
@@ -553,7 +559,10 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
     assert f"public static let timedKeysMinMs = {inv['timed_keys_min_ms']}" in swift_commands
     assert f"public static let timedKeysMaxKeyMs = {inv['timed_keys_max_key_ms']:,}".replace(",", "_") in swift_commands
-    assert f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_") in swift_commands
+    assert (
+        f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_")
+        in swift_commands
+    )
     assert f"public static let timedKeysMaxConcurrent = {inv['timed_keys_max_concurrent']}" in swift_commands
     assert f"public static let timedKeysMaxSegments = {inv['timed_keys_max_segments']}" in swift_commands
     assert f"TIMED_KEYS_MIN_MS: u64 = {inv['timed_keys_min_ms']}" in rust_lines

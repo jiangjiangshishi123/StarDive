@@ -115,6 +115,26 @@
       }
     },
     {
+      "id": "CAP-PRIM-05",
+      "area": "primitives",
+      "rule": "R-PLAN-07",
+      "summary": "The brain budgets type receipts for the client's input plan. Windows Drive gets its inter-scalar pauses plus bounded readback and scheduling time. Short lines and other channels retain the 8 s default. Missing receipts never authorize replay.",
+      "brain": {
+        "code": ["src/freefall/server/dispatch.py", "src/freefall/stardive/action_barrier.py"],
+        "tests": ["tests/test_paced_type_ack.py", "tests/test_windows_drive_type_pacing.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "tests/test_paced_type_ack.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/plan.rs", "clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/windows/src/keys.rs", "tests/test_paced_type_ack.py"]
+      }
+    },
+    {
       "id": "CAP-OPEN-01",
       "area": "primitives",
       "rule": "R-OPEN-01",
