@@ -338,7 +338,7 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
             if isinstance(raw, str):
                 self.messages.append(json.loads(raw))
 
-    peer1 = _Peer([_Turn(reply="done ok"), _Turn(reply="done 邮件已发送", transcript="帮我回复老板邮件")])
+    peer1 = _Peer([_Turn(reply="done ok"), _Turn(reply="done 收到回复老板邮件请求", transcript="帮我回复老板邮件")])
     peer2 = _Peer([_Turn(reply="done ok")])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer1, peer2]))
 

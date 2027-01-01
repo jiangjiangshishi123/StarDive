@@ -3536,3 +3536,221 @@ def test_legacy_inspect_cancel_does_not_reassign_an_untagged_reply():
             await a.close()
 
     asyncio.run(run())
+
+
+def test_roi_anti_inflation_generic_slice_cap_and_no_change_fullscreen_exit(monkeypatch, capsys):
+    """Verify Wave-2 ROI hardening:
+    1) Client crop rounding drift <= 5 units does NOT inflate `step_requested_region` across sticky steps.
+    2) Generic maximized-window 50% slice (`cw >= 450, ch >= 450, len(viewport_stack) <= 1`) auto-exits
+       back to full screen after `_MAX_GENERIC_SLICE_STICKY_STEPS = 4` sticky stays, whereas compact
+       windows (`cw < 450`) remain sticky beyond 4 steps.
+    3) Inside a generic 50% slice with `sticky_roi_no_change_streak >= 1`, a no-visual-change click exits
+       directly to full-screen high-res `inspect` instead of drilling into a 1/9 stamp.
+    4) `agent.trace` preserves true `inspect_src=pre_click_roi` / `inspect_src=sticky_roi` values.
+    """
+
+    class _DriftAndGenericSliceWS:
+        def __init__(
+            self,
+            holder: list[Session | None],
+            *,
+            compact_snap: bool = False,
+            change_on_click: bool = True,
+        ) -> None:
+            self.holder = holder
+            self.compact_snap = compact_snap
+            self.change_on_click = change_on_click
+            self.requests: list[dict] = []
+            self.executed: list[str] = []
+            self.base_img = Image.new("RGB", (1024, 640), (30, 36, 48))
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.requests.append(req)
+                reg = req.get("region")
+                is_roi = isinstance(reg, list) and len(reg) == 4
+                img = Image.new("RGB", (992, 640) if is_roi else (1600, 1000), (60, 75, 95))
+                payload = _jpeg_bytes(img, quality=90)
+
+                async def _push() -> None:
+                    await asyncio.sleep(0.005)
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    s.media(HEADER.pack(1, ts, nseq) + payload)
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": img.width,
+                        "height": img.height,
+                        "display": 1,
+                        "scale": 2,
+                    }
+                    if is_roi:
+                        if self.compact_snap:
+                            meta["crop_region"] = [240.0, 180.0, 380.0, 380.0]
+                        else:
+                            # Simulate macOS pixel-alignment outward rounding (+1.5 units <= 5.0).
+                            meta["crop_region"] = [
+                                max(0.0, float(reg[0]) - 0.8),
+                                max(0.0, float(reg[1]) - 0.8),
+                                min(1000.0 - max(0.0, float(reg[0]) - 0.8), float(reg[2]) + 1.6),
+                                min(1000.0 - max(0.0, float(reg[1]) - 0.8), float(reg[3]) + 1.6),
+                            ]
+                    await s.receive(
+                        json.dumps(
+                            {"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta}
+                        )
+                    )
+
+                loop.create_task(_push())
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.executed.append(item["line"])
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                            }
+                        )
+                    )
+                if self.change_on_click:
+                    next_img = self.base_img.copy()
+                    c = 40 + (len(self.executed) * 33) % 200
+                    ImageDraw.Draw(next_img).rectangle([100, 100, 180, 180], fill=(c, 150, 110))
+                    self.base_img = next_img
+                payload = _jpeg_bytes(self.base_img, quality=85)
+
+                async def _push_post() -> None:
+                    await asyncio.sleep(0.005)
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    s.media(HEADER.pack(1, ts, nseq) + payload)
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": 1024,
+                        "height": 640,
+                        "display": 1,
+                        "scale": 2,
+                    }
+                    if not self.change_on_click:
+                        meta["diff_tiles"] = []
+                        meta["diff_tile_overflow"] = False
+                    else:
+                        meta["diff_tiles"] = [[360, 64, 180, 12, 10]]
+                        meta["diff_tile_overflow"] = False
+                    await s.receive(
+                        json.dumps(
+                            {"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta}
+                        )
+                    )
+
+                loop.create_task(_push_post())
+
+    async def run_scenario(replies: list[str], *, compact_snap: bool = False, change_on_click: bool = True):
+        holder: list[Session | None] = [None]
+        ws = _DriftAndGenericSliceWS(holder, compact_snap=compact_snap, change_on_click=change_on_click)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2, "origin": [0, 0]}}
+        ad = _RecordingRealtimeAdapter(monkeypatch, replies)
+        agent = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=ad,
+            max_steps=12,
+            heartbeat_s=0.08,
+            enable_roi_guard=False,
+        )
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(ws.base_img, quality=85))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        await agent._run_utterance(None, "连续出牌操作", text_input=True)
+        await agent.close()
+        return ws, ad
+
+    # 1 & 2 & 4: Generic 50% slice anti-inflation + 4-step cap + exact `inspect_src` traces.
+    capsys.readouterr()
+    ws_gen, ad_gen = asyncio.run(
+        run_scenario(
+            [
+                "click 450 500\n",  # step 0 (L0) -> pre_click_roi
+                "click 300 400\n",  # step 1 (ROI sticky_steps=0 -> 1)
+                "click 400 400\n",  # step 2 (ROI sticky_steps=1 -> 2)
+                "click 500 400\n",  # step 3 (ROI sticky_steps=2 -> 3)
+                "click 600 400\n",  # step 4 (ROI sticky_steps=3 -> 4)
+                "click 700 400\n",  # step 5 (ROI sticky_steps=4 >= 4 -> exits back to L0!)
+                "done 已完成全部操作\n",  # step 6 (L0 cruise) -> triggers done_hires_verify
+                "done 已核对高清完成\n",  # step 7 (hires verify) -> completes cleanly
+            ],
+            compact_snap=False,
+            change_on_click=True,
+        )
+    )
+    err_gen = capsys.readouterr().err
+    assert "inspect_src=pre_click_roi" in err_gen
+    assert "inspect_src=sticky_roi" in err_gen
+    assert "inspect_src=done_hires_verify" in err_gen
+    # All ROI requests (1 initial + 4 sticky + 1 hires verify) kept exact identical requested region with ZERO inflation!
+    roi_reqs = [r["region"] for r in ws_gen.requests if "region" in r]
+    assert len(roi_reqs) == 6, roi_reqs
+    assert all(r == roi_reqs[0] for r in roi_reqs), f"ROI inflated across steps: {roi_reqs}"
+    # Step 6 automatically exited generic 50% slice back to full-screen (`crop_region is None`)!
+    assert [f.crop_region is not None for f in ad_gen.frames[:7]] == [False, True, True, True, True, True, False]
+
+    # 2b: Compact snapped window (`380x380 < 450`) stays sticky past 4 steps (still cropped on step 6!).
+    _, ad_cmp = asyncio.run(
+        run_scenario(
+            [
+                "click 450 500\n",
+                "click 300 400\n",
+                "click 400 400\n",
+                "click 500 400\n",
+                "click 600 400\n",
+                "click 700 400\n",
+                "done 已完成\n",
+            ],
+            compact_snap=True,
+            change_on_click=True,
+        )
+    )
+    assert ad_cmp.frames[6].crop_region is not None
+
+    # 3: Inside generic 50% slice, once `sticky_roi_no_change_streak >= 1` (e.g. after a no-change key/scroll),
+    # a subsequent no-change click exits directly to full-screen `inspect` (no 1/9 stamp drill!).
+    ws_exit, ad_exit = asyncio.run(
+        run_scenario(
+            [
+                "click 450 500\n",  # step 0 (L0) -> pre_click_roi (generic 50% slice)
+                "scroll 500 500 0 120\n",  # step 1 (ROI) -> dispatched_no_visual_change -> streak 0 -> 1 (stays 50%)
+                "click 500 500\n",  # step 2 (ROI, streak=1) -> dispatched_no_visual_change -> exits to fullscreen inspect!
+                "done 已对照整屏确认\n",
+            ],
+            compact_snap=False,
+            change_on_click=False,
+        )
+    )
+    # Last frame.request MUST be full-screen (`"region" not in req`), never a tiny L2 drill!
+    assert "region" not in ws_exit.requests[-1], ws_exit.requests
+    assert ad_exit.frames[-1].crop_region is None
+    assert any("已退出局部裁剪并切回全屏高清视图" in t for t in ad_exit.texts)

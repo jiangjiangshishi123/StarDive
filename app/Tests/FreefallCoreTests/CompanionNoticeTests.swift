@@ -96,6 +96,20 @@ import Testing
         #expect(Set(labels).count == cases.count)
         #expect(labels.allSatisfy { !$0.isEmpty && $0.count <= CompanionNotice.limit && !$0.contains("…") })
         #expect(labels.last == tr("暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed."))
+
+        let hidden = CompanionNotice.screenHold("frame held: the web page shows no content to Accessibility")
+        #expect(!hidden.short.hasPrefix("辅助功能") && !hidden.short.contains("Accessibility"))
+        #expect(!hidden.full.contains("辅助功能") && !hidden.full.contains("Accessibility"))
+        #expect(hidden.short == tr("网页内容暂不可读，已暂停共享", "Page content unreadable. Sharing paused."))
+
+        let pending = CompanionNotice.screenHold("frame held: scanning a newly visible window for password fields")
+        #expect(pending.short == CompanionNotice.fit(tr("正在检查新窗口安全区域，已暂停共享", "Checking new window for password fields. Sharing paused.")))
+        #expect(pending.short != CompanionNotice.screenHold("unknown reason").short)
+
+        for reason in CompanionNotice.screenHoldReasons {
+            #expect(CompanionNotice.isScreenHoldOverlayLabel(CompanionNotice.fit(CompanionNotice.screenHold(reason).short)))
+        }
+        #expect(!CompanionNotice.isScreenHoldOverlayLabel(CompanionNotice.fit("Blocked for safety")))
     }
 
     @Test func screenHoldEnvelopesDoNotEchoOrClassifyUntrustedFocusText() {

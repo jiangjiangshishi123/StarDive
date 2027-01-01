@@ -1892,6 +1892,12 @@ public final class ClientSession {
         } else {
             logger.log(.capture, level: .info, "frames hold cleared")
             events.log("frames flow again")
+            if let model = overlay?.model,
+               model.state == .error,
+               model.confirm == nil,
+               SecureFieldMask.Hold.isScreenHoldOverlayLabel(model.labelText) {
+                model.set(state: microphoneCapturing ? .listening : .idle)
+            }
         }
         reports.last = nil  // report the change now
         publishState(force: true)

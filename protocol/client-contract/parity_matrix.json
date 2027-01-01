@@ -102,16 +102,16 @@
       "id": "CAP-PRIM-04",
       "area": "primitives",
       "rule": "R-PLAN-12",
-      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan) and secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS).",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan), secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS), and 1:1 agent.trace allowlist parity between Python agent_trace.py (Brain & Windows diagnostics) and macOS DiagnosticReport.swift (inspect_src, cancel_why, caps, verbs, barge_abs/barge_abt/barge_coa, receipts).",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift"]
+        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift", "app/Sources/FreefallCore/DiagnosticReport.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift", "app/Tests/FreefallCoreTests/RunLogReportTests.swift", "tests/test_client_contract.py"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
-        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs"]
+        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs", "tests/test_agent_trace.py"]
       }
     },
     {
@@ -220,11 +220,23 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture; macOS further enforces 4-guard blank editable loaded AXWebArea exemption (childCount==0 && AXLoaded && editable && !secureInput with background multi-window scan preserved), fresh process-trust disambiguation of per-element kAXErrorAPIDisabled as fail-closed focusedUnknown, AXUIElementForTextMarker parameterizedAttributeUnsupported fallback to bounded page scan (clean pageTTL=3.0s / pageRefresh=1.0s), and accurate non-noAccess hold notices cleared symmetrically on heldFrames(nil). Windows UIA resolves focused controls natively without depending on AXWebArea text-marker trees, preserving an equivalent R-HOLD fail-closed security baseline on both OSes.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallClientTests/SecureFieldMaskTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "code": [
+          "app/Sources/FreefallClient/SecureFieldMask.swift",
+          "app/Sources/FreefallClient/Capture.swift",
+          "app/Sources/FreefallClient/ClientSession.swift",
+          "app/Sources/FreefallCore/CompanionNotice.swift",
+          "app/Sources/FreefallApp/AppState.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/SecureFieldMaskTests.swift",
+          "app/Tests/FreefallClientTests/SecureFieldWebFocusTests.swift",
+          "app/Tests/FreefallClientTests/MacOSHardeningTests.swift",
+          "app/Tests/FreefallCoreTests/CompanionNoticeTests.swift",
+          "app/Tests/FreefallAppTests/Wave4AppHardeningTests.swift"
+        ]
       },
       "windows": {
         "status": "implemented",
@@ -578,10 +590,11 @@
       "id": "CAP-INPUT-02",
       "area": "primitives",
       "rule": "R-PLAN-13",
-      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI.",
+      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI. Default prompts and combo recovery offer timed keys only in drive with input.timed_keys.v1 on both platforms.",
       "brain": {
         "code": [
           "src/freefall/commands.py",
+          "src/freefall/modes.py",
           "src/freefall/act/events.py",
           "src/freefall/safety/gate.py",
           "src/freefall/stardive/dsl.py",
@@ -590,6 +603,7 @@
         "tests": [
           "tests/test_client_contract.py",
           "tests/test_stardive_dsl_lines.py",
+          "tests/test_stardive_naming_guard.py",
           "tests/test_realtime_ws_clean_reset.py"
         ]
       },

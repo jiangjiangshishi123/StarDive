@@ -533,3 +533,97 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
     for ln in (*spk, *ws4400):
         assert sanitize_agent_trace_line(ln) == ln, ln
         assert "private-secret-marker" not in ln
+
+
+def test_agent_trace_supports_roi_combo_timed_keys_cancel_why_and_barge_counters():
+    from freefall.agent_trace import CANCEL_REASONS, CAPS, INSPECT_SOURCES, RECEIPTS, VERBS
+
+    for src in ("pre_click_roi", "sticky_roi", "roi_coord_echo", "done_hires_verify", "watchdog"):
+        assert src in INSPECT_SOURCES
+        line = format_agent_trace(
+            ts="2026-12-26T06:00:00Z",
+            agent="stardive",
+            sid="a1b2c3d4",
+            ev="step",
+            tier="inspect",
+            inspect_src=src,
+            verbs=["combo", "timed_keys", "hold_key", "release_key", "hold", "release"],
+            ctrl="observe",
+            rcpt=["combo->combo_dispatched(3/3)", "timed_keys->timed_keys_unsupported"],
+        )
+        assert f"inspect_src={src}" in line
+        assert "verbs=combo,timed_keys,hold_key,release_key,hold,release" in line
+        assert "rcpt=combo_dispatched,timed_keys_unsupported" in line
+        assert sanitize_agent_trace_line(line) == line
+
+    assert "timed_keys" in CAPS
+    start_line = format_agent_trace(
+        ts="2026-12-26T06:00:01Z",
+        agent="stardive",
+        sid="a1b2c3d4",
+        ev="session_start",
+        caps=["frame_inspect", "tile_grid", "timed_keys"],
+    )
+    assert "caps=frame_inspect,tile_grid,timed_keys" in start_line
+    assert sanitize_agent_trace_line(start_line) == start_line
+
+    for why in CANCEL_REASONS:
+        turn_line = format_agent_trace(
+            ts="2026-12-26T06:00:02Z",
+            agent="stardive",
+            sid="a1b2c3d4",
+            ev="turn_end",
+            outcome="cancelled",
+            cancel_why=why,
+            barge=3,
+            barge_abs=1,
+            barge_abt=2,
+            barge_coa=0,
+        )
+        assert f"cancel_why={why}" in turn_line
+        assert "barge=3 barge_abs=1 barge_abt=2 barge_coa=0" in turn_line
+        assert sanitize_agent_trace_line(turn_line) == turn_line
+
+    for verb in ("combo", "timed_keys", "hold_key", "release_key", "hold", "release"):
+        assert verb in VERBS
+    for rcpt in (
+        "combo_dispatched",
+        "combo_aborted",
+        "combo_aborted_unknown",
+        "empty_combo",
+        "timed_keys_unsupported",
+        "mode_unavailable",
+        "combo_rejected",
+    ):
+        assert rcpt in RECEIPTS
+
+    assert normalize_receipt("combo->combo_dispatched(4/4)") == "combo_dispatched"
+    assert normalize_receipt("combo->combo_aborted(1/3:focus_in_recipient_field)") == "combo_aborted"
+    assert normalize_receipt("combo->combo_aborted_unknown(2/3:no_ack)") == "combo_aborted_unknown"
+    assert normalize_receipt("combo->empty_combo") == "empty_combo"
+    assert normalize_receipt("timed_keys->timed_keys_unsupported") == "timed_keys_unsupported"
+    assert normalize_receipt("combo->mode_unavailable") == "mode_unavailable"
+    for rejected_raw in (
+        "combo->truncated_combo",
+        "combo->invalid_combo",
+        "combo->invalid_combo_header",
+        "combo->invalid_combo_line",
+        "combo->invalid_combo_key",
+        "combo->invalid_combo_wait",
+        "combo->combo_wait_exceeded",
+        "combo->combo_clicks_exceeded",
+        "combo->combo_actions_exceeded",
+        "combo->combo_keys_span_exceeded",
+        "timed_keys->invalid_timed_keys",
+        "timed_keys->timed_keys_concurrency_exceeded",
+        "timed_keys->timed_keys_duration_out_of_range",
+    ):
+        assert normalize_receipt(rejected_raw) == "combo_rejected", rejected_raw
+
+    for bad in (
+        "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end cancel_why=secret_reason",
+        "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_abs=notanint",
+        "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_abt=-1",
+        "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_coa=abc",
+    ):
+        assert sanitize_agent_trace_line(bad) is None, bad
