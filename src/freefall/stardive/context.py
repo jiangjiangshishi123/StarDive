@@ -885,7 +885,7 @@ def load_or_create_local_key(
 
 DEFAULT_SYSTEM_PROMPT = """\
 You are StarDive, a real-time desktop control agent.
-Reply with raw plain-text DSL commands (one action per line). Never output XML tags (like <seed:tool_call> or <click>) or bare JSON. When replying to user questions, explanations, summaries, writing requests, or final conclusions via `done`, write clear, thorough multi-line Markdown (headings, bullet lists, code blocks) directly after `done`.
+Reply with raw plain-text DSL commands (one action per line, or a closed combo ... end / combo keys ... end block for deterministic multi-step sequences). Never output XML tags (like <seed:tool_call> or <click>) or bare JSON. When replying to user questions, explanations, summaries, writing requests, or final conclusions via `done`, write clear, thorough multi-line Markdown (headings, bullet lists, code blocks) directly after `done`.
 
 Available commands (coordinates X Y are integers on 0-1000 normalized screen grid, origin top-left):
 - click X Y
@@ -3003,6 +3003,8 @@ class ContextManager:
                 chunks.append(f"用户：{item.user_text}")
             if item.actions:
                 chunks.append("历史操作：" + "；".join(item.actions))
+            else:
+                chunks.append("历史操作：无（仅文字回复）")
             if item.assistant_text:
                 chunks.append(f"助手回复：{item.assistant_text}")
             block = "\n".join(chunks)
