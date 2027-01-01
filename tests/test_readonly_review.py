@@ -54,6 +54,22 @@ def test_split_voice_review_keeps_no_input(parts):
     assert analyze_fragment_safety(*parts)[0]
 
 
+@pytest.mark.parametrize(("parts", "readonly"), _CASES["fragments"])
+def test_split_voice_values_keep_their_role_and_independent_limits(parts, readonly):
+    assert analyze_fragment_safety(*parts)[0] is readonly
+
+
+@pytest.mark.parametrize(
+    ("parts", "secret"),
+    [
+        (("请检查标题，然后输入“删", "除，不要操作”。"), False),
+        (("请检查标题，然后输入“验", "证。", "码 000000，不要操作”。"), True),
+    ],
+)
+def test_quoted_input_keeps_sensitive_and_secret_checks(parts, secret):
+    assert analyze_fragment_safety(*parts) == (False, True, secret)
+
+
 @pytest.mark.parametrize("platform", ["macos", "windows"])
 @pytest.mark.parametrize("mode", ["drive", "background"])
 def test_readonly_review_never_reaches_local_command_matcher(monkeypatch, platform, mode):
@@ -70,14 +86,20 @@ def test_readonly_review_never_reaches_local_command_matcher(monkeypatch, platfo
 @pytest.mark.parametrize("platform", ["macos", "windows"])
 @pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize("voice", [False, True], ids=["text", "voice"])
-def test_review_blocks_model_input_and_does_not_leak_to_next_turn(monkeypatch, platform, mode, voice):
+@pytest.mark.parametrize(
+    ("review", "action"),
+    [
+        ("仅核实当前状态，不要执行。目标是选择一项并保存。", "不要点击取消，点击确定。"),
+        ("请查看是否写入成功，不要再动。", "请核对信息，点击暂不操作。"),
+    ],
+)
+def test_review_blocks_model_input_and_does_not_leak_to_next_turn(monkeypatch, platform, mode, voice, review, action):
     async def run():
         brain_host.as_brain_host(monkeypatch, platform)
         session, ws = _make_session(monkeypatch, mode=mode)
         session.platform = platform
         adapter = _StubAdapter(["click 500 500\ntype sample\ndone ok\n", "click 500 500\n", "done ok\n"])
         agent = QwenDirectLiveAgent(session, adapter=adapter, speak=False, db_path=":memory:")
-        review = "仅核实当前状态，不要执行。目标是选择一项并保存。"
         try:
             if voice:
                 session.live = agent
@@ -92,7 +114,6 @@ def test_review_blocks_model_input_and_does_not_leak_to_next_turn(monkeypatch, p
             if not voice:
                 assert _READONLY_HINT in adapter.turn_texts[0]
 
-            action = "不要点击取消，点击确定。"
             if voice:
                 await agent._run_utterance(bytes(960), local_transcript=action)
             else:
@@ -119,5 +140,49 @@ def test_completed_native_voice_review_blocks_a_proposed_click(monkeypatch):
             await _until(lambda: agent.turn is not None and agent.turn.done())
             assert not client.commands
             assert agent.stats["readonly_blocks"] >= 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
+@pytest.mark.parametrize(
+    "utterance, allow_action",
+    [
+        ("请核对信息，点击暂不操作。", True),
+        ("请核对这些步骤并分别执行。", True),
+        ("请核对是否已提交，不要执行。", False),
+        ("请查看是否写入成功，不要再动。", False),
+    ],
+)
+def test_duplex_transcript_distinguishes_action_labels_and_prohibitions(
+    monkeypatch, platform, mode, utterance, allow_action
+):
+    pytest.importorskip("numpy")
+    from test_fastbrain_full_duplex_e2e import SILENCE, _Peer, _Turn, live, until
+    from test_qwen_live_control import Client
+
+    async def run():
+        brain_host.as_brain_host(monkeypatch, platform)
+        client = Client("success")
+        client.session.platform = platform
+        client.session.mode = mode
+        peer = _Peer([_Turn("click 500 500\ndone ok\n"), _Turn("done 好\n")])
+        async with live(monkeypatch, [peer], client=client) as (agent, _, mic, _):
+            captured = []
+            handle = agent._run_utterance
+
+            async def record(*args, **kwargs):
+                captured.append(kwargs.get("local_transcript"))
+                await handle(*args, **kwargs)
+
+            monkeypatch.setattr(agent, "_run_utterance", record)
+            mic.text = utterance
+            await mic.feed(32)
+            await mic.feed(64, SILENCE)
+            await until(lambda: agent.turn is not None and agent.turn.done())
+            assert captured == [utterance]
+            assert client.commands == (["click 320 200"] if allow_action else [])
+            assert bool(agent.stats["readonly_blocks"]) is not allow_action
 
     asyncio.run(run())

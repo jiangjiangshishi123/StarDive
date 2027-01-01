@@ -102,7 +102,7 @@
       "id": "CAP-PRIM-04",
       "area": "primitives",
       "rule": "R-PLAN-12",
-      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan), secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS), and 1:1 agent.trace allowlist parity between Python agent_trace.py (Brain & Windows diagnostics) and macOS DiagnosticReport.swift (inspect_src, cancel_why, caps, verbs, barge_abs/barge_abt/barge_coa, receipts).",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan), secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS), 1:1 agent.trace allowlist parity between Python agent_trace.py (Brain & Windows diagnostics) and macOS DiagnosticReport.swift (inspect_src, cancel_why, caps, verbs, barge_abs/barge_abt/barge_coa, receipts), and symmetric 16,000-char dual-pool (Brain 75% / Client 25% active-first, crash-restart rotated Brain traceback recovery, chronological newest-tail + Client early [ERROR]/[WARNING] retention) diagnostic report budget trimming across macOS DiagnosticReport.swift and Python/Windows agent_trace.py + bridge.py.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift", "app/Sources/FreefallCore/DiagnosticReport.swift"],
@@ -110,8 +110,28 @@
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
-        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs", "tests/test_agent_trace.py"]
+        "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs", "src/freefall/agent_trace.py", "clients/windows-app/bridge.py"],
+        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs", "tests/test_agent_trace.py", "clients/windows-app/tests/bridge_logging.py"]
+      }
+    },
+    {
+      "id": "CAP-PRIM-05",
+      "area": "primitives",
+      "rule": "R-PLAN-07",
+      "summary": "The brain budgets type receipts for the client's input plan. Windows Drive gets its inter-scalar pauses plus bounded readback and scheduling time. Short lines and other channels retain the 8 s default. Missing receipts never authorize replay.",
+      "brain": {
+        "code": ["src/freefall/server/dispatch.py", "src/freefall/stardive/action_barrier.py"],
+        "tests": ["tests/test_paced_type_ack.py", "tests/test_windows_drive_type_pacing.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "tests/test_paced_type_ack.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/plan.rs", "clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/windows/src/keys.rs", "tests/test_paced_type_ack.py"]
       }
     },
     {
@@ -154,16 +174,20 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, and risky top-level window title promotion.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, and symmetric live-streaming tipping/gifting & virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions (余额 450 钻石/理性消费/打赏记录/免费赠送/已送出/消费明细) plus sensitive_intent generic/empty fail-closed confirm_handoff.",
+      "brain": {
+        "code": ["src/freefall/server/action_approval.py"],
+        "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/windows/src/win/ax_guard.rs"],
-        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"]
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs", "clients/core/src/ax_guard.rs"]
       }
     },
     {
@@ -202,9 +226,9 @@
       "id": "CAP-SAFE-06",
       "area": "safety",
       "rule": "R-G2-08",
-      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. New requests keep the normal input and confirmation gates.",
+      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. Compound words, clicked labels and quoted input retain their scope across fragments. Separate prohibitions and confirmation requirements remain in force.",
       "brain": {
-        "code": ["src/freefall/stardive/intent.py", "src/freefall/stardive/fast_lane.py", "src/freefall/stardive/readonly_guard.py", "src/freefall/live/qwen_direct.py"],
+        "code": ["src/freefall/stardive/intent.py", "src/freefall/stardive/fast_lane.py", "src/freefall/stardive/readonly_guard.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
         "tests": ["tests/test_readonly_review.py", "tests/test_stardive_readonly.py"]
       },
       "macos": {
@@ -222,17 +246,21 @@
       "id": "CAP-SAFE-05",
       "area": "safety",
       "rule": "R-G3-11",
-      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity, while keeping high-risk, closed-curve drag, and delta > 48 checks strict.",
+      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity while keeping high-risk, closed-curve drag, and first-hit delta > 48 checks strictly vetoing stale_target; macOS post-mouseMove stale_target vetoes before any press/release (posted > 0 && press == 0) preserve R-RCPT-04 (via='hid-events'/'pid-events', posted='1') plus objective observed.pre_press_veto='1' (parsed by Brain WireSink without overwriting delivery facts) and record a one-shot post-move gate3AnimatedMemo for eligible non-high-risk, non-sensitive, non-generic-container clicks with unchanged live AX identity; Windows runs Gate 3 pre-MouseMove (returning zero-delivery via='none', posted='0') with symmetric one-shot gate3_animated_memo for shared Brain re-observation recovery.",
+      "brain": {
+        "code": ["src/freefall/server/dispatch.py"],
+        "tests": ["tests/test_live.py"]
+      },
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
         "tests": ["app/Tests/FreefallClientTests/LaneBDispatchTests.swift"]
       },
       "windows": {
         "status": "pending",
         "code": ["clients/core/src/session.rs", "clients/core/src/tile_diff.rs"],
         "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "Windows clients/core currently executes Gate 3 ROI checks pre-dispatch only without a post-mouseMove re-check; align UIA-verified post-hover tolerance when post-move re-check is implemented.",
+        "reason": "Windows clients/core runs Gate 3 pre-MouseMove (already returning zero-delivery via='none', posted='0' and enforcing symmetric gate3_animated_memo) without a post-MouseMove hover re-check; align UIA-verified post-hover tolerance (16 < delta <= 48) when post-move re-check is implemented.",
         "tracking": "windows-gate3-post-hover-parity"
       }
     },
@@ -361,6 +389,26 @@
       }
     },
     {
+      "id": "CAP-UX-09",
+      "area": "ux",
+      "rule": "R-PROD-23",
+      "summary": "The shared Live brain requests evidence of the correct target, content and outcome only on explicit read-only completion checks. No extra request, frame, desktop input or answer rewriting.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/stardive/completion_evidence.py", "src/freefall/stardive/context.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/stardive/slow_brain.py"],
+        "tests": ["tests/test_readonly_completion.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "app/Sources/FreefallCore/FinalReviewGate.swift"],
+        "tests": ["tests/test_readonly_completion.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "clients/core/src/final_gate.rs"],
+        "tests": ["tests/test_readonly_completion.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-UX-01",
       "area": "ux",
       "rule": "R-PROD-12",
@@ -390,6 +438,26 @@
         "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
         "tests": ["clients/windows-app/tests/answer.cjs", "clients/windows-app/tests/compose.cjs", "tests/test_windows_parity_frontend_ux.py"]
+      }
+    },
+    {
+      "id": "CAP-FILE-01",
+      "area": "ux",
+      "rule": "R-FILE-01",
+      "summary": "An unverified zero-action file claim ends incomplete. Standalone text gets a task error. Live speech and manual text get a non-final notice without a completion count or successful history.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/stardive/engines/codex.py", "src/freefall/stardive/focus_policy.py"],
+        "tests": ["tests/test_qwen_file_fallback.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallAppTests/ContinuityTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/windows-app/tests/compose.cjs"]
       }
     },
     {
@@ -610,10 +678,11 @@
       "id": "CAP-INPUT-02",
       "area": "primitives",
       "rule": "R-PLAN-13",
-      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI.",
+      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI. Default prompts and combo recovery offer timed keys only in drive with input.timed_keys.v1 on both platforms.",
       "brain": {
         "code": [
           "src/freefall/commands.py",
+          "src/freefall/modes.py",
           "src/freefall/act/events.py",
           "src/freefall/safety/gate.py",
           "src/freefall/stardive/dsl.py",
@@ -622,6 +691,7 @@
         "tests": [
           "tests/test_client_contract.py",
           "tests/test_stardive_dsl_lines.py",
+          "tests/test_stardive_naming_guard.py",
           "tests/test_realtime_ws_clean_reset.py"
         ]
       },

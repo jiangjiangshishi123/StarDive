@@ -115,7 +115,7 @@ _READONLY_INTENT = re.compile(
 
 
 # The reviewed state or acceptance criteria can name several desktop actions.
-# Require both a request to inspect and an explicit instruction not to act.
+# A prohibition can be a complete clause or part of the review request.
 _REVIEW_REQUEST = re.compile(
     r"(?:(?:[请請][你您]?|麻[烦煩][你您]?|[帮幫替]我|先)[，, ]*){0,3}"
     r"(?P<only>[只仅僅](?:需要?)?)?(?:核[对對实實查]|[检檢]查|判[断斷]|查[看验驗]|[复覆]核|"
@@ -126,12 +126,12 @@ _REVIEW_REQUEST = re.compile(
 )
 _NO_EXECUTION = re.compile(
     r"(?:[请請]?(?:只看(?:不操作|不[执執]行|[不别別][动動])|[只仅僅][读讀](?![出取]))|"
-    r"(?:[请請]?不要?|不用|不需要|[无無]需|[请請切]勿|禁止|[别別])"
+    r"(?:[请請]?先?(?:[暂暫]不|不要?|[别別])|不用|不需要|[无無]需|[请請切]勿|禁止)再?"
     r"(?:[进進]行|[执執]行|[参參][与與]|做|替我|[帮幫]我)?(?:任何)?(?:操作|[执執]行|[动動](?:作|手|(?P<mouse>鼠[标標]|滑鼠))?)|"
     r"\b(?:read\s?-?\s?only|without\s+taking\s+any\s+action|(?:please\s+)?(?:don\s?['’]?\s?t|do\s+not)\s+"
     r"(?:(?:act|operate|execute|touch|interact)(?:\s+anything)?|do\s+anything|"
     r"(?:take|perform)\s+(?:any\s+)?actions?|make\s+(?:any\s+)?changes))\b)"
-    r"[\s，,。.!！?？;；:：]*",
+    r"""(?P<end>[\s，,。.!！?？;；:："'”’」』]*)""",
     re.I,
 )
 _REVIEW_FOLLOWUP = re.compile(
@@ -141,20 +141,51 @@ _REVIEW_FOLLOWUP = re.compile(
     re.I,
 )
 _KEYBOARD_REQUEST = re.compile(r"(?:用|[通透][过過]|按)(?:[键鍵][盘盤]|快捷[键鍵]|[热熱][键鍵])")
-# Fragment normalization can remove quotation marks from e.g. type “do not act”.
-_INPUT_VALUE = re.compile(r"(?:[输輸填写寫键鍵]入|粘贴|貼上|\b(?:type|write|paste))\s*$", re.I)
+# 分别执行 and 识别动作 contain no prohibition. Keep 别执行 after a
+# completed noun or classifier (这部分, 那个), even without an ASR pause.
+_COMPOUND_END = re.compile(
+    r"(?:(?<!部)分|(?<![这這那哪每几幾两兩一二三四五六七八九十\d])[个個]|[识識特类類区區性])"
+    r"[别別](?=[执執]行|操作|[动動]作)"
+)
+# Require an instruction boundary. A reported verb in 是否输入 or "check whether
+# they type" is not an instruction, and unpaired quotes do not establish a value.
+_QUOTED = r"""(?:“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|"[^"]*"|'[^']*')"""
+_ACTION_VALUE = re.compile(
+    r"(?:^|[，,。.!！?？;；]|[请請]|[帮幫替]我|(?<!最)[后後]|再|[并並](?:且)?|\b(?:please|and|then)\s+)\s*"
+    r"(?:(?:[在往]\w{1,12}[框栏欄格区區][中里裡内內]?)?"
+    rf"(?:[输輸填写寫键鍵]入|粘[贴貼]|貼上|\b(?:type|write|paste)\b)\s*(?:[:：]\s*)?(?P<input>{_QUOTED})|"
+    rf"(?:[点點单單双雙][击擊](?:一下)?|按下|\bclick\b)\s*(?P<label>{_QUOTED}|[暂暫]不(?:操作|[执執]行)))",
+    re.I,
+)
+_CLAUSE_BREAKS = tuple("，,。.!！?？;；")
+
+
+def readonly_instruction(text: str) -> str:
+    """Keep action values and compound endings out of split prohibition checks."""
+
+    def mask(match: re.Match[str]) -> str:
+        value = match["input"] or match["label"]
+        if _WAIT_FOR_USER.search(value):
+            return match[0]
+        return match[0][: -len(value)] + "#" * len(value)
+
+    return _COMPOUND_END.sub(lambda m: m[0][0] + "#", _ACTION_VALUE.sub(mask, text))
 
 
 def _is_no_action_review(text: str) -> bool:
     for guard in _NO_EXECUTION.finditer(text):
+        # A separate global restriction still applies after an explicit input.
+        complete = guard.end() == len(text) or (not guard["mouse"] and bool(guard["end"].strip()))
         if guard.start() == 0:
+            if complete:
+                return True
             review = text[guard.end() :]
-        elif guard.end() == len(text) or _REVIEW_FOLLOWUP.match(text, guard.end()):
+        elif complete or _REVIEW_FOLLOWUP.match(text, guard.end()):
             review = text[: guard.start()]
-            if _INPUT_VALUE.search(review):
-                continue
+            if not guard["mouse"] and review.rstrip().endswith(_CLAUSE_BREAKS):
+                return True
         else:
-            # A specific object or a separate instruction follows the prohibition.
+            # The restriction may name a specific object, e.g. 不要操作第一行.
             continue
         request = _REVIEW_REQUEST.match(review)
         if not request:
@@ -180,6 +211,7 @@ def is_readonly_intent(text: str | None) -> bool:
     # A waived or already satisfied condition says nothing about other clauses.
     if any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(cleaned)):
         return True
+    cleaned = readonly_instruction(cleaned)
     if _is_no_action_review(cleaned):
         return True
     remaining, excluded = _NEGATED_OR_HOWTO.subn(" ", cleaned)

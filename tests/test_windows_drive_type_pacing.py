@@ -14,6 +14,7 @@ from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import WINDOWS_DRIVE_TYPE_CHARS, type_too_long
 from freefall.server.session import Session
+from freefall.stardive.action_barrier import command_ack_timeout_s
 from freefall.types import Frame
 
 from brain_host import as_brain_host
@@ -28,14 +29,15 @@ def _type(n: int) -> Command:
     return cmd
 
 
-def test_the_cap_is_1000_characters_and_fits_the_30_s_wait_at_15_ms():
+def test_the_cap_is_1000_characters_and_fits_the_receipt_deadline_at_15_ms():
     src = KEYS_RS.read_text(encoding="utf-8")
     gap = re.search(r"pub const TYPE_GAP_MS:\s*u64\s*=\s*(\d+);", src)
     assert gap is not None and int(gap.group(1)) == 15
     assert "TYPE_BUDGET_MS" not in src and "fn type_gap_ms" not in src, "the pause never shrinks"
     assert WINDOWS_DRIVE_TYPE_CHARS == 1_000 < MAX_TYPE_CHARS
-    # 999 pauses of 15 ms: about 15 s, well inside the brain's 30 s wait.
-    assert (WINDOWS_DRIVE_TYPE_CHARS - 1) * int(gap.group(1)) < 30_000 / 2 + 1
+    planned_ms = (WINDOWS_DRIVE_TYPE_CHARS - 1) * int(gap.group(1))
+    assert planned_ms == 14_985
+    assert planned_ms < command_ack_timeout_s("type", paced_type_chars=WINDOWS_DRIVE_TYPE_CHARS) * 1000 <= 30_000
 
 
 def test_1000_characters_pass_and_1001_are_refused():
@@ -47,6 +49,9 @@ def test_1000_characters_pass_and_1001_are_refused():
     assert "Nothing was typed" in why
     assert "Split the text into type lines of at most 1000 characters each" in why
     assert type_too_long(_type(MAX_TYPE_CHARS), "drive", "windows") is not None
+    # CRLF counts once in the plan, but both scalars count towards admission.
+    over = Command("type", {"text": "\r\n" * 500 + "x"}, raw="")
+    assert type_too_long(over, "drive", "windows") is not None
 
 
 def test_only_windows_drive_type_lines_are_capped():
