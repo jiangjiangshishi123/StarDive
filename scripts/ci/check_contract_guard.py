@@ -65,6 +65,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",
+        "src/freefall/agent_trace.py",
         "src/freefall/redact.py",
         "src/freefall/secrets_store.py",
         "src/freefall/stardive/focus_policy.py",  # R-FILE-01 hollow delivery classification
@@ -138,6 +139,7 @@ MACOS_PARITY_PATHS: tuple[str, ...] = (
 WINDOWS_PARITY_EXACT: frozenset[str] = frozenset(
     {
         "clients/windows/packaging/stardive.cmd",
+        "clients/windows-app/bridge.py",
     }
 )
 

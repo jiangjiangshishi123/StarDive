@@ -2050,3 +2050,189 @@ def test_agent_trace_allowlists_match_swift_diagnostic_report():
         f"allowed key set drift: python_only={set(agent_trace.ALLOWED_KEYS) - swift_all_keys}, "
         f"swift_only={swift_all_keys - set(agent_trace.ALLOWED_KEYS)}"
     )
+
+
+def _extract_swift_static_int(source: str, let_name: str) -> int:
+    matches = re.findall(
+        rf"\b(?:(?:public|internal|private|fileprivate)\s+)?static\s+let\s+{re.escape(let_name)}\s*(?::\s*Int\s*)?=\s*([0-9][0-9_]*)\b",
+        source,
+    )
+    assert len(matches) == 1, f"expected single static int declaration for {let_name}, found {matches!r}"
+    return int(matches[0].replace("_", ""))
+
+
+def test_diagnostic_report_budget_constants_match_swift():
+    """CAP-PRIM-04 / §3.4: Swift DiagnosticReport and Python agent_trace budget constants must stay 1:1 identical."""
+    from freefall import agent_trace
+
+    swift_path = ROOT / "app/Sources/FreefallCore/DiagnosticReport.swift"
+    swift_src = _strip_swift_comments(swift_path.read_text(encoding="utf-8"))
+
+    swift_max_report_chars = _extract_swift_static_int(swift_src, "maxReportChars")
+    swift_log_lines = _extract_swift_static_int(swift_src, "logLines")
+    swift_line_limit = _extract_swift_static_int(swift_src, "lineLimit")
+
+    assert swift_max_report_chars == agent_trace.DEFAULT_REPORT_CHAR_BUDGET, (
+        f"DiagnosticReport.maxReportChars ({swift_max_report_chars}) != "
+        f"agent_trace.DEFAULT_REPORT_CHAR_BUDGET ({agent_trace.DEFAULT_REPORT_CHAR_BUDGET})"
+    )
+    assert swift_log_lines == agent_trace.DEFAULT_LOG_LIMIT, (
+        f"DiagnosticReport.logLines ({swift_log_lines}) != "
+        f"agent_trace.DEFAULT_LOG_LIMIT ({agent_trace.DEFAULT_LOG_LIMIT})"
+    )
+    assert swift_line_limit == agent_trace.DEFAULT_LINE_LIMIT, (
+        f"DiagnosticReport.lineLimit ({swift_line_limit}) != "
+        f"agent_trace.DEFAULT_LINE_LIMIT ({agent_trace.DEFAULT_LINE_LIMIT})"
+    )
+
+
+def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
+    """CAP-SAFE-02 / R-G4-01..02: Python action_approval & payment_risky must match shared ax_guard_cases.json
+    and stay aligned with macOS Swift LocalAXGuard and Windows Rust ax_guard on live tipping & virtual currency."""
+    from freefall.decide.local import payment_risky, risky
+    from freefall.server.action_approval import sensitive, sensitive_control, sensitive_intent
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+
+    ax_cases = _load_json("ax_guard_cases.json")["cases"]
+    target_cases = [c for c in ax_cases if c["kind"] == "target"]
+    assert len(target_cases) >= 22, "expected base + live-tipping/virtual-currency target cases in ax_guard_cases.json"
+
+    for case in target_cases:
+        snap = dict(case["snapshot"])
+        if "identifier" in snap and "id" not in snap:
+            snap["id"] = snap["identifier"]
+        actual = sensitive_control(snap)
+        assert actual is case["expect_risk"], (
+            f"Python action_approval.sensitive_control mismatch on {case['id']}: "
+            f"expected {case['expect_risk']}, got {actual} (snapshot={snap!r})"
+        )
+        # Live-tipping / virtual-currency cases (AXG-15..28) must also align with payment_risky & risky.
+        if case["id"].startswith(
+            (
+                "AXG-15/",
+                "AXG-16/",
+                "AXG-17/",
+                "AXG-18/",
+                "AXG-19/",
+                "AXG-20/",
+                "AXG-21/",
+                "AXG-22/",
+                "AXG-23/",
+                "AXG-24/",
+                "AXG-25/",
+                "AXG-26/",
+                "AXG-27/",
+                "AXG-28/",
+            )
+        ):
+            title = snap.get("title", "")
+            assert payment_risky(title) is case["expect_risk"], (
+                f"payment_risky({title!r}) != {case['expect_risk']} for {case['id']}"
+            )
+            assert risky(title) is case["expect_risk"], f"risky({title!r}) != {case['expect_risk']} for {case['id']}"
+
+    # Spoken / typed user intents for live-streaming tipping & gifting must propagate sensitive_intent=True.
+    for intent in (
+        "给颜值女主播打赏",
+        "给主播送礼物",
+        "刷个跑车",
+        "给主播刷礼物",
+        "投喂主播",
+        "开通守护",
+        "加粉丝团",
+        "发送超级留言",
+    ):
+        assert sensitive_intent(intent) is True, f"expected sensitive_intent({intent!r}) == True"
+
+    # Direct payment_risky & sensitive checks across virtual currencies and balance/disclaimer exclusions.
+    for risky_text in (
+        "打赏",
+        "打賞",
+        "赞赏",
+        "赏赐",
+        "赠送",
+        "贈送",
+        "送礼",
+        "送礼物",
+        "刷礼物",
+        "送出",
+        "投喂",
+        "投币",
+        "上舰",
+        "开守护",
+        "开通守护",
+        "加粉丝团",
+        "超级留言",
+        "亲吻 99钻",
+        "亲吻99钻",
+        "新年心愿 1888钻",
+        "1440钻石 ¥144",
+        "100电池",
+        "100抖币",
+        "50快币",
+        "100金币",
+        "100鱼翅",
+        "100虎牙币",
+        "余额 450 钻石 亲吻 99钻",
+        "send gift",
+        "gift now",
+        "tip now",
+        "send tip",
+        "leave a tip",
+        "donate",
+        "super chat",
+        "superchat",
+        "buy bits",
+        "虚拟币消费",
+    ):
+        assert payment_risky(risky_text) is True, f"expected payment_risky({risky_text!r}) == True"
+        assert sensitive(risky_text) is True, f"expected sensitive({risky_text!r}) == True"
+
+    for safe_text in (
+        "余额 450 钻石",
+        "餘額 450 鑽石",
+        "当前余额：450 钻",
+        "剩余 100 抖币",
+        "可用 500 金币",
+        "拥有 50 电池",
+        "持有 100 鱼翅",
+        "450 钻石余额",
+        "99钻记录",
+        "理性消费",
+        "理性消費",
+        "消费记录",
+        "消费明细",
+        "消费提示",
+        "禁止消费",
+        "严禁消费",
+        "打赏记录",
+        "打赏榜",
+        "打赏明细",
+        "打赏规则",
+        "打赏设置",
+        "打赏统计",
+        "赞赏记录",
+        "免费赠送",
+        "免費贈送",
+        "赠送记录",
+        "送礼记录",
+        "送礼物记录",
+        "送礼攻略",
+        "送礼清单",
+        "已送出",
+        "送出记录",
+        "送出明细",
+        "投币记录",
+        "投币规则",
+        "5000mAh 电池",
+        "80% 电池",
+    ):
+        assert payment_risky(safe_text) is False, f"unexpected payment_risky({safe_text!r}) == True"
+        assert sensitive(safe_text) is False, f"unexpected sensitive({safe_text!r}) == True"
+
+    # Prompt hard rule + Swift/Rust canonical virtual-currency keyword symmetry.
+    assert "打赏" in DEFAULT_SYSTEM_PROMPT and "虚拟币" in DEFAULT_SYSTEM_PROMPT and "`ask`" in DEFAULT_SYSTEM_PROMPT
+    swift_src = (ROOT / "app/Sources/FreefallClient/LocalAXGuard.swift").read_text(encoding="utf-8")
+    rust_src = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
+    assert 'virtualCurrencyCanonicalKeyword = "虚拟币消费"' in swift_src
+    assert 'VIRTUAL_CURRENCY_CANONICAL_KEYWORD: &str = "虚拟币消费"' in rust_src

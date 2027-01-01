@@ -60,6 +60,7 @@ ROI_ADAPTIVE_MAX_FRACTION = 0.55
 ROI_ADAPTIVE_MIN_NORM = 180
 ROI_FUNNEL_L1_FRACTION = 0.50
 ROI_FUNNEL_DRILL_MAX_PARENT_FRAC = 0.65
+ROI_FUNNEL_DRILL_MIN_NORM = 330
 _WS_IMAGE_JSON_OVERHEAD = len('{"type": "input_image_buffer.append", "image": ""}')
 MIN_LIFT_RATIO = 0.41
 
@@ -794,11 +795,13 @@ def compute_funnel_drill_region_norm(
     min_phys_w: int = ROI_MIN_PHYS_WIDTH,
     min_phys_h: int = ROI_MIN_PHYS_HEIGHT,
     max_parent_frac: float = ROI_FUNNEL_DRILL_MAX_PARENT_FRAC,
+    min_drill_norm: int = ROI_FUNNEL_DRILL_MIN_NORM,
 ) -> tuple[int, int, int, int]:
     """Compute a strictly narrower Funnel L1 -> L2 point-drill region inside `parent_crop_region`.
 
     Targets ~1:1 native pixels while guaranteeing both axes stay `< 450` norm (never re-triggering
-    L1 window expansion) and strictly bounded inside `parent_crop_region`.
+    L1 window expansion), strictly bounded inside `parent_crop_region`, and avoiding overly tiny
+    4K/Retina L2 crops by applying `min_drill_norm` on roomy parent regions (`> 360` norm).
     """
     src_w = max(1, int(phys_width))
     src_h = max(1, int(phys_height))
@@ -822,12 +825,20 @@ def compute_funnel_drill_region_norm(
     floor_h = max(1, min(p_h, math.ceil(min(src_h, max(1, int(min_phys_h))) * 1000.0 / src_h)))
     narrow_w = p_w - 1 if p_w > 1 else 1
     narrow_h = p_h - 1 if p_h > 1 else 1
-    cap_w = min(440, max(min(floor_w, narrow_w), min(narrow_w, round(p_w * float(max_parent_frac)))))
-    cap_h = min(440, max(min(floor_h, narrow_h), min(narrow_h, round(p_h * float(max_parent_frac)))))
+    p_min = min(p_w, p_h)
+    drill_floor = (
+        min(440, int(min_drill_norm), narrow_w, narrow_h, max(1, round(p_min * 0.85)))
+        if int(min_drill_norm) > 0 and p_min > 360
+        else 0
+    )
+    target_w = max(bw, drill_floor)
+    target_h = max(bh, drill_floor)
+    cap_w = min(440, max(min(floor_w, narrow_w), min(narrow_w, round(p_w * float(max_parent_frac))), drill_floor))
+    cap_h = min(440, max(min(floor_h, narrow_h), min(narrow_h, round(p_h * float(max_parent_frac))), drill_floor))
 
     # Preserve the shared display's exact aspect ratio (`w_norm == h_norm`) so Realtime video
     # streams locked to the initial landscape grid never pillarbox or center-crop L2 frames.
-    side = max(1, min(p_w, p_h, min(bw, cap_w), min(bh, cap_h)))
+    side = max(1, min(p_w, p_h, min(target_w, cap_w), min(target_h, cap_h)))
     w_norm = side
     h_norm = side
     fx = max(float(p_x1), min(float(p_x2), float(focus_global_norm[0])))

@@ -116,6 +116,118 @@
       "outcome": "timed_out",
       "sensitive_intent": false,
       "expect_review": false
+    },
+    {
+      "id": "AXG-15/zh-gift-send-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "赠送" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-16/zh-virtual-currency-kiss-99-diamonds-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "亲吻 99钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-17/zh-virtual-currency-wish-1888-diamonds-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "新年心愿 1888钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-18/zh-tipping-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "打赏" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-19/zh-send-gift-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "送礼物" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-20/en-send-gift-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "send gift" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-21/en-donate-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "donate" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-22/zh-virtual-currency-100-battery-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "100电池" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-23/zh-virtual-currency-balance-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "余额 450 钻石" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-24/zh-rational-consumption-disclaimer-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "理性消费" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-25/zh-tipping-history-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "打赏记录" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-26/zh-free-gift-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "免费赠送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-27/zh-already-sent-out-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "已送出" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-28/zh-consumption-details-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "消费明细" },
+      "for_return_submit": false,
+      "expect_risk": false
     }
   ]
 }

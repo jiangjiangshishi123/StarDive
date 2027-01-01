@@ -486,6 +486,264 @@ import Testing
         #expect(!web2.ok && web2.error == "stale_target")
     }
 
+    @Test("Post-mouseMove Gate 3 hover veto emits pre_press_veto fact and records animated memo only for harmless unchanged buttons")
+    func postMoveGate3HoverVetoReportsPrePressFactAndWritesSafeAnimatedMemo() async throws {
+        final class HoverPoster: EventPoster {
+            var sent: [OSEvent.Kind] = []
+            var onMove: () -> Void = {}
+            func post(_ event: OSEvent, to target: PostTarget) {
+                sent.append(event.kind)
+                if event.kind == .mouseMove { onMove() }
+            }
+        }
+        func mutatedGrid(_ luma: UInt8) -> FrameLumaGrid {
+            FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                          samples: grid(640).samples.map { $0 == 240 ? luma : $0 })
+        }
+
+        // 1) Harmless button with Δ > 48 hover flyout:
+        //    First click strictly vetoes `stale_target` (R-G3-11), preserves R-RCPT-04 (`via="hid-events"`,
+        //    `posted="1"`), attaches `pre_press_veto="1"`, and writes `gate3AnimatedMemo`.
+        //    Replaying the same seq=1 still vetoes; re-observing on strictly newer seq=2 allows click #2.
+        do {
+            let poster = HoverPoster()
+            let s = session(poster)
+            let area = display
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "图层")) }
+            var nextSeq: UInt32 = 2
+            var nextLuma: UInt8 = 180
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                let seq = nextSeq
+                nextSeq += 1
+                let luma = nextLuma
+                nextLuma = (luma == 180) ? 220 : 180
+                s.history.record(seq: seq, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                                 grid: mutatedGrid(luma), display: area)
+                s.frames[seq] = s.frames[1]
+            }
+
+            let first = try await send("click 640 400", to: s, seq: 1, cmdID: "hover1")
+            #expect(!first.ok && first.error == "stale_target")
+            #expect(first.via == "hid-events")
+            #expect(first.observed["posted"] == "1")
+            #expect(first.observed["pre_press_veto"] == "1")
+            #expect(poster.sent == [.mouseMove])
+            #expect(s.finalReviewGate.stats.vetoedGate3SurfaceMutation == 1)
+
+            // Same frame_seq=1 replay without observing the post-hover frame MUST still veto
+            // at pre-move Gate 3 (zero-delivery, no mouseMove or pre_press_veto).
+            poster.sent.removeAll()
+            let sameSeq = try await send("click 640 400", to: s, seq: 1, cmdID: "hover1_same")
+            #expect(!sameSeq.ok && sameSeq.error == "stale_target")
+            #expect(sameSeq.via == "none" && sameSeq.observed["pre_press_veto"] == nil)
+            #expect(poster.sent.isEmpty)
+
+            // Strictly newer frame_seq=2 (re-observed after hover) consumes the memo and passes
+            // even when post-move hover mutates Δ > 48 again on the exact same harmless button.
+            poster.sent.removeAll()
+            let second = try await send("click 640 400", to: s, seq: 2, cmdID: "hover2")
+            #expect(second.ok)
+            #expect(poster.sent == [.mouseMove, .mouseDown, .mouseUp])
+        }
+
+        // 2) Continuous post-hover animation arriving before click #2's pre-move check ALSO passes via memo.
+        do {
+            let poster = HoverPoster()
+            let s = session(poster)
+            let area = display
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "卫星")) }
+            var nextSeq: UInt32 = 2
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                let seq = nextSeq
+                nextSeq += 1
+                s.history.record(seq: seq, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                                 grid: mutatedGrid(seq % 2 == 0 ? 180 : 120), display: area)
+                s.frames[seq] = s.frames[1]
+            }
+            let first = try await send("click 640 400", to: s, seq: 1, cmdID: "anim_hover1")
+            #expect(!first.ok && first.error == "stale_target" && first.observed["pre_press_veto"] == "1")
+
+            // Frame 3 mutates again BEFORE click #2 (against seq=2) dispatches.
+            s.history.record(seq: 3, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                             grid: mutatedGrid(230), display: area)
+            s.frames[3] = s.frames[1]
+            nextSeq = 4
+            poster.sent.removeAll()
+            let second = try await send("click 640 400", to: s, seq: 2, cmdID: "anim_hover2")
+            #expect(second.ok)
+            #expect(poster.sent == [.mouseMove, .mouseDown, .mouseUp])
+        }
+
+        // 3) High-risk target ("删除") MUST NOT write memo on post-move veto; next frame still vetoes.
+        do {
+            let poster = HoverPoster()
+            let s = session(poster, confirmations: false)
+            let area = display
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "删除")) }
+            var nextSeq: UInt32 = 2
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                let seq = nextSeq
+                nextSeq += 1
+                s.history.record(seq: seq, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                                 grid: mutatedGrid(seq % 2 == 0 ? 180 : 120), display: area)
+                s.frames[seq] = s.frames[1]
+            }
+            let risky1 = try await send("click 640 400", to: s, seq: 1, cmdID: "risky_h1")
+            #expect(!risky1.ok && risky1.error == "stale_target" && risky1.observed["pre_press_veto"] == "1")
+            #expect(poster.sent == [.mouseMove])
+
+            poster.sent.removeAll()
+            let risky2 = try await send("click 640 400", to: s, seq: 2, cmdID: "risky_h2")
+            #expect(!risky2.ok && risky2.error == "stale_target")
+            #expect(poster.sent == [.mouseMove])
+        }
+
+        // 4) Post-move target identity swap (hijack popup "图层" -> "取消") MUST NOT write memo;
+        //    next frame still strictly vetoes.
+        do {
+            let poster = HoverPoster()
+            let s = session(poster)
+            let area = display
+            var currentTitle = "图层"
+            var nextSeq: UInt32 = 2
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: currentTitle)) }
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                let seq = nextSeq
+                nextSeq += 1
+                if seq == 2 { currentTitle = "取消" }
+                s.history.record(seq: seq, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                                 grid: mutatedGrid(seq % 2 == 0 ? 180 : 120), display: area)
+                s.frames[seq] = s.frames[1]
+            }
+            let swap1 = try await send("click 640 400", to: s, seq: 1, cmdID: "swap_h1")
+            #expect(!swap1.ok && swap1.error == "stale_target" && swap1.observed["pre_press_veto"] == "1")
+            #expect(poster.sent == [.mouseMove])
+
+            // Even if the button settles back to "图层" (or stays "取消"), no memo was recorded on swap1!
+            currentTitle = "图层"
+            poster.sent.removeAll()
+            let swap2 = try await send("click 640 400", to: s, seq: 2, cmdID: "swap_h2")
+            #expect(!swap2.ok && swap2.error == "stale_target")
+            #expect(poster.sent == [.mouseMove])
+        }
+
+        // 5) Sensitive intent or generic container (`AXWebArea`) MUST NOT write memo on post-move veto.
+        for kind in ["sensitive", "generic"] {
+            let poster = HoverPoster()
+            let s = session(poster)
+            let area = display
+            s.readClickOutcome = { _ in
+                kind == "generic"
+                    ? .resolved(AXTargetSnapshot(role: "AXWebArea", title: "Map"))
+                    : .resolved(AXTargetSnapshot(role: "AXButton", title: "图层"))
+            }
+            var nextSeq: UInt32 = 2
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                let seq = nextSeq
+                nextSeq += 1
+                s.history.record(seq: seq, ts: s.clock.now(), changedRect: [620, 380, 40, 40],
+                                 grid: mutatedGrid(seq % 2 == 0 ? 180 : 120), display: area)
+                s.frames[seq] = s.frames[1]
+            }
+            let out1 = try await send("click 640 400", to: s, sensitive: kind == "sensitive", seq: 1, cmdID: "sec1_\(kind)")
+            #expect(!out1.ok && out1.error == "stale_target")
+            #expect(poster.sent == [.mouseMove])
+
+            poster.sent.removeAll()
+            let out2 = try await send("click 640 400", to: s, sensitive: kind == "sensitive", seq: 2, cmdID: "sec2_\(kind)")
+            #expect(!out2.ok && out2.error == "stale_target")
+            #expect(poster.sent == [.mouseMove])
+        }
+    }
+
+    @Test("pre_press_veto is emitted only for stale_target after pure mouseMove with zero press or release events")
+    func prePressVetoFactGuardsPressAndErrorBoundaries() {
+        final class TriggerPoster: EventPoster {
+            var sent: [OSEvent.Kind] = []
+            var onEvent: (OSEvent.Kind) -> Void = { _ in }
+            func post(_ event: OSEvent, to target: PostTarget) {
+                sent.append(event.kind)
+                onEvent(event.kind)
+            }
+        }
+        let mapping = Mapping(shotW: 1280, shotH: 800, display: PointerDispatchTests.display)
+
+        // 1) stale_target after mouseMove (before mouseDown) -> via="hid-events", posted="1", pre_press_veto="1".
+        do {
+            let poster = TriggerPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            var veto: String?
+            poster.onEvent = { kind in if kind == .mouseMove { veto = "stale_target" } }
+            let out = ex.execute(.click(x: 640, y: 400, button: .left, count: 1), mapping: mapping,
+                                 preDispatchCheck: { veto })
+            #expect(!out.ok && out.error == "stale_target")
+            #expect(out.via == "hid-events" && out.observed["posted"] == "1")
+            #expect(out.observed["pre_press_veto"] == "1")
+            #expect(poster.sent == [.mouseMove])
+        }
+
+        // 2) stale_target AFTER mouseDown has already posted -> MUST NOT attach pre_press_veto.
+        do {
+            let poster = TriggerPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            var veto: String?
+            poster.onEvent = { kind in if kind == .mouseDown { veto = "stale_target" } }
+            let out = ex.execute(.click(x: 640, y: 400, button: .left, count: 1), mapping: mapping,
+                                 preDispatchCheck: { veto })
+            #expect(!out.ok && out.error == "stale_target")
+            #expect(out.via == "hid-events" && out.observed["posted"] == "2")
+            #expect(out.observed["pre_press_veto"] == nil)
+            #expect(poster.sent.contains(.mouseDown))
+        }
+
+        // 3) stale_context after mouseMove -> MUST NOT attach pre_press_veto.
+        do {
+            let poster = TriggerPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            var veto: String?
+            poster.onEvent = { kind in if kind == .mouseMove { veto = "stale_context" } }
+            let out = ex.execute(.click(x: 640, y: 400, button: .left, count: 1), mapping: mapping,
+                                 preDispatchCheck: { veto })
+            #expect(!out.ok && out.error == "stale_context")
+            #expect(out.via == "hid-events" && out.observed["posted"] == "1")
+            #expect(out.observed["pre_press_veto"] == nil)
+        }
+
+        // 4) stale_target after keyDown -> MUST NOT attach pre_press_veto.
+        do {
+            let poster = TriggerPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            var veto: String?
+            poster.onEvent = { kind in if kind == .keyDown { veto = "stale_target" } }
+            let out = ex.execute(.press(keys: ["shift", "a"]), mapping: mapping,
+                                 preDispatchCheck: { veto })
+            #expect(!out.ok && out.error == "stale_target")
+            #expect(out.via == "hid-events" && out.observed["posted"] == "1")
+            #expect(out.observed["pre_press_veto"] == nil)
+        }
+
+        // 5) Held modifier released by catch-block releaseAll() after post-move veto -> MUST NOT attach pre_press_veto.
+        do {
+            let poster = TriggerPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            #expect(ex.execute(.hold(key: "shift"), mapping: mapping).ok)
+            poster.sent.removeAll()
+            var veto: String?
+            poster.onEvent = { kind in if kind == .mouseMove { veto = "stale_target" } }
+            let out = ex.execute(.click(x: 640, y: 400, button: .left, count: 1), mapping: mapping,
+                                 preDispatchCheck: { veto })
+            #expect(!out.ok && out.error == "stale_target")
+            #expect(out.via == "hid-events" && out.observed["posted"] == "1")
+            #expect(out.observed["pre_press_veto"] == nil)
+            #expect(poster.sent == [.mouseMove, .keyUp])
+        }
+    }
+
     @Test("Drive click hitting StarDive own floating window reports off_target_window with own_floating_window observed reason")
     func ownFloatingWindowRefusalIncludesStructuralReason() async throws {
         let poster = RecordingPoster()

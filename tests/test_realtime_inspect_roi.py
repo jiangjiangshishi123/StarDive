@@ -3754,3 +3754,366 @@ def test_roi_anti_inflation_generic_slice_cap_and_no_change_fullscreen_exit(monk
     assert "region" not in ws_exit.requests[-1], ws_exit.requests
     assert ad_exit.frames[-1].crop_region is None
     assert any("已退出局部裁剪并切回全屏高清视图" in t for t in ad_exit.texts)
+
+
+def test_0995_pre_press_veto_observes_and_exits_roi_for_click_and_combo_plus_hints(monkeypatch):
+    """0.99.5 Group 2 regression:
+    1. Single `click` hitting Gate-3 `pre_press_veto` (`ok=False, error=stale_target, observed={via:cg, pre_press_veto:1}`)
+       inside a narrow ROI waits for fresh frame, returns `observe` (NEVER `failed`), exits narrow ROI
+       to full-screen high-res `inspect`, and injects hover-submenu / wait-loading guidance.
+    2. `combo` hitting `pre_press_veto` records `not_executed` and returns `combo_aborted` + `observe`
+       (NEVER `combo_aborted_unknown` + `failed`), allowing clean recovery on the next step.
+    3. `_no_visual_change_hint`, `_effective_base_prompt`, and `_strip_fullscreen_review_lines` preserve
+       anti-toggle, continuous zoom/hover-menu rules, and ROI-friendly `same_zone_click` line 2.
+    """
+    from freefall.live.qwen_direct import _no_visual_change_hint, _strip_fullscreen_review_lines
+    from freefall.server.session import Session
+    from freefall.stardive.dsl import ActionCommand
+    from freefall.stardive.progress import TaskProgress
+
+    # Pure helper & prompt checks
+    nvc_click = _no_visual_change_hint(ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"))
+    assert "wait 1000" in nvc_click and "来回切换" in nvc_click
+
+    prog = TaskProgress()
+    click_cmd = ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500")
+    for _ in range(2):
+        prog.observe_click(
+            click_cmd,
+            frame_jpeg=b"static-frame",
+            frame_w=1024,
+            frame_h=640,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=b"static-frame",
+        )
+    review_raw = prog.next_hint(b"static-frame")
+    assert "整屏坐标" in review_raw
+    review_roi = _strip_fullscreen_review_lines(review_raw)
+    assert "整屏坐标" not in review_roi
+    assert "同一位置已连续点击" in review_roi and "inspect X Y W H" in review_roi
+
+    class _HoverPrePressVetoWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self._holder = holder
+            self.requests: list[dict] = []
+            self.executed_lines: list[str] = []
+            self.replies: list[str] = []
+            self.click_hits = 0
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            s = self._holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype in ("live.transcript", "say"):
+                txt = msg["data"].get("text", "")
+                if txt:
+                    self.replies.append(txt)
+            elif mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.requests.append(req)
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                img = _jpeg_bytes(_noisy_rgb(w, h, seed=60 + nseq, scale=2), quality=90, subsampling=0)
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.executed_lines.append(item["line"])
+                    self.click_hits += 1
+                    if self.click_hits == 1:
+                        # Gate-3 pre-press hover veto: mouseMove opened a hover submenu so press was aborted!
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {
+                                        "results": [
+                                            {
+                                                "cmd_id": item["cmd_id"],
+                                                "ok": False,
+                                                "error": "stale_target",
+                                                "observed": {
+                                                    "via": "hid-events",
+                                                    "posted": "0",
+                                                    "pre_press_veto": "1",
+                                                },
+                                            }
+                                        ]
+                                    },
+                                }
+                            )
+                        )
+                    else:
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "hid-events"}]},
+                                }
+                            )
+                        )
+
+                    async def _push_post(c=self.click_hits) -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts2 = s.clock.now() + 0.01
+                        img = _noisy_rgb(1024, 640, seed=70 + c, scale=2)
+                        s.media(HEADER.pack(1, ts2, nseq) + _jpeg_bytes(img, quality=85))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts2,
+                                    "data": {"seq": nseq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_post())
+
+    async def run_case(replies: list[str]):
+        holder: list[Session | None] = [None]
+        ws = _HoverPrePressVetoWS(holder)
+        s = Session(Config(stt="none", live_silence_ms=650), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        adapter = _RecordingRealtimeAdapter(monkeypatch, replies)
+        agent = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=adapter,
+            max_steps=6,
+            heartbeat_s=0.15,
+            enable_roi_guard=False,
+        )
+        s.live = agent
+        await agent.start()
+        prompt_text = agent._effective_base_prompt(user_hint="放大地图并切卫星图层")
+        assert "连续缩放" in prompt_text and "悬停展开子菜单" in prompt_text
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=40, scale=2), quality=85))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        await agent._run_utterance(None, "切换卫星图层", text_input=True)
+        await agent.close()
+        return ws, adapter, agent
+
+    # Case 1: Single click inside narrow ROI hits `pre_press_veto` -> observes, exits ROI to full-screen inspect!
+    ws_single, ad_single, ag_single = asyncio.run(
+        run_case(
+            [
+                "inspect 200 200 340 340\n",
+                "click 500 500\n",  # hits pre_press_veto -> exits ROI to full-screen high-res!
+                "click 620 480\n",  # clicks expanded submenu option on full-screen high-res!
+                "done 已切换卫星图层\n",
+                "done 已切换卫星图层\n",
+            ]
+        )
+    )
+    assert ag_single.stats["last_error"] == ""
+    assert any("悬停子菜单" in t and "wait 1000" in t for t in ad_single.texts)
+    assert ad_single.frames[2].crop_region is None, "pre_press_veto inside narrow ROI must exit to full-screen inspect"
+    assert any("已切换卫星图层" in r for r in ws_single.replies)
+
+    # Case 2: `combo` hits `pre_press_veto` -> `combo_aborted(...:stale_target)` + `observe` (NEVER failed/unknown)!
+    ws_combo, ad_combo, ag_combo = asyncio.run(
+        run_case(
+            [
+                "inspect 200 200 340 340\n",
+                "combo\nclick 500 500\nclick 620 480\nend\n",  # step 0 of combo hits pre_press_veto -> observe!
+                "click 620 480\n",  # recovers cleanly on full-screen high-res!
+                "done 已切换卫星图层\n",
+                "done 已切换卫星图层\n",
+            ]
+        )
+    )
+    assert ag_combo.stats["last_error"] == ""
+    assert any("combo_aborted(0/2:stale_target)" in t for t in ad_combo.texts), ad_combo.texts
+    assert all("combo_aborted_unknown" not in t for t in ad_combo.texts)
+    assert any("悬停子菜单" in t for t in ad_combo.texts)
+    assert ad_combo.frames[2].crop_region is None
+    assert any("已切换卫星图层" in r for r in ws_combo.replies)
+
+
+def test_0995_sticky_generic_slice_no_change_and_l2_exhaustion_exit_to_fullscreen_inspect(monkeypatch):
+    """0.99.5 Group 1.5 regression:
+    1. Inside a generic 50% slice already in `sticky_roi`, a single `dispatched_no_visual_change`
+       click exits straight to full-screen high-res `inspect` (not L2 drill).
+    2. When an L2 deep crop (`len(viewport_stack) >= 2`) exhausts `_MAX_STICKY_ROI_NO_CHANGE_STREAK`,
+       it exits to full-screen high-res `inspect` (NOT blurry `cruise`) with a clear shortcut/re-locate hint.
+    """
+    from freefall.server.session import Session
+
+    class _NoChangeSliceWS:
+        def __init__(self, holder: list[Session | None], *, change_clicks: set[int]) -> None:
+            self._holder = holder
+            self.change_clicks = change_clicks
+            self.requests: list[dict] = []
+            self.click_n = 0
+            self.static_img = _jpeg_bytes(_noisy_rgb(1024, 640, seed=81, scale=2), quality=85)
+            self.current_img = self.static_img
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            s = self._holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.requests.append(req)
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                img = _jpeg_bytes(_noisy_rgb(w, h, seed=82 + nseq, scale=2), quality=90, subsampling=0)
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.click_n += 1
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                            }
+                        )
+                    )
+                    will_change = self.click_n in self.change_clicks
+
+                    async def _push_post(changed: bool = will_change, c: int = self.click_n) -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts2 = s.clock.now() + 0.01
+                        if changed:
+                            img = _noisy_rgb(1024, 640, seed=81, scale=2)
+                            ImageDraw.Draw(img).rectangle([460, 280, 520, 320], fill=(220, 60 + c * 30, 80))
+                            payload = _jpeg_bytes(img, quality=85)
+                            self.current_img = payload
+                        else:
+                            payload = self.current_img
+                        s.media(HEADER.pack(1, ts2, nseq) + payload)
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts2,
+                                    "data": {"seq": nseq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_post())
+
+    async def _run(replies: list[str], *, change_clicks: set[int]):
+        holder: list[Session | None] = [None]
+        ws = _NoChangeSliceWS(holder, change_clicks=change_clicks)
+        s = Session(Config(stt="none", live_silence_ms=650), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        ad = _RecordingRealtimeAdapter(monkeypatch, replies)
+        ag = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=ad,
+            max_steps=8,
+            heartbeat_s=0.1,
+            enable_roi_guard=False,
+        )
+        s.live = ag
+        await ag.start()
+        s.media(HEADER.pack(1, 0.1, 1) + ws.static_img)
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        await ag._run_utterance(None, "点击按钮", text_input=True)
+        await ag.close()
+        return ws, ad
+
+    # 1. Generic 50% slice: step 1 changes -> enters sticky_roi; step 2 has no change -> immediately exits to fullscreen inspect!
+    ws1, ad1 = asyncio.run(
+        _run(
+            [
+                "click 450 500\n",  # step 0 -> pre_click_roi (generic 50% slice)
+                "click 480 500\n",  # step 1 (pre_click_roi) -> changes -> stays in sticky_roi (streak=0)
+                "click 520 500\n",  # step 2 (sticky_roi) -> no visual change -> MUST exit to fullscreen inspect!
+                "done 完成\n",
+            ],
+            change_clicks={1},
+        )
+    )
+    assert "region" not in ws1.requests[-1], ws1.requests
+    assert ad1.frames[-1].crop_region is None
+    assert any("已退出局部裁剪并切回全屏高清视图" in t for t in ad1.texts)
+
+    # 2. L2 exhaustion: step 0 pre_click_roi -> step 1 no-change drills to L2 (streak=1) ->
+    #    step 2 no-change stays L2 (streak=2) -> step 3 no-change exhausts L2 -> exits to fullscreen inspect (NOT cruise)!
+    ws2, ad2 = asyncio.run(
+        _run(
+            [
+                "click 450 500\n",  # step 0 -> pre_click_roi (L1)
+                "click 480 500\n",  # step 1 -> no change -> drills L1->L2 (streak=1)
+                "click 510 500\n",  # step 2 -> no change -> stays L2 (streak=2)
+                "click 540 500\n",  # step 3 -> no change -> L2 exhausted -> exits to fullscreen inspect!
+                "done 完成\n",
+            ],
+            change_clicks=set(),
+        )
+    )
+    assert "region" not in ws2.requests[-1], ws2.requests
+    assert ad2.frames[-1].crop_region is None
+    assert any("已退出深层局部裁剪并切回全屏高清视图" in t for t in ad2.texts)

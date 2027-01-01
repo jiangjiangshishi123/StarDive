@@ -1509,10 +1509,10 @@ def _format_last_task_fact(raw):
     return " ".join(parts)
 
 
-def build_diagnostic_report(req):
+def build_diagnostic_report(req, *, max_chars=None):
     import platform as _plat
     from freefall import __version__, hotfix
-    from freefall.agent_trace import filter_diagnostic_log_lines
+    from freefall.agent_trace import DEFAULT_REPORT_CHAR_BUDGET, format_diagnostic_log_sections
 
     st = hotfix.runtime_status(brain_dir=ROOT / "brain")
     secrets = _saved_secrets_for_redaction()
@@ -1538,11 +1538,17 @@ def build_diagnostic_report(req):
         f"last_task: {_format_last_task_fact(req.get('lastTask'))}",
         "excluded: API keys, prompt text, screenshots, personal notes",
     ]
-    for name, text in _service_logs_for_report():
-        kept, left = filter_diagnostic_log_lines(text, secrets=secrets, home=home_str)
-        lines.append("")
-        lines.append(f"--- {name}: {len(kept)} lines kept, {left} left out ---")
-        lines.extend(kept)
+    header_chars = len("\n".join(lines))
+    budget = DEFAULT_REPORT_CHAR_BUDGET if max_chars is None else int(max_chars)
+    lines.extend(
+        format_diagnostic_log_sections(
+            _service_logs_for_report(),
+            header_chars=header_chars,
+            max_chars=budget,
+            secrets=secrets,
+            home=home_str,
+        )
+    )
     return dict(report="\n".join(lines))
 
 

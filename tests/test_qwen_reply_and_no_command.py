@@ -513,3 +513,148 @@ def test_zero_action_hollow_done_and_plain_reply_guard_retries_blocks_hallucinat
     asyncio.run(run())
     err = capsys.readouterr().err
     assert "rcpt=hollow_done_retry" in err and "outcome=incomplete" in err
+
+
+def test_0995_idle_filler_early_exit_and_controlled_owner_rms_update(monkeypatch):
+    """0.99.5 Group 3 regression:
+    1. Idle filler transcript (`嗯`/`啊`) aborts early without clearing `primary_goal`,
+       without popping UI replies, without ingesting into Agent OS, and without writing
+       DialogueExchange / LTM; restores `Listening`.
+    2. `_owner_speech_rms_p50` update checks `owner_rms_recorded` (no double EMA) and skips
+       downward pull when `owner_rms > 0`, `turn_dispatched_action` is False, and
+       `cand_rms < 0.50 * owner_rms` (0-action far-field anti-poisoning).
+    """
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    class _StubNativeVad:
+        def __init__(self, initial_owner_rms: float = 0.0) -> None:
+            self.active = None
+            self.current = None
+            self.takeover = False
+            self.cleanup: tuple = ()
+            self._owner_speech_rms_p50 = initial_owner_rms
+            self.aborted: list[tuple[NativeVoiceTurn, str, bool]] = []
+            self.recorded_rms: list[float] = []
+
+        async def abort_turn(self, turn: NativeVoiceTurn, reason: str, *, preserve_goal: bool = True) -> None:
+            self.aborted.append((turn, reason, preserve_goal))
+            turn.cancel_event.set()
+            turn.stop_tx()
+
+        def _candidate_median_rms(self, turn: NativeVoiceTurn) -> float:
+            return float(turn.onset_rms)
+
+        def _record_owner_speech_rms(self, rms: float) -> None:
+            self.recorded_rms.append(float(rms))
+            if self._owner_speech_rms_p50 <= 0.0:
+                self._owner_speech_rms_p50 = float(rms)
+            else:
+                self._owner_speech_rms_p50 = 0.85 * self._owner_speech_rms_p50 + 0.15 * float(rms)
+
+        def arm_idle_disconnect(self) -> None:
+            return None
+
+        def reset(self, **_kw) -> None:
+            return None
+
+        def reset_gate(self) -> None:
+            return None
+
+        def reset_candidate(self, _reason: str = "") -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def run():
+        ws = _RecordingWS()
+        s = _new_session(monkeypatch, ws, mode="drive")
+        ad = _OfflineRealtimeAdapter([])
+        ag = s.live = QwenDirectLiveAgent(s, adapter=ad, max_steps=4, db_path=":memory:")
+        nv = _StubNativeVad(initial_owner_rms=2000.0)
+        ag.native_vad = nv  # type: ignore[assignment]
+        ag.duplex = None
+        ag._resolve_slow_brain = lambda: None  # type: ignore[method-assign]
+        try:
+            # Seed an active primary goal so we can prove idle filler never clears it.
+            ag.context.queue_goal("帮我整理周报", "active", source="text")
+            s.ensure_agent_os(cold_store=ag.context.store)
+            events_before = len(s.agent_os_store.list_events(limit=50))
+            dialogue_before = len(ag.context._dialogue_history)
+
+            f1 = s.ring.newest()
+            assert f1 is not None
+            # 1. Idle filler ("嗯") exits early silently, preserves primary_goal, zero Agent OS / dialogue writes.
+            nt_filler = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "1"),
+                onset_ts=1.0,
+                barge_in=False,
+                onset_rms=450.0,
+                transcript="嗯",
+                raw_frame=f1,
+            )
+            nt_filler.delta_queue.put_nowait("done 好的，我在听。\n")
+            nt_filler.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_filler)
+
+            assert len(nv.aborted) == 1
+            assert nv.aborted[0][1] == "filler" and nv.aborted[0][2] is True
+            assert ws.agent_replies() == []
+            assert ag.context.active_primary_goal_text == "帮我整理周报"
+            assert len(s.agent_os_store.list_events(limit=50)) == events_before
+            assert len(ag.context._dialogue_history) == dialogue_before
+            assert nv.recorded_rms == []
+
+            # 2a. Zero-action far-field voice turn (cand_rms=700 < 0.50 * 2000) MUST NOT pull down baseline!
+            nt_far = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "2"),
+                onset_ts=2.0,
+                barge_in=False,
+                onset_rms=700.0,
+                transcript="今天天气怎么样",
+                raw_frame=f1,
+            )
+            nt_far.delta_queue.put_nowait("done 今天天气不错。\n")
+            nt_far.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_far)
+            assert nv.recorded_rms == []
+            assert nt_far.owner_rms_recorded is False
+            assert nv._owner_speech_rms_p50 == 2000.0
+
+            # 2b. Turn already marked `owner_rms_recorded=True` (from native_vad bootstrap) MUST NOT double-update EMA!
+            nt_boot = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "3"),
+                onset_ts=3.0,
+                barge_in=False,
+                onset_rms=1900.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=f1,
+            )
+            nt_boot.owner_rms_recorded = True
+            nt_boot.delta_queue.put_nowait("done 当前显示空白桌面。\n")
+            nt_boot.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_boot)
+            assert nv.recorded_rms == []
+
+            # 2c. Normal near-field turn (`cand_rms >= 0.50 * owner_rms`) updates once & sets `owner_rms_recorded=True`.
+            nt_near = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "4"),
+                onset_ts=4.0,
+                barge_in=False,
+                onset_rms=1800.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=f1,
+            )
+            nt_near.delta_queue.put_nowait("done 屏幕正常显示中。\n")
+            nt_near.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_near)
+            assert nv.recorded_rms == [1800.0]
+            assert nt_near.owner_rms_recorded is True
+        finally:
+            await ag.close()
+
+    asyncio.run(run())

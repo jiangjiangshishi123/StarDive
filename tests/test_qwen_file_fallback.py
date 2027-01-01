@@ -233,7 +233,15 @@ def test_verified_temporary_csv_bypasses_plain_reply_guard(monkeypatch):
             (artifact,) = agent.s.coordinator.store.list_artifacts()
             assert artifact.verification_status == "verified"
             assert Path(artifact.location).read_text(encoding="utf-8") == "quarter,units\nQ1,12\n"
-            assert "report.csv" in _replies(client)[0]["data"]["text"]
+            # Progress may repeat. Only the last, completed answer can announce the file.
+            *progress, delivery = _replies(client)
+            assert progress
+            for update in progress:
+                assert update["type"] == "live.transcript"
+                assert update["data"]["final"] is False
+                assert "report.csv" not in update["data"]["text"]
+            assert delivery["type"] == "say" and delivery["data"].get("kind") != "question"
+            assert "report.csv" in delivery["data"]["text"]
             assert agent.context.primary_goal.status == "done"
         finally:
             await agent.s.close()
