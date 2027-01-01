@@ -120,6 +120,7 @@ public enum InputMode: String, Codable, CaseIterable, Sendable {
 
 public struct SessionCreate: Codable, Equatable, Sendable {
     public var client: String
+    public var platform: String?
     public var displays: [DisplayInfo]
     public var modes: [String]
     public var mode: String
@@ -131,10 +132,11 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String,
+    public init(client: String = StarDive.clientName, platform: String? = "macos", displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String,
                 confirmations: Bool = true,
                 capabilities: [String]? = StarDive.capabilities) {
         self.client = client
+        self.platform = platform
         self.displays = displays
         self.modes = [mode.rawValue]
         self.mode = mode.rawValue

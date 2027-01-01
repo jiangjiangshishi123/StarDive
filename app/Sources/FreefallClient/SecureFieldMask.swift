@@ -43,7 +43,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case hold(Hold)  // send nothing
     }
 
-    public enum Hold: String, Equatable, Sendable {
+    public enum Hold: String, Equatable, Sendable, CaseIterable {
         case focusedUnknown = "frame held: the focused element may be a password field and could not be checked"
         case noBounds = "frame held: focused password field has no bounds"
         case noAccess = "frame held: Accessibility is off, so password fields cannot be hidden"
@@ -62,6 +62,16 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
             case .webPageHidden: return "StarDive can't see this page's content, so it can't check it for password fields."
             case .windowScanPending: return "Checking a newly visible window for password fields…"
+            }
+        }
+
+        /// True when `text` matches any fitted overlay label emitted for a screen hold
+        /// (localized `CompanionNotice.screenHold(_:).short` or raw `overlayText`).
+        public static func isScreenHoldOverlayLabel(_ text: String) -> Bool {
+            if CompanionNotice.isScreenHoldOverlayLabel(text) { return true }
+            return allCases.contains {
+                CompanionNotice.fit(CompanionNotice.screenHold($0.rawValue).short) == text
+                    || CompanionNotice.fit($0.overlayText) == text
             }
         }
     }
@@ -108,10 +118,10 @@ public final class SecureFieldMask: @unchecked Sendable {
     static let maxVisibleScanPIDs = 6
     /// Retention window for cached per-PID scans while not currently listed.
     static let visibleScanRetention = 30.0
-    /// A page check counts for `pageTTL` seconds and is redone after
+    /// A verified-clean page check counts for `pageTTL` seconds and is redone after
     /// `pageRefresh`, so a clean page keeps flowing while it is checked again.
-    let pageTTL = 1.0
-    let pageRefresh = 0.5
+    let pageTTL = 3.0
+    let pageRefresh = 1.0
 
     private let lock = NSLock()
     /// The last scans keyed by process id so visible background windows keep
@@ -136,7 +146,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .noBounds: return .hold(.noBounds)
         case .unknown: return .hold(.focusedUnknown)
         case .hiddenPage: return .hold(.webPageHidden)
-        case .noAccess: return .hold(.noAccess)
+        case .noAccess: return isTrusted(fresh: true) ? .hold(.focusedUnknown) : .hold(.noAccess)
         }
         var targetPIDs: [pid_t] = []
         func appendUnique(_ candidate: pid_t) {
@@ -254,7 +264,8 @@ public final class SecureFieldMask: @unchecked Sendable {
         lock.lock()
         let cached = pageChecks[page]
         let age = cached.map { now() - $0.at } ?? .infinity
-        let due = !pageChecking.contains(page) && age >= pageRefresh
+        let refresh = cached?.result == .clean ? pageRefresh : 0.5
+        let due = !pageChecking.contains(page) && age >= refresh
         if due { pageChecking.insert(page) }
         lock.unlock()
         if due {
@@ -268,19 +279,19 @@ public final class SecureFieldMask: @unchecked Sendable {
                 lock.unlock()
             }
         }
-        guard let cached, age < pageTTL else { return .webFieldUnknown }
+        guard let cached else { return .webFieldUnknown }
         switch cached.result {
-        case .clean: return nil
-        case .capped: return .webPageTooLarge
+        case .clean: return age < pageTTL ? nil : .webFieldUnknown
+        case .capped: return age < 1.0 ? .webPageTooLarge : .webFieldUnknown
         case .found, .failed: return .webFieldUnknown
         }
     }
 
-    private func isTrusted() -> Bool {
+    private func isTrusted(fresh: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let t = now()
-        if let trust, t - trust.at < 1 { return trust.ok }
+        if !fresh, let trust, t - trust.at < 1 { return trust.ok }
         let ok = trusted()
         trust = (t, ok)
         return ok
@@ -378,6 +389,8 @@ public final class SecureFieldMask: @unchecked Sendable {
         var caret: (E) -> AXRead<E>  // a web area's element at the start of its selection
         var parent: (E) -> AXRead<E>
         var childCount: (E) -> AXRead<Int>
+        var loaded: (E) -> AXRead<Bool> = { _ in .absent }
+        var editable: (E) -> AXRead<Bool> = { _ in .absent }
         var same: (E, E) -> Bool
         var identity: (E) -> Int  // the same for the same element across reads (page ids)
         var onPage: (E) -> Void  // a page that would not say where its focus is (kept for `checkPage`)
@@ -673,7 +686,16 @@ public final class SecureFieldMask: @unchecked Sendable {
         do {
             var area = top
             for _ in 0..<4 {  // nested frames
-                guard let n = try get(ax.childCount(area)), n > 0 else { return .emptyPage }
+                guard let n = try get(ax.childCount(area)) else { return .emptyPage }
+                if n == 0 {
+                    if try get(ax.loaded(area)) == true,
+                       try get(ax.editable(area)) == true,
+                       !ax.secureInput() {
+                        return .element(.absent)
+                    }
+                    return .emptyPage
+                }
+                guard n > 0 else { return .emptyPage }
                 var inner: E?
                 if let f = try get(ax.focused(area)), !ax.same(f, area) {
                     ax.setTimeout(f)
@@ -852,6 +874,8 @@ public final class SecureFieldMask: @unchecked Sendable {
             let err = AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute as CFString, &n)
             return AXRead(err, err == .success ? Int(n) : nil)
         },
+        loaded: { bool($0, "AXLoaded") },
+        editable: { isEditable($0) },
         same: { CFEqual($0, $1) },
         identity: { identity($0) },
         onPage: { rememberPage($0) },
@@ -1053,6 +1077,11 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
+    static func caretRead<T>(_ err: AXError, _ value: T?) -> AXRead<T> {
+        if err == .parameterizedAttributeUnsupported { return .absent }
+        return AXRead(err, value)
+    }
+
     /// The element at the start of a web area's selection (the caret):
     /// AXSelectedTextMarkerRange, then AXUIElementForTextMarker on its start.
     static func caretElement(_ area: AXUIElement) -> AXRead<AXUIElement> {
@@ -1063,9 +1092,26 @@ public final class SecureFieldMask: @unchecked Sendable {
         let start = AXTextMarkerRangeCopyStartMarker(range as! AXTextMarkerRange)
         var el: CFTypeRef?
         let e2 = AXUIElementCopyParameterizedAttributeValue(area, "AXUIElementForTextMarker" as CFString, start, &el)
-        guard e2 == .success, let el else { return AXRead(e2, nil) }
+        guard e2 == .success, let el else { return caretRead(e2, nil) }
         guard CFGetTypeID(el) == AXUIElementGetTypeID() else { return .failed(.illegalArgument) }
         return .value(el as! AXUIElement)
+    }
+
+    static func bool(_ el: AXUIElement, _ name: String) -> AXRead<Bool> {
+        var v: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        guard err == .success else { return AXRead(err, nil) }
+        guard let b = v as? Bool else { return .failed(.illegalArgument) }
+        return .value(b)
+    }
+
+    static func isEditable(_ el: AXUIElement) -> AXRead<Bool> {
+        let read = bool(el, "AXEditable")
+        guard case .absent = read else { return read }
+        var settable: DarwinBoolean = false
+        let err = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        guard err == .success else { return AXRead(err, nil) }
+        return .value(settable.boolValue)
     }
 
     static func element(_ el: AXUIElement, _ name: String) -> AXRead<AXUIElement> {

@@ -383,6 +383,7 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
             monkeypatch.setattr(NativeVoiceTurn, "iter_deltas", late_transcript)
         peer = _NativeVadPeer(vad_replies=[{"transcript": "" if late else goal, "reply": "done 未采用的回答\n"}])
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _dial):
+            agent._trace = Mock(wraps=agent._trace)
             agent._sync_agent_os_store()
             rpc = _Rpc([_item(**DECLARATION), _end(status=status)])
             engine = CodexSlowBrainEngine(agent.s.coordinator, client_factory=lambda wd: rpc)
@@ -399,6 +400,9 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
             await mic.feed(12, VOICE)
             await _until(lambda: agent.turn is not None and agent.turn.done())
             assert rpc.requests.count("turn/start") == (0 if question else 1)
+            assert not any(event["type"] == "response.create" for event in peer.sent)
+            if status in ("failed", "unknown"):
+                agent._trace.assert_any_call("turn_end", status=status)
             agent._try_slow_brain_qa.assert_not_awaited()
             assert not client.commands
             if question:
@@ -416,6 +420,27 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
             assert bool(agent.context.dialogue_history) == (status == "completed")
             (saved,) = agent.s.coordinator.store.list_tasks()
             assert saved.status == status
+
+    asyncio.run(run())
+
+
+def test_hollow_done_after_unavailable_engine_ends_incomplete(monkeypatch, tmp_path):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        engine.probe = AsyncMock(return_value=EngineProbeResult("codex", installed=False, callable=False))
+        engine.start_task = AsyncMock()
+        agent.adapter._replies = ["done 已为您保存演示文稿。\n"] * 2
+        try:
+            await agent.run_text_once(GOAL)
+            # One correction is allowed. The repeated claim must end the turn.
+            assert len(agent.adapter.turn_texts) == 2
+            assert agent.context.primary_goal.status == "incomplete"
+            engine.start_task.assert_not_awaited()
+            assert not agent.context.dialogue_history
+            assert not agent.s.coordinator.store.list_artifacts()
+            assert not any(m["data"].get("state") == "done" for m in ws.messages)
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 
