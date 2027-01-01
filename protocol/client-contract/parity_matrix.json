@@ -51,6 +51,26 @@
       }
     },
     {
+      "id": "CAP-DIAG-02",
+      "area": "lifecycle",
+      "rule": "R-TIME-13",
+      "summary": "One optional local record per accepted new realtime connection, with four monotonic durations only. Warm reconfiguration, reuse and failed or superseded handshakes produce no new record.",
+      "brain": {
+        "code": ["src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_realtime_connection_phases.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/DiagnosticReport.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/bridge.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_agent_trace.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-PRIM-01",
       "area": "primitives",
       "rule": "R-PLAN-03",

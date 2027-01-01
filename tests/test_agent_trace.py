@@ -391,6 +391,13 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
     assert secret not in report
     assert "leaked" not in report
 
+    fixture = bridge_path.parents[2] / "protocol/client-contract/realtime_connection_cases.json"
+    cases = json.loads(fixture.read_text(encoding="utf-8"))
+    logs = "\n".join(cases["accepted"] + cases["rejected"])
+    (log_dir / "desktop-service.log").write_text(logs, encoding="utf-8")
+    report = bridge.build_diagnostic_report({})["report"]
+    assert [line for line in report.splitlines() if line.startswith("agent.trace ")] == cases["accepted"]
+
 
 def test_filter_diagnostic_log_lines_keeps_valid_traces_and_drops_tampered():
     valid = format_agent_trace(

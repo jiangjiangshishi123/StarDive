@@ -288,6 +288,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
         "plan_cases.json",
@@ -553,7 +554,10 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
     assert f"public static let timedKeysMinMs = {inv['timed_keys_min_ms']}" in swift_commands
     assert f"public static let timedKeysMaxKeyMs = {inv['timed_keys_max_key_ms']:,}".replace(",", "_") in swift_commands
-    assert f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_") in swift_commands
+    assert (
+        f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_")
+        in swift_commands
+    )
     assert f"public static let timedKeysMaxConcurrent = {inv['timed_keys_max_concurrent']}" in swift_commands
     assert f"public static let timedKeysMaxSegments = {inv['timed_keys_max_segments']}" in swift_commands
     assert f"TIMED_KEYS_MIN_MS: u64 = {inv['timed_keys_min_ms']}" in rust_lines
@@ -736,6 +740,40 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         else f"LIVE_DEFAULT_CHECKPOINT_SECONDS={LIVE_DEFAULT_CHECKPOINT_SECONDS} != {budget['default_checkpoint_seconds']}",
     )
     tracker.assert_clean()
+
+
+def test_realtime_connection_diagnostics_are_local_and_duration_only():
+    from freefall.agent_trace import filter_diagnostic_log_lines, format_agent_trace, sanitize_agent_trace_line
+
+    cases = _load_json("realtime_connection_cases.json")
+    assert cases["rule"] == "R-TIME-13"
+    lines = cases["accepted"] + cases["rejected"]
+    assert filter_diagnostic_log_lines("\n".join(lines)) == (cases["accepted"], len(cases["rejected"]))
+    for line in cases["accepted"]:
+        assert sanitize_agent_trace_line(line) == line
+    fields = dict(transport_ms=11, session_created_ms=17, config_wait_ms=23, config_ack_ms=60)
+    line = format_agent_trace(ts="2026-01-01T00:00:00Z", agent="stardive", ev="connection", **fields)
+    assert line == cases["accepted"][1]
+    for value in (None, True, -1, "42", 0.5, float("nan"), float("inf"), 10**400):
+        malformed = format_agent_trace(agent="stardive", ev="connection", **(fields | {"config_ack_ms": value}))
+        assert "config_ack_ms=" not in malformed and sanitize_agent_trace_line(malformed) is None
+    assert "transport_ms=" not in format_agent_trace(agent="stardive", ev="timing", **fields)
+    for event in ("step", "turn_end"):
+        record = format_agent_trace(agent="planner", ev=event, dur_ms=9, **fields)
+        assert "dur_ms=9" in record and not any(key in record for key in fields)
+    assert format_agent_trace(agent="planner", ev="connection", **fields) == ""
+    assert (
+        format_agent_trace(
+            agent="stardive",
+            ev="connection",
+            ts="2026-01-01T00:00:00Z",
+            task="synthetic",
+            sid="a123",
+            model="example",
+            **fields,
+        )
+        == line
+    )
 
 
 def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
