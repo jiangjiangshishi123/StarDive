@@ -74,7 +74,9 @@ class _FakeCodexClient:
             q = self.queues[tid]
             if not self.hold_open:
                 if self.delivered_file is not None:
-                    self.delivered_file.write_bytes(b"fake-pptx-binary-v1")
+                    from deliverable_files import document_bytes
+
+                    self.delivered_file.write_bytes(document_bytes(".pptx"))
                     q.put_nowait(
                         {
                             "method": "item/completed",
@@ -96,7 +98,7 @@ class _FakeCodexClient:
                         "params": {"item": {"type": "agentMessage", "text": "已完成年度总结 PPT。"}},
                     }
                 )
-                q.put_nowait({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+                q.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "completed"}}})
             return {"turn": {"id": "turn_1"}}
         if method == "turn/steer":
             return {"ok": True}
@@ -882,7 +884,8 @@ def test_case14_payment_only_backs_out_unlabeled_click_and_profile_resolution(mo
     assert resolve_risk_profile(cfg_explicit) == "strict"
 
 
-def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_path: Path):
+@pytest.mark.parametrize("request_command", [True, False], ids=["denied", "authorized"])
+def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_path: Path, request_command: bool):
     from freefall.stardive.engines.codex import is_codex_slow_brain_intent
 
     assert is_codex_slow_brain_intent("帮我做一份年度总结 PPT") is True
@@ -916,13 +919,14 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
                 # Simulate real codex creating a file in workdir and asking approval for list-form rm -rf /
                 out_file = workdir / "summary_report.md"
                 out_file.write_text("# 年度汇报\n核心数据已完成", encoding="utf-8")
-                await self._q.put(
-                    {
-                        "id": 99,
-                        "method": "item/commandExecution/requestApproval",
-                        "params": {"command": ["rm", "-rf", "/"]},
-                    }
-                )
+                if request_command:
+                    await self._q.put(
+                        {
+                            "id": 99,
+                            "method": "item/commandExecution/requestApproval",
+                            "params": {"command": ["rm", "-rf", "/"]},
+                        }
+                    )
                 await self._q.put(
                     {
                         "method": "item/completed",
@@ -957,15 +961,26 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
     engine = CodexSlowBrainEngine(coord, client_factory=lambda _wd: fake_real)
     task = TaskRecord(task_id="T-real", matter_id=matter.matter_id, goal="写年度汇报", status="queued")
     res = asyncio.run(
-        engine.start_task(task, views.build_slow_brain_view(task=task, raw_utterance="写年度汇报", intent_hint="写年度汇报"), workdir=workdir)
+        engine.start_task(
+            task,
+            views.build_slow_brain_view(task=task, raw_utterance="写年度汇报", intent_hint="写年度汇报"),
+            workdir=workdir,
+        )
     )
-    # List-argv `["rm", "-rf", "/"]` MUST be declined and mark evidence_state as DENIED
-    assert fake_real.replies and fake_real.replies[0]["result"] == {"decision": "decline"}
-    assert res.evidence_state == EvidenceState.DENIED
-    # Real `fileChange` + workspace file must be verified & registered automatically
-    assert len(res.artifacts) == 1
-    assert res.artifacts[0].title == "summary_report"
-    assert len(res.artifacts[0].content_hash) == 64
+    if request_command:
+        # List-argv denial preserves evidence of a partial write without publishing a verified draft.
+        assert fake_real.replies and fake_real.replies[0]["result"] == {"decision": "decline"}
+        assert res.evidence_state == EvidenceState.DENIED
+        assert res.status == "denied" and not res.artifacts
+        assert (workdir / "summary_report.md").read_text(encoding="utf-8").startswith("# 年度汇报")
+        assert not store.list_artifacts(matter_id=matter.matter_id)
+        assert store.get_engine_run(res.run_id).transcript[-1]["changed_files"] == 1
+    else:
+        # Real fileChange + workspace file is verified and registered on a successful turn.
+        assert res.evidence_state == EvidenceState.VERIFIED
+        assert len(res.artifacts) == 1
+        assert res.artifacts[0].title == "summary_report"
+        assert len(res.artifacts[0].content_hash) == 64
 
     # 2. Stalled turn must hit turn_timeout_s and execute two-step interrupt instead of hanging forever
     class _HangingCodexClient(_RealShapeCodexClient):

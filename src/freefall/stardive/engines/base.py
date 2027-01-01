@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -58,8 +58,33 @@ class EngineTaskResult:
     status: str
     final_text: str = ""
     artifacts: tuple[ArtifactRecord, ...] = ()
-    evidence_state: EvidenceState = EvidenceState.VERIFIED
+    evidence_state: EvidenceState = EvidenceState.UNKNOWN
     error: str = ""
+    changed_files: int = 0
+
+    def message(self) -> str:
+        if self.status == "completed" and self.evidence_state == EvidenceState.VERIFIED and self.artifacts:
+            lines = [f"- `{a.ref}` {a.title} ({a.location})" for a in self.artifacts]
+            return "\n\n".join(filter(None, (self.final_text, "已核实产出物：\n" + "\n".join(lines))))
+        reason = {
+            "denied": "文件任务中的操作已被拒绝，已停止。",
+            "failed": "文件任务失败，未能核实交付。",
+            "timeout": "文件任务已超时，结果尚未核实。",
+            "interrupted": "文件任务已中断。",
+        }.get(self.status, "未能核实全部文件是否已交付，已停止自动执行。")
+        if self.changed_files:
+            return f"{reason}工作区有 {self.changed_files} 个文件发生变化，请先核对这些文件。"
+        return reason + "请先核对工作区中的文件。"
+
+    def as_task(self, task: TaskRecord) -> TaskRecord:
+        return replace(
+            task,
+            run_id=self.run_id,
+            status=self.status,
+            evidence_state=self.evidence_state,
+            engine_thread_id=self.thread_id or task.engine_thread_id,
+            milestone=(self.final_text[:200] or "文件交付已核实") if self.status == "completed" else self.message(),
+        )
 
 
 ApprovalCallback = Callable[[EngineApprovalRequest], Awaitable[EngineApprovalDecision]]
