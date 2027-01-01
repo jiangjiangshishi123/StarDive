@@ -21,7 +21,10 @@ from freefall.providers.chatgpt import (
     mcp_server_names,
 )
 from freefall.safety.gate import SafetyGate
-from freefall.stardive.agent_os.context_view import SlowBrainContextView
+from freefall.stardive.agent_os.context_view import (
+    CODEX_USER_FACING_INSTRUCTIONS,
+    SlowBrainContextView,
+)
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
@@ -120,6 +123,31 @@ _CODEX_UI_ONLY_RE = re.compile(
     r"^(?:打开|关闭|退出|切换|切到|点一下|点击|双击|按一下|滚动|截图|放大|缩小|返回)\s*\S{1,16}$",
     re.I,
 )
+_INCOMPLETE_EXISTING_REF_RE = re.compile(
+    r"(?:修改|重构|润色|精简|调整|重写|更新|导出|另存|转成|转为|重做|加一页|删一页|"
+    r"第\s*[0-9一二三四五六七八九十百]+\s*页|"
+    r"刚才|这个|这份|这篇|这套|那个|那份|当前|屏幕|页面|上面|里面|已有|现有|根据|基于|按照|结合|把)",
+    re.I,
+)
+_BARE_CODEX_REQUEST_RE = re.compile(
+    r"^(?:请|麻烦|可以|能不能|我想|我要|给我|帮我|帮忙|再|先|直接|快|用\s*codex\s*|交给\s*codex\s*|让\s*codex\s*)*"
+    r"(?:做|写|生成|制作|新建|编写|整理|输出)"
+    r"(?:一下|一?[个份篇套张页])?\s*"
+    r"(?:新(?:的)?\s*)?"
+    r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|文档|脚本|代码|程序|网页|html|markdown|报告文件|方案(?:文档|文件)?)"
+    r"(?:文件|文档|报告|表格)?"
+    r"(?:吧|啊|呀|呢|哦|哈|好吗|行吗|可以吗)?"
+    r"(?:[，,、：:；;\s]*(?:(?:主题|标题|内容|名字|要求|风格|方向|格式|页数)?是|关于|叫做|名为|比如(?:说)?|用来|然后|就是|那个))?"
+    r"[。！？!?，,、：:；;….\s]*$",
+    re.I,
+)
+_CODEX_STAGE_SUMMARIES: dict[str, str] = {
+    "reasoning": "正在构思内容与结构…",
+    "commandExecution": "正在制作并校验文档…",
+    "fileChange": "正在写入成稿文件…",
+    "agentMessage": "正在整理完成说明…",
+}
+_DEFAULT_PROGRESS_THROTTLE_S = 1.5
 
 
 def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = False) -> bool:
@@ -138,6 +166,23 @@ def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = Fa
     if has_matter_file_artifact and re.search(r"(?:改一下|修改|更新|重做|导出|加一页|删一页|润色文件)", cleaned):
         return True
     return False
+
+
+def is_incomplete_codex_deliverable_request(text: str, *, has_matter_file_artifact: bool = False) -> bool:
+    """Return True iff `text` hits Codex slow-brain intent but is a bare request lacking topic/object.
+
+    Used by callers to politely ask the user for the topic and main content before starting a
+    long Codex run (e.g. "做个PPT", "帮我做个PPT", "做个PPT，主题是"). Requests with a concrete
+    topic (e.g. "做个PPT，主题是新年贺词") or referencing an existing document/screen return False.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 32:
+        return False
+    if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_matter_file_artifact):
+        return False
+    if _INCOMPLETE_EXISTING_REF_RE.search(cleaned):
+        return False
+    return bool(_BARE_CODEX_REQUEST_RE.fullmatch(cleaned))
 
 
 def _normalize_command_text(raw_command: Any, raw_params: dict[str, Any] | None = None) -> str:
@@ -210,7 +255,8 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         tool_gate: ObservedDesktopToolGate | None = None,
         safety_gate: SafetyGate | None = None,
         effort: str = "low",
-        turn_timeout_s: float = 600.0,
+        turn_timeout_s: float = 180.0,
+        progress_throttle_s: float = _DEFAULT_PROGRESS_THROTTLE_S,
     ) -> None:
         self.coord = coordinator
         self.store = coordinator.store
@@ -219,6 +265,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         self.tool_gate = tool_gate or ObservedDesktopToolGate(coordinator, safety_gate=self.safety_gate)
         self.effort = effort
         self.turn_timeout_s = max(1.0, float(turn_timeout_s))
+        self.progress_throttle_s = max(0.0, float(progress_throttle_s))
         self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
         # task_id -> (client, thread_id, turn_id, run_id)
 
@@ -382,7 +429,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         turn_id = ""
 
         try:
-            params = self._thread_params(workdir, instructions=view.brief_text)
+            params = self._thread_params(workdir, instructions=CODEX_USER_FACING_INSTRUCTIONS)
             if resume_thread_id:
                 try:
                     res = await client.request(
@@ -437,6 +484,38 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             turn_status = "completed"
             evidence_state = EvidenceState.VERIFIED
             denied_in_turn = False
+            last_progress_stage = ""
+            last_progress_at = float("-inf")
+
+            async def _emit_progress(
+                *,
+                stage: str,
+                summary: str,
+                method: str,
+                item_type: str,
+            ) -> None:
+                nonlocal last_progress_stage, last_progress_at
+                if progress_callback is None:
+                    return
+                now = time.monotonic()
+                if stage == last_progress_stage and (now - last_progress_at) < self.progress_throttle_s:
+                    return
+                last_progress_stage = stage
+                last_progress_at = now
+                try:
+                    cb_res = progress_callback(
+                        {
+                            "task_id": task.task_id,
+                            "method": method,
+                            "item_type": item_type,
+                            "stage": stage,
+                            "summary": summary,
+                        }
+                    )
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                except Exception as exc:
+                    _log.debug("codex_progress_callback_err err=%s", type(exc).__name__)
 
             try:
                 async with asyncio.timeout(self.turn_timeout_s):
@@ -448,7 +527,8 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                             break
                         method = str(msg.get("method") or "")
                         p = msg.get("params") or {}
-                        transcript.append({"ts": time.time(), "method": method})
+                        if method != "item/agentMessage/delta":
+                            transcript.append({"ts": time.time(), "method": method})
 
                         if "id" in msg:
                             cmd_norm = _normalize_command_text(p.get("command"), dict(p))
@@ -480,6 +560,28 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                                 evidence_state = EvidenceState.DENIED
                             continue
 
+                        if method == "item/started":
+                            item = p.get("item") or {}
+                            itype = str(item.get("type") or "")
+                            summary = _CODEX_STAGE_SUMMARIES.get(itype)
+                            if summary is not None:
+                                await _emit_progress(
+                                    stage=itype,
+                                    summary=summary,
+                                    method=method,
+                                    item_type=itype,
+                                )
+                            continue
+
+                        if method == "item/agentMessage/delta":
+                            await _emit_progress(
+                                stage="agentMessage",
+                                summary=_CODEX_STAGE_SUMMARIES["agentMessage"],
+                                method=method,
+                                item_type="agentMessage",
+                            )
+                            continue
+
                         if method == "item/completed":
                             item = p.get("item") or {}
                             itype = str(item.get("type") or "")
@@ -491,9 +593,12 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                                 for changed_path in _extract_file_change_paths(item):
                                     delivered_files.append({"path": changed_path})
                             if progress_callback is not None:
-                                cb_res = progress_callback({"task_id": task.task_id, "method": method, "item_type": itype})
-                                if inspect.isawaitable(cb_res):
-                                    await cb_res
+                                try:
+                                    cb_res = progress_callback({"task_id": task.task_id, "method": method, "item_type": itype})
+                                    if inspect.isawaitable(cb_res):
+                                        await cb_res
+                                except Exception as exc:
+                                    _log.debug("codex_progress_callback_err err=%s", type(exc).__name__)
 
                         if method == "turn/completed":
                             turn_obj = p.get("turn") or {}

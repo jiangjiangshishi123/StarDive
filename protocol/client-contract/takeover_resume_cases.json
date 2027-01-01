@@ -10,5 +10,15 @@
       "type": "live.transcript", "id": "evt_live", "session": "s_test", "ts": 2.0,
       "data": { "role": "agent", "final": true, "kind": "question", "text": "暂时无法核对原窗口，已暂停。请切回目标窗口，再告诉我下一步要做什么。" }
     }
+  ],
+  "followups": [
+    {
+      "type": "say", "id": "evt_typed_again", "session": "s_test", "ts": 3.0,
+      "data": { "kind": "question", "text": "操作仍已暂停。请说明目标和具体操作。" }
+    },
+    {
+      "type": "live.transcript", "id": "evt_live_again", "session": "s_test", "ts": 3.0,
+      "data": { "role": "agent", "final": true, "kind": "question", "text": "操作仍已暂停。请说明目标和具体操作。" }
+    }
   ]
 }

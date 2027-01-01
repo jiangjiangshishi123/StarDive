@@ -78,7 +78,7 @@ from .app_quit import APP_QUIT_REASON_USER, can_quit_self, emit_app_quit
 from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
 from ..live import spoken_decision
-from ..stardive.agent_os.takeover_resume import (
+from freefall.stardive.agent_os.takeover_resume import (
     NackReason,
     ResumeQuestion,
     ResumeTarget,
@@ -86,7 +86,7 @@ from ..stardive.agent_os.takeover_resume import (
     YieldedRun,
     parse_nack_reason,
 )
-from ..stardive.intent import is_readonly_intent, is_self_quit_intent
+from freefall.stardive.intent import is_readonly_intent, is_self_quit_intent
 
 _log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
@@ -1063,6 +1063,8 @@ class Session:
             msg_str = str(data.get("message") or "")
             if not isinstance(data.get("terminal"), bool):
                 data["terminal"] = not is_non_terminal_error_code(code_str)
+            if data["terminal"] and self._readonly_resume.get() is not None and self.job is asyncio.current_task():
+                self.job.resume_error_reported = True
             if data.get("category") not in ERROR_CATEGORIES:
                 data["category"] = classify_error_category(code_str, msg_str)
             if "task_id" in data and data["task_id"] is None:
@@ -1205,8 +1207,12 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
-        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
-        self.live_mac_client = data.get("client") == "StarDive.app/0.0"
+        # Older Mac builds may omit `platform`. Accept any canonical `StarDive.app/<major>.<minor>`
+        # client label (matching `bump_version.py`), never as an authority check.
+        client_label = data.get("client")
+        self.live_mac_client = isinstance(client_label, str) and bool(
+            re.fullmatch(r"StarDive\.app/\d+\.\d+", client_label)
+        )
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -3202,14 +3208,9 @@ class Session:
     def cancel_yield_resume(self, *, reason: NackReason | None = None) -> None:
         """Invalidate the original run even when a cleanup or provider swallows cancellation."""
         task = self._resume_watchdog
-        if (
-            reason is None
-            and task is not None
-            and task is asyncio.current_task()
-            and self._readonly_resume.get() is not None
-        ):
-            # start() and the text agent normally supersede old work on entry.
-            # The watchdog must remain cancellable while its own startup awaits.
+        if reason is None and self._readonly_resume.get() is not None:
+            # Only an external request can supersede the recovery. Its own
+            # startup and any late cleanup must leave a newer yield intact.
             return
         if reason is not None:
             self.takeover_resume.on_interrupt(reason)
@@ -3238,7 +3239,7 @@ class Session:
 
     def _capture_takeover(self, agent, event) -> YieldedRun | None:
         """Capture the interrupted user turn before releasing it, never a stale agent goal."""
-        from ..decide.local import payment_risky
+        from freefall.decide.local import payment_risky
 
         pending = getattr(agent, "_pending_confirm", None)
         if pending is not None:
@@ -3288,7 +3289,7 @@ class Session:
         window_identity="",
         needs_instruction=False,
     ):
-        from ..decide.local import payment_risky
+        from freefall.decide.local import payment_risky
 
         target = ResumeTarget.from_state(self.state)
         if time.monotonic() - self.state_t > 1.5 or (
@@ -3329,7 +3330,7 @@ class Session:
         )
 
     def _same_readonly_scene(self, run: YieldedRun) -> bool:
-        from ..stardive.vision import same_surface_geometry
+        from freefall.stardive.vision import same_surface_geometry
 
         before, after = run.frame, self.ring.newest()
         if (
@@ -3396,36 +3397,60 @@ class Session:
     async def _ask_after_yield(self, run, decision) -> None:
         if not self._owns_yield(run):
             return
+        question = ResumeQuestion(run.run_id, run.task_id, decision.ask_reason, time.monotonic())
+        self._pending_resume_question = question
+        await self._send_resume_question(question, decision.message)
+
+    async def _send_resume_question(self, question: ResumeQuestion, message: str) -> None:
+        """Both initial and follow-up questions use the current channel, without approval authority."""
         if self.ws is None or self._pending_confirms:
             self.cancel_yield_resume(reason=NackReason.EXPLICIT_STOP)
             return
-        self._pending_resume_question = ResumeQuestion(run.run_id, run.task_id, decision.ask_reason, time.monotonic())
         try:
             if self.live is not None:
-                await self.emit("live.transcript", role="agent", final=True, kind="question", text=decision.message)
+                await self.emit("live.transcript", role="agent", final=True, kind="question", text=message)
             else:
-                await self.emit("say", kind="question", text=decision.message)
-        except Exception as exc:
-            if self._owns_yield(run):
+                await self.emit("say", kind="question", text=message)
+        except (Exception, asyncio.CancelledError) as exc:
+            # A failed send may finish after another interruption or a new request.
+            if self._pending_resume_question is question and question.run_id == self.takeover_resume.run_id:
                 self.cancel_yield_resume(reason=NackReason.EXPLICIT_STOP)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             _log.warning("resume_question_not_sent type=%s", type(exc).__name__)
 
-    async def _handle_resume_reply(self, text, *, started_at=None):
-        question = self._pending_resume_question
-        if question is None or question.run_id != self.takeover_resume.run_id:
-            return False
-        if started_at is not None and started_at < question.asked_at:
-            return True
-        from ..stardive.context import is_checkpoint_resume_phrase
+    @property
+    def awaiting_resume_reply(self) -> bool:
+        return self._pending_resume_question is not None or self._yielded_resume_ctx is not None
 
-        # Only a new, concrete request goes through normal planning and approval.
-        # A bare yes/continue cannot identify a window or authorize an operation.
+    async def _handle_resume_reply(self, text: str, *, started_at: float | None = None) -> bool:
+        if not self.awaiting_resume_reply:
+            return False
+        question = self._pending_resume_question
+        from freefall.stardive.audio import is_filler_transcript
+        from freefall.stardive.context import is_checkpoint_resume_phrase
+        from freefall.stardive.eou import is_abort_phrase
+
+        if is_abort_phrase(text):
+            await self.stop()
+            return True
+        if self._closed or self.stopping or is_filler_transcript(text):
+            return True
+        if question is not None and (
+            question.run_id != self.takeover_resume.run_id
+            or self.takeover_resume.mode != "asking"
+            or (started_at is not None and (not math.isfinite(started_at) or started_at < question.asked_at))
+        ):
+            return True
+        # A bare yes/continue neither identifies the target nor grants authority.
+        # During the countdown there is no question yet for this reply to answer.
         answer = spoken_decision.decide_confirmation(text, "")
-        if answer is False or is_stop(text):
+        if answer is False:
             await self.stop()
             return True
         if answer is True or spoken_decision.affirmative(text) or is_checkpoint_resume_phrase(text):
-            await self.emit("say", kind="question", text="操作仍已暂停。请说明目标和具体操作。")
+            if question is not None:
+                await self._send_resume_question(question, "操作仍已暂停。请说明目标和具体操作。")
             return True
         return False
 
@@ -3449,6 +3474,35 @@ class Session:
         run = self._bind_yield(goal, window_identity=window_identity, next_action_is_payment=next_action_is_payment)
         self.fresh_after = self.clock.now()
         return self._watch_yield(run, poll_interval_s)
+
+    async def _run_resumed_text(self, run: YieldedRun) -> None:
+        """Transfer ownership synchronously after the final target check, preserving task cancellation."""
+        task = asyncio.current_task()
+        agent = run.agent
+        assert task is not None and agent is not None
+        self._resume_watchdog = None
+        self._yielded_resume_ctx = None
+        self.job = task
+        self.job.readonly_resume = True
+
+        def current() -> bool:
+            return (
+                self.job is task
+                and not task.cancelling()
+                and not self._closed
+                and not self.stopping
+                and self._qwen_text_agent is agent
+                and not agent._closed
+                and self.takeover_resume.run_id == run.run_id
+            )
+
+        try:
+            await agent.run_text_once(run.goal)
+        except Exception as exc:
+            if current() and not getattr(task, "resume_error_reported", False):
+                await self.emit("error", code="task", message=error_text(exc))
+                if current():
+                    await self.label("Listening")
 
     def _watch_yield(self, run: YieldedRun, poll_interval_s: float = 0.25) -> asyncio.Task:
         async def watch():
@@ -3475,9 +3529,7 @@ class Session:
                         await self.fresh()
                         self._check_resume_start()
                         if run.agent is not None:
-                            self.job = asyncio.current_task()
-                            self.job.readonly_resume = True
-                            await run.agent.run_text_once(run.goal)
+                            await self._run_resumed_text(run)
                         else:
                             await self.start(run.goal, user=True, key=run.task_id)
                     finally:
@@ -4320,6 +4372,8 @@ class Session:
         self.asked.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
+        if self._readonly_resume.get() is not None:
+            self.job.readonly_resume = True
         return self.describe(t)
 
     def _pointer_on_shared_display(self, value) -> dict | None:
@@ -4791,7 +4845,7 @@ class Session:
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
-                            eou_default_silence_ms=450,
+                            eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
                     candidate_agent = QwenDirectLiveAgent(

@@ -305,12 +305,12 @@ def test_watchdog_recovery_trims_stale_click_trail_without_weakening_unrecovered
     luma, rgb = _flat_grid(80)
     jpegs = [f"step_frame_{i}".encode() for i in range(20)]
 
-    # Part A: `[A, A, A]` triggers Watchdog -> recovery click `B` -> follow-up `A -> B` must NOT false-bounce:
+    # Part A: `[A, A, A, A]` triggers Watchdog -> recovery click `B` -> follow-up `A -> B` must NOT false-bounce:
     prog = TaskProgress(stall_limit=5.0)
     prog.seed_initial_state(jpegs[0], frame_luma=luma, frame_rgb=rgb)
     pt_a, pt_b = (300, 600), (450, 500)
     idx = 0
-    for _ in range(3):
+    for _ in range(4):
         v = prog.evaluate_step(
             verbs=["click"],
             before_jpeg=jpegs[idx],
@@ -327,7 +327,7 @@ def test_watchdog_recovery_trims_stale_click_trail_without_weakening_unrecovered
     assert v.is_cycle and v.stall_reason == "click_cycle" and v.watchdog_hint
     assert prog.consume_inspect_flag() == ("watchdog", None)
 
-    # Recovery click B breaks out -> progressed=True, stale pre-Watchdog [A, A, A] trimmed to [B]:
+    # Recovery click B breaks out -> progressed=True, stale pre-Watchdog [A, A, A, A] trimmed to [B]:
     v_rec = prog.evaluate_step(
         verbs=["click"],
         before_jpeg=jpegs[idx],
@@ -425,7 +425,7 @@ def test_small_click_cycle_respects_physical_pixel_radius_on_high_res_displays()
     # Exact 16px boundary on 2048x1332: 9 norm units = 18px > 16px (distinct), while 8 norm = 16px (same spot):
     prog_boundary = TaskProgress()
     prog_boundary.seed_initial_state(jpegs[0], frame_luma=luma, frame_rgb=rgb)
-    for i, pt in enumerate([(500, 500), (509, 500), (500, 500)]):
+    for i, pt in enumerate([(500, 500), (509, 500), (500, 500), (500, 500)]):
         v = prog_boundary.evaluate_step(
             verbs=["click"],
             before_jpeg=jpegs[i],
@@ -443,7 +443,7 @@ def test_small_click_cycle_respects_physical_pixel_radius_on_high_res_displays()
     prog_inside = TaskProgress()
     prog_inside.seed_initial_state(jpegs[0], frame_luma=luma, frame_rgb=rgb)
     inside_verdicts = []
-    for i, pt in enumerate([(500, 500), (508, 500), (500, 500)]):
+    for i, pt in enumerate([(500, 500), (508, 500), (500, 500), (500, 500)]):
         inside_verdicts.append(
             prog_inside.evaluate_step(
                 verbs=["click"],
@@ -458,8 +458,8 @@ def test_small_click_cycle_respects_physical_pixel_radius_on_high_res_displays()
                 click_frame_size=(2048, 1332),
             )
         )
-    assert inside_verdicts[0].progressed and inside_verdicts[1].progressed
-    assert inside_verdicts[2].is_cycle and inside_verdicts[2].stall_reason == "click_cycle"
+    assert inside_verdicts[0].progressed and inside_verdicts[1].progressed and inside_verdicts[2].progressed
+    assert inside_verdicts[3].is_cycle and inside_verdicts[3].stall_reason == "click_cycle"
 
     # 3 distinct dense buttons ~23px apart on 3840x2160 (6 norm units = 23px > 16px):
     prog_4k = TaskProgress()
@@ -479,13 +479,14 @@ def test_small_click_cycle_respects_physical_pixel_radius_on_high_res_displays()
         )
         assert v.progressed and not v.is_cycle, f"4K distinct button step {i}: {v}"
 
-    # Same-button jitter <=16px across cruise (1088x704) & inspect (2048x1332) STILL triggers click_cycle:
+    # Same-button jitter <=16px across cruise (1088x704) & inspect (2048x1332) STILL triggers click_cycle on 4th hit:
     jitter = TaskProgress()
     jitter.seed_initial_state(jpegs[0], frame_luma=luma, frame_rgb=rgb)
     samples = [
         ((500, 500), (1088, 704)),
         ((504, 502), (2048, 1332)),
         ((502, 499), (1088, 704)),
+        ((501, 501), (2048, 1332)),
     ]
     verdicts = []
     for i, (pt, sz) in enumerate(samples):
@@ -503,8 +504,8 @@ def test_small_click_cycle_respects_physical_pixel_radius_on_high_res_displays()
                 click_frame_size=sz,
             )
         )
-    assert verdicts[0].progressed and verdicts[1].progressed
-    assert verdicts[2].is_cycle and verdicts[2].stall_reason == "click_cycle"
+    assert verdicts[0].progressed and verdicts[1].progressed and verdicts[2].progressed
+    assert verdicts[3].is_cycle and verdicts[3].stall_reason == "click_cycle"
 
     # Incompatible aspect ratios (landscape -> portrait) are not falsely merged:
     aspect = TaskProgress()

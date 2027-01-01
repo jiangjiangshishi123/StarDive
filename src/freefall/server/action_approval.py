@@ -7,13 +7,22 @@ command needs the current intent too. Never scan history or a typed draft.
 import re
 
 from freefall.commands import element_dialog, element_name, element_names
-from freefall.decide.local import BACKS_OUT, normalize
+from freefall.decide.local import BACKS_OUT, has_virtual_currency_price, normalize
 from freefall.safety.gate import TEXT_INPUT_ROLES, has_line_break
 
 _SPEND = re.compile(
     r"付款|支付(?!设置|方式|记录|寶|宝)|扣[款费費]|[购購][买買]|下[单單]|结[账算]|結[帳算]|"
     r"充[值錢钱]|[续續][费費]|[转轉][账帳]|汇款|匯款|打款|[发發](?:送|个|個)?[红紅]包|开通会员|付费|付費|"
-    r"消费|消費|花费|花費|"
+    r"(?<!理性)(?<!禁止)(?<!严禁)(?<!嚴禁)消[费費](?![记記][录錄]|明[细細]|规则|規則|[说說]明|提示)|花费|花費|"
+    # Live-streaming tipping, gifting, and virtual currency spending
+    r"打[赏賞](?![记記][录錄]|榜|明[细細]|规则|規則|[设設]置|[统統][计計])|"
+    r"[赞讚][赏賞](?![记記][录錄]|榜|明[细細]|规则|規則)|"
+    r"[赏賞][赐賜]|"
+    r"(?<!免费)(?<!免費)[赠贈]送(?![记記][录錄]|明[细細]|规则|規則|[说說]明)|"
+    r"送(?:[个個点點些]|[一二两兩三四五六七八九十\d]+[个個份件]?)?[礼禮](?:物(?![记記][录錄]|明[细細]|规则|規則|攻略|清[单單])|(?!物|[记記][录錄]|明[细細]|规则|規則|攻略|清[单單]))|"
+    r"刷(?:[个個点點些下]|[一二两兩三四五六七八九十百千万萬\d]+[个個艘架辆輛支朵颗顆]?)?(?:[礼禮]物|跑[车車]|火箭|超火|嘉年[华華]|游艇|遊艇|飞机|飛機|城堡|穿云箭|穿雲箭|保[时時]捷|摩天[轮輪]|小心心|棒棒糖|墨[镜鏡]|鲜花|鮮花|玫瑰)(?![记記][录錄]|榜|明[细細])|"
+    r"(?<!已)送出(?![记記][录錄]|明[细細])|"
+    r"投[喂餵]|投[币幣](?![记記][录錄]|规则|規則)|上[舰艦]|[开開]通?守[护護]|加粉[丝絲][团團]|超[级級]留言|"
     # Financial trading, funds movement, lending, FX, and transaction signing
     r"[买買]入(?![价價]格?|[评評][级級]|建[议議]|信[号號]|[记記][录錄]|明[细細]|榜|量)|[买買][进進]|"
     r"[卖賣]出(?![价價]格?|[评評][级級]|建[议議]|信[号號]|[记記][录錄]|明[细細]|榜|量)|[卖賣]掉|"
@@ -42,7 +51,9 @@ _SPEND = re.compile(
     r"redeem(?!\s+(?:code|history|record|rule))|cash\s*out|repay|borrow|liquidate|close position|short sell|"
     r"token swap|swap tokens?|confirm swap|"
     r"sign (?:transaction|tx|order|transfer|contract)|confirm signature|"
-    r"approve (?:transaction|tx|spending|allowance|transfer))\b|"
+    r"approve (?:transaction|tx|spending|allowance|transfer)|"
+    r"send\s+(?:a\s+)?(?:gift|tip)|gift\s+now|tip\s+now|leave\s+a\s+tip|"
+    r"donat(?:e|es|ing|ion)|super\s*chat|superchat|buy\s+bits)\b|"
     r"購入|支払|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen)\b",
     re.I,
 )
@@ -62,7 +73,7 @@ _NOTIFICATION_SUBJECT = re.compile(r"(?:发送|转发|发出)(?:付款|支付|�
 
 def sensitive(text):
     label = normalize(text).replace("_", " ").replace("-", " ")
-    return bool(_SPEND.search(label) or _DELETE.search(label))
+    return bool(_SPEND.search(label) or _DELETE.search(label) or has_virtual_currency_price(label))
 
 
 def sensitive_intent(text):

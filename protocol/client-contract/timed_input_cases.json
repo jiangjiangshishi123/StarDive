@@ -1,6 +1,13 @@
 {
   "schema": 1,
-  "description": "Shared Brain<->Client contract cases for timed_keys parsing, Option A whitelist, concurrency limits, overlap checks, and bounds (CAP-INPUT-02 / R-PLAN-13).",
+  "description": "Shared Brain<->Client contract cases for timed key guidance, timed_keys parsing, Option A whitelist, concurrency limits, overlap checks, and bounds (CAP-INPUT-02 / R-PLAN-13).",
+  "prompt_cases": [
+    {"mode": "drive", "capabilities": ["input.timed_keys.v1"], "expect_timed": true},
+    {"mode": "drive", "capabilities": [], "expect_timed": false},
+    {"mode": "drive", "capabilities": ["input.timed_keys.v10"], "expect_timed": false},
+    {"mode": "background", "capabilities": ["input.timed_keys.v1"], "expect_timed": false},
+    {"mode": "background", "capabilities": [], "expect_timed": false}
+  ],
   "cases": [
     {
       "id": "TIMED-01/single-direction-hold",

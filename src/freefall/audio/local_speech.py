@@ -597,6 +597,15 @@ _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
+def is_loaded(spec: str | None = None) -> bool:
+    """Return True iff the local speech model for `spec` (default BUNDLED_DEFAULT) is loaded in memory."""
+    model = _model
+    if model is None:
+        return False
+    target = BUNDLED_DEFAULT if spec is None else spec
+    return getattr(model, "spec", None) == target
+
+
 def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
     global _model
     with _lock:
@@ -604,8 +613,8 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
             if why := problem(spec):
                 raise LocalSpeechError(why)
             if _model is not None:
-                _model.close()
-            _model = None  # free the other one first
+                old, _model = _model, None  # free the other one first
+                old.close()
             _model = Model(spec)
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 

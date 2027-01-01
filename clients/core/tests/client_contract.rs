@@ -1336,21 +1336,23 @@ fn takeover_questions_decode_without_approval_or_options() {
     use freefall_client_core::protocol::BrainEvent;
 
     let fixture: Value = load_contract_json("takeover_resume_cases.json");
-    let questions = fixture["questions"].as_array().unwrap();
-    assert_eq!(questions.len(), 2);
-    for (i, event) in questions.iter().enumerate() {
-        match BrainEvent::parse(&event.to_string()).unwrap() {
-            BrainEvent::Say(s) if i == 0 => {
-                assert_eq!(s.kind.as_deref(), Some("question"));
-                assert!(!s.text.is_empty() && s.options.is_none());
+    for group in ["questions", "followups"] {
+        let questions = fixture[group].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        for (i, event) in questions.iter().enumerate() {
+            match BrainEvent::parse(&event.to_string()).unwrap() {
+                BrainEvent::Say(s) if i == 0 => {
+                    assert_eq!(s.kind.as_deref(), Some("question"));
+                    assert!(!s.text.is_empty() && s.options.is_none());
+                }
+                BrainEvent::LiveTranscript(t) if i == 1 => {
+                    assert_eq!(t.kind.as_deref(), Some("question"));
+                    assert_eq!(t.role, brain::Speaker::Agent);
+                    assert_eq!(t.is_final, Some(true));
+                    assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
+                }
+                _ => panic!("unexpected R-TAKE-24 question"),
             }
-            BrainEvent::LiveTranscript(t) if i == 1 => {
-                assert_eq!(t.kind.as_deref(), Some("question"));
-                assert_eq!(t.role, brain::Speaker::Agent);
-                assert_eq!(t.is_final, Some(true));
-                assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
-            }
-            _ => panic!("unexpected R-TAKE-24 question"),
         }
     }
 }
@@ -2245,6 +2247,27 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
         *task_id_events.lock().unwrap(),
         vec![Some("t-1".to_string()), Some("t-2".to_string()), None]
     );
+}
+
+#[test]
+fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("file_fallback_cases.json");
+    let BrainEvent::Error(text) = BrainEvent::parse(&file["text"].to_string()).unwrap() else {
+        panic!("expected a standalone task failure");
+    };
+    let BrainEvent::LiveTranscript(live) = BrainEvent::parse(&file["live"].to_string()).unwrap() else {
+        panic!("expected a non-final Live notice");
+    };
+    assert_eq!(text.code, "task");
+    assert_eq!(text.category.as_deref(), Some("task"));
+    assert_eq!(text.terminal, Some(true));
+    assert_eq!(text.message, "未能确认文件已生成。");
+    assert_eq!(live.role, brain::Speaker::Agent);
+    assert_eq!(live.is_final, Some(false));
+    assert_eq!(live.text, text.message);
+    assert!(live.kind.is_none());
 }
 
 #[test]

@@ -246,7 +246,7 @@ import Testing
         let cases: [(SecureFieldMask.FocusedField, SecureFieldMask.Hold)] = [
             (.unknown, .focusedUnknown),
             (.noBounds, .noBounds),
-            (.noAccess, .noAccess),
+            (.noAccess, .focusedUnknown),
             (.hiddenPage, .webPageHidden),
         ]
         for (focused, hold) in cases {
@@ -254,6 +254,15 @@ import Testing
             #expect(m.verdict(.screen(front: 42)) == .hold(hold))
             #expect(box.queued.isEmpty)  // nothing else is read for a held frame
         }
+        // When global Accessibility trust drops mid-cache, `.noAccess` still reports `.hold(.noAccess)`.
+        var trustChecks = 0
+        let (revoked, revokedBox) = mask { _ in .noAccess }
+        revoked.trusted = {
+            trustChecks += 1
+            return trustChecks == 1
+        }
+        #expect(revoked.verdict(.screen(front: 42)) == .hold(.noAccess))
+        #expect(trustChecks == 2 && revokedBox.queued.isEmpty)
         // Unverified web area also holds at 0 ms until the background page check proves it clean.
         let (webMask, webBox) = mask { _ in .webArea(page: 77) }
         webMask.checkPage = { _ in .found }

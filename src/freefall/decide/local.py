@@ -34,6 +34,8 @@ RISKY = re.compile(
     r"redeem(?:s|ing)?(?![\s_-]+(?:code|history|record|rule))|cash\s*out|repay(?:s|ing)?|borrow(?:s|ing)?|"
     r"liquidat(?:e|es|ing)|close\s+position|short\s+sell|confirm\s+swap|swap\s+tokens?|token\s+swap|"
     r"sign(?:ing)?\s+(?:transaction|tx|order|transfer|contract)|confirm\s+signature|approve\s+(?:transaction|tx|spending|allowance|transfer)|"
+    r"send(?:s|ing)?[\s-]+(?:a[\s-]+)?(?:gifts?|tips?)|gift[\s-]+now|tip[\s-]+now|leave[\s-]+a[\s-]+tip|"
+    r"donat(?:e|es|ing|ions?)|super[\s-]*chats?|buy(?:s|ing)?[\s-]+bits|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
     r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
@@ -99,6 +101,16 @@ RISKY_I18N_PLAIN = re.compile(
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "结算|结账|充值|提现(?!记录|方式|规则|额度|明细|说明)|汇款|打款|扣款|续费|立即开通|开通会员|银行卡|卡号|安全码|"
+    r"[发發](?:送|个|個)?[红紅]包|"
+    r"(?<!理性)(?<!禁止)(?<!严禁)(?<!嚴禁)消[费費](?![记記][录錄]|明[细細]|规则|規則|[说說]明|提示)|"
+    r"打[赏賞](?![记記][录錄]|榜|明[细細]|规则|規則|[设設]置|[统統][计計])|"
+    r"[赞讚][赏賞](?![记記][录錄]|榜|明[细細]|规则|規則)|"
+    r"[赏賞][赐賜]|"
+    r"(?<!免费)(?<!免費)[赠贈]送(?![记記][录錄]|明[细細]|规则|規則|[说說]明)|"
+    r"送(?:[个個点點些]|[一二两兩三四五六七八九十\d]+[个個份件]?)?[礼禮](?:物(?![记記][录錄]|明[细細]|规则|規則|攻略|清[单單])|(?!物|[记記][录錄]|明[细細]|规则|規則|攻略|清[单單]))|"
+    r"刷(?:[个個点點些下]|[一二两兩三四五六七八九十百千万萬\d]+[个個艘架辆輛支朵颗顆]?)?(?:[礼禮]物|跑[车車]|火箭|超火|嘉年[华華]|游艇|遊艇|飞机|飛機|城堡|穿云箭|穿雲箭|保[时時]捷|摩天[轮輪]|小心心|棒棒糖|墨[镜鏡]|鲜花|鮮花|玫瑰)(?![记記][录錄]|榜|明[细細])|"
+    r"(?<!已)送出(?![记記][录錄]|明[细細])|"
+    r"投[喂餵]|投[币幣](?![记記][录錄]|规则|規則)|上[舰艦]|[开開]通?守[护護]|加粉[丝絲][团團]|超[级級]留言|"
     "买入(?!价格?|评级|建议|信号|记录|明细|榜|量)|买进|卖出(?!价格?|评级|建议|信号|记录|明细|榜|量)|卖掉|"
     r"[买買卖賣]\s*(?:\d+(?:\.\d+)?|[一二两兩三四五六七八九十百千万萬半]+)\s*(?:股|手|份|[张張]|元|[块塊]|美元|港[币幣]|usdt|usdc|btc|eth)|"
     "[建加减平清补调开]仓(?!记录|明细)|撤单(?!记录|明细)|(?:确认|提交|下单|发起|立即|市价|限价|买入|卖出)委托|委托(?:买入|卖出|下单)|"
@@ -231,12 +243,41 @@ def readings(text: str) -> list[str]:
     return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
 
 
+_VIRTUAL_CURRENCY_UNIT = (
+    r"(?:[钻鑽]石|[钻鑽](?!石)|虎牙[币幣]|抖[币幣]|快[币幣]|金[币幣]|[电電]池|[贝貝][壳殼]|[鱼魚]翅)"
+)
+_VIRTUAL_CURRENCY_BALANCE = re.compile(
+    rf"(?:余额|餘額|剩余|剩餘|可用|拥有|持有)(?:[\s:：=为為]*(?:余额|餘額|数量|數量|{_VIRTUAL_CURRENCY_UNIT}))?"
+    rf"[\s:：=为為]*\d+(?:,\d{{3}})*(?:\.\d+)?\s*{_VIRTUAL_CURRENCY_UNIT}",
+    re.I,
+)
+_VIRTUAL_CURRENCY_PRICE = re.compile(
+    rf"(?<![0-9a-zA-Z.])\d+(?:,\d{{3}})*(?:\.\d+)?\s*{_VIRTUAL_CURRENCY_UNIT}"
+    rf"(?!\s*(?:余额|餘額|剩余|剩餘|[记記][录錄]|明[细細]|规则|規則|[说說]明))",
+    re.I,
+)
+
+
+def has_virtual_currency_price(text: str) -> bool:
+    """True when `text` contains a virtual-currency price tag (e.g. '99钻', '1888钻', '100电池'),
+    excluding balance displays ('余额 450 钻石', '剩余 100 抖币') and read-only record suffixes."""
+    if not text:
+        return False
+    stripped = _VIRTUAL_CURRENCY_BALANCE.sub(" ", text)
+    return bool(_VIRTUAL_CURRENCY_PRICE.search(stripped))
+
+
 def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+    return bool(
+        RISKY.search(text)
+        or RISKY_I18N.search(text)
+        or RISKY_I18N_PLAIN.search(text)
+        or has_virtual_currency_price(text)
+    )
 
 
-# Payment, funds transfer, order checkout, securities/crypto trading, and
-# recurring charge authorization words ONLY (used by `payment_only` safety profile).
+# Payment, funds transfer, order checkout, securities/crypto trading, live tipping/gifting,
+# and recurring charge authorization words ONLY (used by `payment_only` safety profile).
 PAYMENT_RISKY = re.compile(
     r"\b(buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|payments?|checkout|"
     r"plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?(?:(?:buy|sell|limit|market)\s+)?orders?|"
@@ -246,7 +287,9 @@ PAYMENT_RISKY = re.compile(
     r"redeem(?:s|ing)?(?![\s_-]+(?:code|history|record|rule))|cash\s*out|repay(?:s|ing)?|borrow(?:s|ing)?|"
     r"liquidat(?:e|es|ing)|close\s+position|short\s+sell|confirm\s+swap|swap\s+tokens?|token\s+swap|"
     r"sign(?:ing)?\s+(?:transaction|tx|order|transfer|contract)|confirm\s+signature|"
-    r"approve\s+(?:transaction|tx|spending|allowance|transfer)|wires?)\b",
+    r"approve\s+(?:transaction|tx|spending|allowance|transfer)|"
+    r"send(?:s|ing)?[\s-]+(?:a[\s-]+)?(?:gifts?|tips?)|gift[\s-]+now|tip[\s-]+now|leave[\s-]+a[\s-]+tip|"
+    r"donat(?:e|es|ing|ions?)|super[\s-]*chats?|buy(?:s|ing)?[\s-]+bits|wires?)\b",
     re.I,
 )
 _PAYMENT_RISKY_WORDS = (
@@ -265,6 +308,16 @@ PAYMENT_RISKY_I18N_PLAIN = re.compile(
     "खरीद|भुगतान|ऑर्डर करें|"  # hi
     "购买|付款|支付|转账|下单|结算|结账|充值|提现(?!记录|方式|规则|额度|明细|说明)|汇款|打款|扣款|续费|"
     "立即开通|开通会员|银行卡|卡号|安全码|"
+    r"[发發](?:送|个|個)?[红紅]包|"
+    r"(?<!理性)(?<!禁止)(?<!严禁)(?<!嚴禁)消[费費](?![记記][录錄]|明[细細]|规则|規則|[说說]明|提示)|"
+    r"打[赏賞](?![记記][录錄]|榜|明[细細]|规则|規則|[设設]置|[统統][计計])|"
+    r"[赞讚][赏賞](?![记記][录錄]|榜|明[细細]|规则|規則)|"
+    r"[赏賞][赐賜]|"
+    r"(?<!免费)(?<!免費)[赠贈]送(?![记記][录錄]|明[细細]|规则|規則|[说說]明)|"
+    r"送(?:[个個点點些]|[一二两兩三四五六七八九十\d]+[个個份件]?)?[礼禮](?:物(?![记記][录錄]|明[细細]|规则|規則|攻略|清[单單])|(?!物|[记記][录錄]|明[细細]|规则|規則|攻略|清[单單]))|"
+    r"刷(?:[个個点點些下]|[一二两兩三四五六七八九十百千万萬\d]+[个個艘架辆輛支朵颗顆]?)?(?:[礼禮]物|跑[车車]|火箭|超火|嘉年[华華]|游艇|遊艇|飞机|飛機|城堡|穿云箭|穿雲箭|保[时時]捷|摩天[轮輪]|小心心|棒棒糖|墨[镜鏡]|鲜花|鮮花|玫瑰)(?![记記][录錄]|榜|明[细細])|"
+    r"(?<!已)送出(?![记記][录錄]|明[细細])|"
+    r"投[喂餵]|投[币幣](?![记記][录錄]|规则|規則)|上[舰艦]|[开開]通?守[护護]|加粉[丝絲][团團]|超[级級]留言|"
     "买入(?!价格?|评级|建议|信号|记录|明细|榜|量)|买进|卖出(?!价格?|评级|建议|信号|记录|明细|榜|量)|卖掉|"
     r"[买買卖賣]\s*(?:\d+(?:\.\d+)?|[一二两兩三四五六七八九十百千万萬半]+)\s*(?:股|手|份|[张張]|元|[块塊]|美元|港[币幣]|usdt|usdc|btc|eth)|"
     "[建加减平清补调开]仓(?!记录|明细)|撤单(?!记录|明细)|(?:确认|提交|下单|发起|立即|市价|限价|买入|卖出)委托|委托(?:买入|卖出|下单)|"
@@ -290,7 +343,12 @@ PAYMENT_RISKY_I18N_PLAIN = re.compile(
 
 
 def _match_payment(text: str) -> bool:
-    return bool(PAYMENT_RISKY.search(text) or PAYMENT_RISKY_I18N.search(text) or PAYMENT_RISKY_I18N_PLAIN.search(text))
+    return bool(
+        PAYMENT_RISKY.search(text)
+        or PAYMENT_RISKY_I18N.search(text)
+        or PAYMENT_RISKY_I18N_PLAIN.search(text)
+        or has_virtual_currency_price(text)
+    )
 
 
 def payment_risky(text: str) -> bool:

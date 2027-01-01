@@ -7,8 +7,11 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from freefall.brain.prompt import SYSTEM_PROMPT as BRAIN_SYSTEM_PROMPT
 from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.modes import ExecutionMode
 from freefall.stardive.adapters.doubao_realtime import _ACT_TOOL
 from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
 
@@ -22,26 +25,37 @@ def test_default_system_prompt_uses_stardive_identity() -> None:
     assert not _BANNED_RE.search(DEFAULT_SYSTEM_PROMPT)
 
 
-def test_qwen_direct_runtime_system_prompt_uses_stardive_only() -> None:
-    for platform in ("macos", "windows"):
-        session = SimpleNamespace(
-            platform=platform,
-            capabilities=("ui.surface",),
-            cfg=SimpleNamespace(data_dir=""),
-            can_open=True,
-        )
-        agent = QwenDirectLiveAgent(
-            session,
-            "qwen-direct:qwen3.8-omni-flash-realtime",
-            adapter=SimpleNamespace(),
-            db_path=":memory:",
-        )
-        try:
-            prompt = agent._effective_base_prompt()
-            assert "You are StarDive, a real-time desktop control agent." in prompt
-            assert not _BANNED_RE.search(prompt), f"Legacy name leaked into {platform} prompt"
-        finally:
-            agent.context.store.close()
+@pytest.mark.parametrize("platform", ("macos", "windows"))
+@pytest.mark.parametrize("mode", (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND))
+@pytest.mark.parametrize("has_timed_keys", (False, True), ids=("without-timed-keys", "with-timed-keys"))
+def test_qwen_direct_runtime_system_prompt_uses_stardive_only(
+    platform: str, mode: ExecutionMode, has_timed_keys: bool
+) -> None:
+    capabilities = {"ui.surface"}
+    if has_timed_keys:
+        capabilities.add("input.timed_keys.v1")
+    session = SimpleNamespace(
+        platform=platform,
+        mode=mode,
+        capabilities=capabilities,
+        cfg=SimpleNamespace(data_dir=""),
+        can_open=True,
+    )
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=SimpleNamespace(),
+        db_path=":memory:",
+    )
+    try:
+        prompt = agent._effective_base_prompt()
+        assert "You are StarDive, a real-time desktop control agent." in prompt
+        assert not _BANNED_RE.search(prompt), f"Legacy name leaked into {platform} prompt"
+        expect_timed_keys = mode is ExecutionMode.DRIVE and has_timed_keys
+        for syntax in ("hold_key KEY MS", "hold_key K1+K2 MS", "combo keys"):
+            assert (syntax in prompt) is expect_timed_keys
+    finally:
+        agent.context.store.close()
 
 
 def test_brain_system_prompt_has_no_legacy_name() -> None:

@@ -485,7 +485,7 @@ def test_handshake_fallback_ladder_when_semantic_vad_ec_unsupported(monkeypatch)
             assert dial.call_count == 1
             assert agent.adapter.active_vad_type == "server_vad"
             updates = [e["session"] for e in peer.sent if e["type"] == "session.update"]
-            assert updates[-1]["turn_detection"]["type"] == "server_vad"
+            assert updates[-1]["turn_detection"] == {"type": "server_vad", "silence_duration_ms": 1000}
             assert "input_audio_transcription" not in updates[-1]
 
     asyncio.run(run())
@@ -1891,5 +1891,238 @@ def test_frame_held_reject_cooldown_suppresses_repeated_spam_and_recovers_prompt
             await _until(lambda: len(client.answers) == answers_before + 2)
             await asyncio.sleep(0.03)
             assert len(client.answers) == answers_before + 2
+
+    asyncio.run(run())
+
+
+def test_local_speech_is_loaded_nonblocking_and_filler_transcript_expansion(monkeypatch):
+    from types import SimpleNamespace
+
+    from freefall.stardive.audio import is_filler_transcript
+
+    # 1. `local_speech.is_loaded` reflects `_model` without blocking on `_lock`.
+    monkeypatch.setattr(local_speech, "_model", None)
+    assert local_speech.is_loaded() is False
+    assert local_speech.is_loaded(local_speech.BUNDLED_DEFAULT) is False
+
+    fake_bundled = SimpleNamespace(spec=local_speech.BUNDLED_DEFAULT)
+    monkeypatch.setattr(local_speech, "_model", fake_bundled)
+    with local_speech._lock:
+        assert local_speech.is_loaded() is True
+        assert local_speech.is_loaded(local_speech.BUNDLED_DEFAULT) is True
+        assert local_speech.is_loaded("qwen3-asr:1.7b") is False
+
+    fake_other = SimpleNamespace(spec="qwen3-asr:1.7b")
+    monkeypatch.setattr(local_speech, "_model", fake_other)
+    assert local_speech.is_loaded() is False
+    assert local_speech.is_loaded("qwen3-asr:1.7b") is True
+
+    # 2. Expanded filler transcripts catch repeated fillers/laughs/coughs while preserving real commands.
+    for filler in ("", "，。", "嗯", "嗯，", "嗯嗯嗯", "哈哈", "哈哈哈", "哎呀", "咳咳", "哦哦", "对对", "对，对"):
+        assert is_filler_transcript(filler) is True, f"expected filler: {filler!r}"
+    for real_cmd in ("停", "好", "不", "发", "确认", "对", "不要", "取消", "请停一下", "不对，点上面那个"):
+        assert is_filler_transcript(real_cmd) is False, f"expected non-filler: {real_cmd!r}"
+
+
+def test_busy_probe_enabled_checks_runtime_available_and_preload_busy_probe(monkeypatch):
+    async def run():
+        peer = _NativeVadPeer()
+        async with _native_live(monkeypatch, [peer]) as (agent, _client, _mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            preloaded: list[str] = []
+            monkeypatch.setattr(local_speech, "_model", None)
+            monkeypatch.setattr(local_speech, "preload", lambda spec, **kw: preloaded.append(spec))
+            monkeypatch.setattr(local_speech, "is_bundled", lambda spec: True)
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: False)
+
+            # Bundled files present, but runtime unavailable -> busy probe disabled & no preload.
+            assert nv._busy_probe_enabled() is False
+            nv.preload_busy_probe()
+            assert preloaded == []
+
+            # Both bundled + runtime available -> enabled and preload warms BUNDLED_DEFAULT once.
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: True)
+            assert nv._busy_probe_enabled() is True
+            nv.preload_busy_probe()
+            assert preloaded == [local_speech.BUNDLED_DEFAULT]
+
+            # Injected test transcriber always enables busy probe even if runtime_available is False,
+            # and preload_busy_probe skips loading the real local model.
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: False)
+            nv._busy_probe_transcriber = AsyncMock(return_value="嗯")
+            assert nv._busy_probe_enabled() is True
+            nv.preload_busy_probe()
+            assert preloaded == [local_speech.BUNDLED_DEFAULT]
+
+    asyncio.run(run())
+
+
+def test_idle_farfield_filtering_defers_recovers_soft_onset_discards_chatter_and_honors_flush(monkeypatch):
+    """Conservative idle far-field filtering:
+    - Normal near-field speech has zero added latency.
+    - Far-field speech (< 0.30 * owner_rms) defers WS upload while keeping `pcm_buf`,
+      and silently discards after 360 ms silence or 800 ms low-volume chatter (0 WS / 0 UI).
+    - Soft-onset owner speech whose volume subsequently rises uploads the full lossless `pcm_buf`.
+    - Explicit manual `flush_audio()` and pending confirmations bypass idle far-field filtering."""
+    from freefall.live.qwen_direct import _PendingConfirm
+    from freefall.stardive.dsl import ActionCommand
+
+    FARFIELD = _tone(500)  # RMS ~353.5 (< 0.30 * VOICE ~636.4)
+
+    async def run():
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "点击中间", "reply": "click 500 500\ndone 首轮校准完成\n"},
+                {"transcript": "轻声起音指令", "reply": "done 轻声起音已完整收到\n"},
+                {"transcript": "手动松手低声指令", "reply": "done 手动松手已收到\n"},
+                {"transcript": "好", "reply": "confirm_deny\n"},
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            # Turn 1: Cold-start owner near-field speech calibrates `_owner_speech_rms_p50`.
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+            assert dial.call_count == 1
+            assert agent.native_vad._owner_speech_rms_p50 > 1500.0
+            audio_appends_after_t1 = sum(1 for e in peer.sent if e["type"] == "input_audio_buffer.append")
+            answers_after_t1 = len(client.answers)
+
+            # Part A: Idle far-field burst followed by >= 360 ms silence -> deferred then silently discarded!
+            await mic.feed(10, FARFIELD)
+            assert agent.native_vad.current is not None
+            assert agent.native_vad.current.upload_started is False
+            assert sum(1 for e in peer.sent if e["type"] == "input_audio_buffer.append") == audio_appends_after_t1
+            await mic.feed(20, SILENCE)  # 400 ms >= 360 ms
+            await _until(lambda: agent.native_vad.idle_farfield_filtered == 1 and agent.native_vad.current is None)
+            assert agent.native_vad.gate.state == "closed"
+            assert agent.stats["turns"] == 1
+            assert agent.stats["idle_farfield_filtered"] == 1
+            assert sum(1 for e in peer.sent if e["type"] == "input_audio_buffer.append") == audio_appends_after_t1
+            assert len(client.answers) == answers_after_t1
+
+            # Part B: Sustained low-volume far-field chatter >= 800 ms -> silently discarded at 800 ms!
+            await mic.feed(42, FARFIELD)  # 840 ms >= 800 ms
+            await _until(lambda: agent.native_vad.idle_farfield_filtered == 2)
+            await mic.feed(20, SILENCE)
+            assert agent.stats["turns"] == 1
+            assert sum(1 for e in peer.sent if e["type"] == "input_audio_buffer.append") == audio_appends_after_t1
+            assert len(client.answers) == answers_after_t1
+
+            # Part C: Soft-onset owner speech (10 frames FARFIELD, then 8 frames VOICE) ->
+            # deferred during soft onset, then uploads full lossless `pcm_buf` immediately on volume rise!
+            peer._vad_triggered = False
+            await mic.feed(10, FARFIELD)
+            assert agent.native_vad.current is not None
+            assert agent.native_vad.current.upload_started is False
+            soft_pcm_len = len(agent.native_vad.current.pcm_buf)
+            assert soft_pcm_len >= 10 * 640
+
+            await mic.feed(8, VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn is not None and agent.turn.done())
+            appended_for_t2 = [
+                base64.b64decode(e["audio"])
+                for e in peer.sent
+                if e["type"] == "input_audio_buffer.append"
+            ][audio_appends_after_t1:]
+            assert sum(len(b) for b in appended_for_t2) >= soft_pcm_len + 3 * 640
+            assert "轻声起音已完整收到" in client.answers
+
+            # Part D: Manual `flush_audio()` bypasses idle far-field filter so whispered push-to-talk still works!
+            peer._vad_triggered = False
+            await mic.feed(10, FARFIELD)
+            assert agent.native_vad.current is not None
+            assert agent.native_vad.current.upload_started is False
+            agent.flush_audio()
+            await _until(lambda: agent.stats["turns"] == 3 and agent.turn is not None and agent.turn.done())
+            assert "手动松手已收到" in client.answers
+
+            # Part E: Pending confirm bypasses idle far-field filter so quiet confirmation is never dropped.
+            peer._vad_triggered = False
+            agent._pending_confirm = _PendingConfirm(
+                token="tok-quiet-cfm",
+                summary="确认操作",
+                cmd=ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500"),
+                line="click 320 200",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="确认",
+                created_at=0.0,
+            )
+            await mic.feed(12, FARFIELD)
+            await _until(lambda: agent.stats["turns"] == 4 and agent.turn is not None and agent.turn.done())
+            assert agent._pending_confirm is None
+
+    asyncio.run(run())
+
+
+def test_owner_rms_cold_bootstrap_only_no_warm_double_poison(monkeypatch):
+    """`run()` bootstraps `_owner_speech_rms_p50` and marks `owner_rms_recorded=True` ONLY on cold
+    start (`<= 0.0`); once calibrated, `run()` does not double-update EMA or let a quieter
+    zero-action plain reply poison the owner baseline."""
+    MID_VOICE = _tone(1400)  # RMS ~989 (> 0.30 * 2121 so passes idle farfield, quieter than owner)
+
+    async def run():
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "点击按钮", "reply": "click 500 500\ndone 完成\n"},
+                {"transcript": "听不清的杂音", "reply": "抱歉没听清，请再说一遍。\n"},
+                {"transcript": "再点一下", "reply": "click 500 500\ndone 二次完成\n"},
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, _client, mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            run_entry_recorded: list[tuple[bool, float]] = []
+            rms_updates: list[float] = []
+            orig_run_utterance = agent._run_utterance
+            orig_record_rms = nv._record_owner_speech_rms
+
+            async def _spy_run_utterance(*args, **kwargs):
+                turn = kwargs.get("native_vad_turn")
+                if turn is not None:
+                    run_entry_recorded.append((bool(turn.owner_rms_recorded), float(nv._owner_speech_rms_p50)))
+                return await orig_run_utterance(*args, **kwargs)
+
+            def _spy_record_rms(rms: float) -> None:
+                rms_updates.append(float(rms))
+                return orig_record_rms(rms)
+
+            monkeypatch.setattr(agent, "_run_utterance", _spy_run_utterance)
+            monkeypatch.setattr(nv, "_record_owner_speech_rms", _spy_record_rms)
+
+            # Turn 1 (cold start): `run()` bootstraps baseline and marks `owner_rms_recorded=True`.
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+            assert len(run_entry_recorded) == 1
+            assert run_entry_recorded[0][0] is True
+            assert run_entry_recorded[0][1] > 1500.0
+            baseline_after_t1 = nv._owner_speech_rms_p50
+
+            # Turn 2 (warm, zero-action plain reply with quieter audio):
+            # `run()` MUST NOT record RMS and `finally` skips `zero_action_plain_reply` -> ZERO poisoning!
+            updates_after_t1 = len(rms_updates)
+            peer._vad_triggered = False
+            await mic.feed(12, MID_VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn is not None and agent.turn.done())
+            assert len(run_entry_recorded) == 2
+            assert run_entry_recorded[1][0] is False
+            assert run_entry_recorded[1][1] == pytest.approx(baseline_after_t1)
+            assert len(rms_updates) == updates_after_t1
+            assert nv._owner_speech_rms_p50 == pytest.approx(baseline_after_t1)
+
+            # Turn 3 (warm, clean completed turn with quieter audio):
+            # `run()` skips recording (`owner_rms_recorded=False`); only `finally` updates EMA ONCE (no double EMA)!
+            peer._vad_triggered = False
+            await mic.feed(12, MID_VOICE)
+            await _until(lambda: agent.stats["turns"] == 3 and agent.turn is not None and agent.turn.done())
+            assert len(run_entry_recorded) == 3
+            assert run_entry_recorded[2][0] is False
+            assert run_entry_recorded[2][1] == pytest.approx(baseline_after_t1)
+            assert len(rms_updates) == updates_after_t1 + 1
+            expected_single_ema = 0.8 * baseline_after_t1 + 0.2 * rms_updates[-1]
+            assert nv._owner_speech_rms_p50 == pytest.approx(expected_single_ema)
 
     asyncio.run(run())

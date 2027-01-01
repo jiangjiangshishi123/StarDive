@@ -369,8 +369,9 @@ def test_shared_ask_envelopes_match_both_client_decoders():
     validator = Draft202012Validator(json.loads((root / "freefall-protocol.v1.json").read_text(encoding="utf-8")))
 
     async def run():
-        for example in fixtures["questions"]:
+        for example, followup in zip(fixtures["questions"], fixtures["followups"], strict=True):
             validator.validate(example)
+            validator.validate(followup)
             async with session() as (s, ws):
                 live = example["type"] == "live.transcript"
                 try:
@@ -381,6 +382,11 @@ def test_shared_ask_envelopes_match_both_client_decoders():
                     validator.validate(question)
                     assert question["type"] == example["type"]
                     assert question["data"] == example["data"]
+                    await event(s, "input.text.append", text="好")
+                    _, reply = ws.events
+                    validator.validate(reply)
+                    assert reply["type"] == followup["type"] == example["type"]
+                    assert reply["data"] == followup["data"]
                     assert not s._pending_confirms and not s.pending
                 finally:
                     s.live = None
