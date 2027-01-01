@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,6 +16,7 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_native_vad import NativeVoiceTurn
 from freefall.providers.base import ProviderError
 from freefall.server.session import Session
+from freefall.stardive.adapters import qwen_realtime
 from test_qwen_native_vad import VOICE, _native_live, _NativeVadPeer, _RecordingClient, _until
 from test_smart_memory_and_slowbrain import _frame, _RecordingWS, _ScriptedFastAdapter
 
@@ -82,6 +85,7 @@ def _text(text, *, final=True):
 
 
 _INTERRUPTED = "live.transcript", _CASES["interruption"]
+_BLOCKED = _CASES["blocked_before_draft"]
 
 
 async def _speak(agent, mic):
@@ -167,6 +171,111 @@ def test_late_or_corrected_native_transcript_gets_its_own_answer(monkeypatch, fi
                 assert not a.context.dialogue_history
             else:
                 assert _output(client) == [_text(_FAST)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("draft", ["", _DRAFT])
+def test_corrected_transcript_fails_before_first_delta(monkeypatch, draft):
+    _late_transcript(monkeypatch, _OTHER)
+
+    async def run():
+        async with _native_live(monkeypatch, [_peer()], client=_client(monkeypatch)) as (a, client, mic, _):
+            first, second = _FailOnce(draft), _FailOnce()
+            providers = iter([first, second])
+            monkeypatch.setattr(a, "_resolve_slow_brain", lambda: next(providers))
+            await _speak(a, mic)
+            for provider, query in ((first, _QUERY), (second, _OTHER)):
+                assert len(provider.calls) == provider.closed == 1
+                assert query in provider.calls[0][0][-1].content
+            if draft:
+                assert _output(client) == [_text(_DRAFT, final=False), _INTERRUPTED]
+                assert not a.context.dialogue_history
+                assert not a.s.coordinator.store.list_events(kinds=("assistant_reply",))
+            else:
+                assert _output(client) == [_text(_FAST)]
+
+    asyncio.run(run())
+
+
+def _interrupt(agent, reason):
+    if reason == "frame_held":
+        agent.s.note_frames_held("secure")
+    elif reason == "scope_changed":
+        agent.s.display = 7
+    elif reason == "stop":
+        agent.cancel_tools()
+    elif reason == "revoke":
+        agent.revoke_memory()
+    elif reason == "takeover":
+        agent.record_takeover("input")
+        agent.cancel_tools()
+    elif reason == "cancel":
+        raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize("reason", [*_BLOCKED, "cancel", "takeover"])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("draft", ["", _DRAFT])
+def test_blocked_native_longform_retires_only_its_prediction(monkeypatch, reason, late, draft):
+    if late:
+        _late_transcript(monkeypatch, _QUERY)
+
+    async def run():
+        peer = _peer("" if late else _QUERY)
+        async with _native_live(monkeypatch, [peer], client=_client(monkeypatch)) as (a, client, mic, _):
+            abort = AsyncMock(wraps=a.native_vad.abort_turn)
+            discard = AsyncMock(wraps=a.adapter.discard_native_output)
+            monkeypatch.setattr(a.native_vad, "abort_turn", abort)
+            monkeypatch.setattr(a.adapter, "discard_native_output", discard)
+            provider = a._slow_provider = _FailOnce(draft, before_failure=lambda: _interrupt(a, reason))
+            await _speak(a, mic)
+            assert len(provider.calls) == provider.closed == 1
+            assert (abort.await_count, discard.await_count) == ((0, 1) if late else (1, 0))
+            expected = [_text(_DRAFT, final=False)] if draft else []
+            if not draft and reason in _BLOCKED:
+                expected.append(_text(_BLOCKED[reason]["voice"]))
+            assert _output(client) == expected
+            assert not a.context.dialogue_history
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_replacement_socket_never_receives_a_discard_or_a_late_notice(monkeypatch, late):
+    if late:
+        _late_transcript(monkeypatch, _QUERY)
+
+    async def run():
+        old, new = _peer("" if late else _QUERY), _peer()
+        async with _native_live(monkeypatch, [old], client=_client(monkeypatch)) as (a, client, mic, _):
+            a._slow_provider = _FailOnce(_DRAFT, before_failure=lambda: setattr(a.adapter, "_ws", new))
+            await _speak(a, mic)
+            assert _output(client) == [_text(_DRAFT, final=False)]
+            assert a.adapter._ws is new and not new.sent and not new.closed
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_failed_output_discard_retires_the_dirty_socket_only(monkeypatch, replace):
+    async def run():
+        old, new = _peer(), _peer()
+        async with _native_live(monkeypatch, [old], client=_client(monkeypatch)) as (a, client, mic, _):
+            a._slow_provider = _FailOnce(_DRAFT)
+
+            async def failed_discard(ids):
+                if replace:
+                    a.adapter._ws = new
+                raise OSError("synthetic")
+
+            monkeypatch.setattr(a.adapter, "discard_native_output", failed_discard)
+            await _speak(a, mic)
+            assert _output(client) == [_text(_DRAFT, final=False)] + ([] if replace else [_INTERRUPTED])
+            if replace:
+                assert a.adapter._ws is new and not new.closed
+            else:
+                assert a.adapter._ws is None and old.closed
 
     asyncio.run(run())
 
@@ -307,6 +416,178 @@ def test_muting_a_running_turn_does_not_cancel_its_interruption_notice(monkeypat
             assert len(provider.calls) == provider.closed == 1
             assert a.audio_paused
             assert _output(client) == [_text(_DRAFT, final=False), _INTERRUPTED]
+
+    asyncio.run(run())
+
+
+@asynccontextmanager
+async def _scripted_turn(monkeypatch, provider, *, platform="macos"):
+    monkeypatch.delenv("STARDIVE_SLOW_BRAIN", raising=False)
+    brain_host.as_brain_host(monkeypatch, platform)
+    ws = _RecordingWS()
+    s = Session(Config(stt="none", provider="fake:scripted"), ws)
+    ws.session = s
+    s.owner = True
+    s.platform, s.capture_mode = platform, "screen"
+    s.ring.push(_frame())
+    fast = _ScriptedFastAdapter([(f"done {_FAST}\n", "")])
+    agent = QwenDirectLiveAgent(s, adapter=fast, slow_provider=provider, db_path=":memory:")
+    await agent.start()
+    try:
+        yield agent, ws, fast
+    finally:
+        await agent.close()
+        await s.close()
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("reason", [*_BLOCKED, "stop", "revoke", "takeover", "cancel"])
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("draft", ["", _DRAFT])
+def test_interrupt_before_fallback_retires_audio_and_reports_only_the_original_request(
+    monkeypatch, platform, reason, typed, draft
+):
+    async def run():
+        provider = _FailOnce(draft, before_failure=lambda: _interrupt(a, reason))
+        async with _scripted_turn(monkeypatch, provider, platform=platform) as (a, ws, fast):
+            retire = AsyncMock(wraps=a._retire_prestreamed_audio)
+            monkeypatch.setattr(a, "_retire_prestreamed_audio", retire)
+            turn = (
+                a.run_text_once(_QUERY)
+                if typed
+                else a._run_utterance(VOICE, local_transcript=_QUERY, prestreamed_audio=True)
+            )
+            if reason == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await turn
+            else:
+                await turn
+            assert len(provider.calls) == provider.closed == 1
+            assert retire.await_count == (0 if typed else 1)
+            expected = [_text(_DRAFT, final=False)] if draft and not typed else []
+            if not expected and reason in _BLOCKED:
+                notice = _BLOCKED[reason]
+                expected.append(("say", {"text": notice["text"]}) if typed else _text(notice["voice"]))
+                assert a.stats["last_error"] == reason
+            assert [
+                (m["type"], m["data"])
+                for m in ws.messages
+                if m["type"] in {"say", "live.transcript", "error", "computer.commands"}
+            ] == expected
+            assert not fast.calls and not a.context.dialogue_history
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace", ["task", "agent", "adapter", "job", "live"])
+def test_old_text_turn_does_not_notify_or_close_a_replacement(monkeypatch, replace):
+    async def run():
+        next_adapter = _ScriptedFastAdapter([])
+        next_adapter.close = AsyncMock()
+        release = asyncio.Event()
+        next_task = asyncio.create_task(release.wait())
+
+        def replace_turn():
+            a.s.note_frames_held("secure")
+            if replace == "task":
+                a._active_turn = next_task
+            elif replace == "agent":
+                a.s._qwen_text_agent = None
+            elif replace == "job":
+                a.s.job = next_task
+            elif replace == "live":
+                a.s.live = object()
+            else:
+                a.adapter = next_adapter
+
+        async with _scripted_turn(monkeypatch, _FailOnce(before_failure=replace_turn)) as (a, ws, fast):
+            a.s._qwen_text_agent = a
+            try:
+                await a.run_text_once(_QUERY)
+                assert not fast.calls and not ws.replies()
+                assert not next_adapter.close.await_count
+                if replace == "task":
+                    assert a._active_turn is next_task and a._busy
+            finally:
+                a.s._qwen_text_agent = None
+                a.s.live = a.s.job = None
+                release.set()
+                await next_task
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["before_reject", "while_closing", "stop_while_closing"])
+def test_longform_rechecks_ownership_after_closing_the_blocked_text_socket(monkeypatch, when):
+    async def run():
+        old, new = _peer(), _peer()
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=old))
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline")
+
+        def block():
+            a.s.note_frames_held("secure")
+            if when == "before_reject":
+                adapter._ws = new
+
+        async def on_close(*args, **kwargs):
+            if when == "while_closing":
+                adapter._ws = new
+            elif when == "stop_while_closing":
+                a.cancel_tools()
+
+        monkeypatch.setattr(old, "close", on_close)
+        async with _scripted_turn(monkeypatch, _FailOnce(before_failure=block)) as (a, ws, _):
+            a.adapter = adapter
+            await a.run_text_once(_QUERY)
+            assert not ws.replies()
+            if when != "stop_while_closing":
+                assert adapter._ws is new and not new.closed and not new.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_failed_prestream_clear_cannot_leave_dirty_audio_or_close_a_new_socket(monkeypatch, replace):
+    async def run():
+        old, new = _peer(), _peer()
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline")
+        adapter._ws = old
+
+        async def fail_clear():
+            if replace:
+                adapter._ws = new
+            raise OSError("synthetic")
+
+        monkeypatch.setattr(adapter, "clear_live_audio", fail_clear)
+        async with _scripted_turn(monkeypatch, _FailOnce(_DRAFT)) as (a, ws, _):
+            a.adapter = adapter
+            await a._run_utterance(VOICE, local_transcript=_QUERY, prestreamed_audio=True)
+            assert not ws.replies()
+            if replace:
+                assert adapter._ws is new and not new.closed and not new.sent
+            else:
+                assert adapter._ws is None and old.closed
+
+    asyncio.run(run())
+
+
+def test_the_existing_short_text_fallback_can_open_and_close_its_own_socket(monkeypatch):
+    async def run():
+        old, fallback = _peer(), _peer()
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=old))
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline")
+
+        async def stream(**kwargs):
+            await adapter.retire_socket()
+            adapter._ws = fallback
+            yield f"done {_FAST}\n"
+
+        monkeypatch.setattr(adapter, "stream_turn", stream)
+        async with _scripted_turn(monkeypatch, _FailOnce()) as (a, ws, _):
+            a.adapter = adapter
+            await a.run_text_once(_QUERY)
+            assert ws.replies() == [_FAST]
+            assert adapter._ws is None and old.closed and fallback.closed
 
     asyncio.run(run())
 

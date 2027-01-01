@@ -301,6 +301,39 @@ struct ContinuityTests {
         #expect(!state.answerIsProblem && state.answer == nil && state.barDetail.isEmpty)
     }
 
+    @Test func unverifiedFileNoticeDoesNotCompleteARequestOrBlockTheNextAnswer() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("protocol/client-contract/file_fallback_cases.json"))
+        let fixture = try JSONDecoder().decode(JSONValue.self, from: data)
+        let failure = try #require(fixture["text"]?["data"])
+        let notice = try #require(fixture["live"]?["data"])
+        let next = try #require(fixture["next_answer"])
+
+        let (standalone, textClient) = liveTranscriptSession()
+        standalone.live = false
+        standalone.liveReady = false
+        let previous = standalone.completedUserTaskCount
+        textClient.handle(Envelope(type: EventType.error, ts: 1, data: failure))
+        #expect(standalone.answerIsProblem && standalone.answer == failure["message"]?.string)
+        #expect(standalone.completedUserTaskCount == previous)
+
+        let (state, client) = liveTranscriptSession()
+        let completed = state.completedUserTaskCount
+        let speech: JSONValue = ["who": "user", "active": false]
+        client.handle(Envelope(type: EventType.liveActivity, ts: 2, data: speech))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: notice))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 4, data: ["label": "Listening"]))
+        #expect(state.answer == notice["text"]?.string && !state.answerIsProblem)
+        #expect(state.completedUserTaskCount == completed && state.liveReady)
+        client.handle(Envelope(type: EventType.liveActivity, ts: 5, data: speech))
+        #expect(state.answer == nil)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 6, data: next))
+        #expect(state.answer == next["text"]?.string)
+        #expect(state.completedUserTaskCount == completed + 1)
+    }
+
     @Test func allPipelinesSuppressUserTranscriptAndTaskTitleEchoOnIsland() {
         _ = NSApplication.shared
         let state = onboardingState()

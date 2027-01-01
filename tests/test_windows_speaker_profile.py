@@ -258,7 +258,7 @@ def test_windows_eou_fast_speculation_and_short_silence():
 
 
 def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path):
-    """Windows WS fast-brain defaults to semantic_vad_ec (macOS #700 parity) and falls back to 450 ms EOU
+    """Windows WS fast-brain defaults to semantic_vad_ec (macOS #700 parity) and falls back to 600 ms EOU
     + 300 ms speculation when STARDIVE_NATIVE_VAD=0, NEVER bypassing SpeakerExecutionLock in either mode."""
     from brain_host import as_brain_host
     from test_lazy_transport import Peer
@@ -308,13 +308,13 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
         finally:
             await s_native.close()
 
-        # 2. Explicit legacy EOU mode (STARDIVE_NATIVE_VAD=0): 450 ms EOU + speculation + SpeakerExecutionLock.
+        # 2. Explicit legacy EOU mode (STARDIVE_NATIVE_VAD=0): 600 ms EOU + speculation + SpeakerExecutionLock.
         monkeypatch.setenv("STARDIVE_NATIVE_VAD", "0")
         s_eou = await start_session()
         try:
             duplex = s_eou.live.duplex
             assert duplex is not None
-            assert duplex.eou_default_silence_ms == 450
+            assert duplex.eou_default_silence_ms == 600
             assert duplex.eou_speculate_without_probe is True
             assert isinstance(duplex.speaker, SpeakerExecutionLock)
             duplex.speaker.begin_utterance(1, "1")

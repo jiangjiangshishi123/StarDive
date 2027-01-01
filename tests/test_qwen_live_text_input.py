@@ -473,3 +473,51 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         await s.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("primary", [None, RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_text_cleanup_keeps_the_original_outcome_and_successor(monkeypatch, replace, primary, close_fails):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        session, client = _make_session(monkeypatch)
+        adapter = _StubAdapter([])
+        agent = session._qwen_text_agent = QwenDirectLiveAgent(session, adapter=adapter, db_path=":memory:")
+        following = asyncio.create_task(asyncio.Event().wait())
+        error = primary("primary") if primary else None
+        secondary = OSError("close") if close_fails else None
+
+        async def finish(*args, **kwargs):
+            if replace:
+                agent.turn = agent._active_turn = following
+            if error is not None:
+                raise error
+
+        try:
+            with monkeypatch.context() as scoped:
+                close = AsyncMock(side_effect=secondary)
+                scoped.setattr(agent, "_run_utterance", finish)
+                scoped.setattr(adapter, "close", close)
+                expected = error or (None if replace else secondary)
+                if expected is None:
+                    await agent.run_text_once("概括这一页")
+                else:
+                    with pytest.raises(type(expected)) as caught:
+                        await agent.run_text_once("概括这一页")
+                    assert caught.value is expected
+                if replace:
+                    assert agent._active_turn is following and agent.turn is following and agent._busy
+                    close.assert_not_awaited()
+                else:
+                    assert agent._active_turn is agent.turn is None and not agent._busy
+                    close.assert_awaited_once()
+                assert not any(m["type"] == "computer.commands" for m in client.messages)
+        finally:
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
+            agent.turn = agent._active_turn = None
+            await session.close()
+
+    asyncio.run(run())

@@ -29,6 +29,7 @@ from freefall.audio.utterance import clean_transcript
 from freefall.config import split_spec
 from freefall.providers import ProviderError, get_provider
 from freefall.providers.base import Message
+from freefall.stardive.completion_evidence import COMPLETION_EVIDENCE
 from freefall.stardive.context import DialogueExchange, is_checkpoint_resume_phrase
 from freefall.stardive.focus_policy import (
     is_analysis_or_meta_query,
@@ -326,9 +327,12 @@ def build_slow_brain_messages(
     long_term_memory_block: str = "",
     agent_os_context: str = "",
     has_frame: bool = False,
+    verify_completion: bool = False,
 ) -> list[Message]:
     """Assemble true multi-turn messages for the long-form strong model."""
     system_parts = [SLOW_BRAIN_SYSTEM_PROMPT.strip()]
+    if verify_completion:
+        system_parts.append(COMPLETION_EVIDENCE)
     if agent_os_context.strip():
         system_parts.append(agent_os_context.strip())
     if live_context.strip():
@@ -363,6 +367,7 @@ async def run_slow_brain_answer(
     *,
     provider: Any,
     user_query: str,
+    verify_completion: bool = False,
     dialogue_history: Sequence[DialogueExchange] = (),
     live_context: str = "",
     long_term_memory_block: str = "",
@@ -393,6 +398,7 @@ async def run_slow_brain_answer(
         long_term_memory_block=long_term_memory_block,
         agent_os_context=agent_os_context,
         has_frame=bool(images),
+        verify_completion=verify_completion,
     )
     resolved_effort = effort if effort in _VALID_EFFORTS else slow_brain_effort()
     resolved_tokens = max(DEFAULT_SLOW_BRAIN_MAX_TOKENS, int(max_tokens or DEFAULT_SLOW_BRAIN_MAX_TOKENS))

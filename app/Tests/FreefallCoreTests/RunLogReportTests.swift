@@ -1,4 +1,4 @@
-import FreefallCore
+@testable import FreefallCore
 import Testing
 
 @Suite struct RunLogReportTests {
@@ -101,5 +101,227 @@ import Testing
         let result = DiagnosticReport.safeLines((valid + invalid).joined(separator: "\n"), secrets: [])
         #expect(result.lines == valid)
         #expect(result.left == invalid.count)
+    }
+
+    private func makeReportFacts() -> DiagnosticReport.Facts {
+        var review = FinalReviewStats()
+        review.totalActionsEvaluated = 14
+        review.actionsAllowed = 12
+        review.vetoedGate1TemporalEpoch = 1
+        review.vetoedGate2ReadOnlyOrTarget = 1
+        return DiagnosticReport.Facts(
+            appVersion: "0.99.5",
+            macOS: "Version 15.4 (Build 24E248)",
+            macModel: "Mac15,6",
+            mode: "drive",
+            captureMode: "screen",
+            provider: "Raixis",
+            model: "qwen3.8-omni-flash-realtime",
+            modelKey: "not-needed",
+            brain: "connected at ws://127.0.0.1:8765/v1/session",
+            permissions: .init(screenRecording: true, accessibility: true, microphone: .allowed, screenFramesSeen: true),
+            lastTask: .init(state: "stopped", mode: "drive", steps: 18, seconds: 42.3),
+            lastProblem: "Model request timed out after 30s",
+            mediaStats: .init(sentFrames: 320, droppedFrames: 4, sentEvents: 91),
+            finalReviewStats: review
+        )
+    }
+
+    private func makeAgentTraceLine(step: Int) -> String {
+        "agent.trace ts=2026-12-29T08:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=\(step) idx=\(step) ev=step in=voice mode=drive tier=inspect inspect_src=model hires=ok src=2048x1280 sent=1792x1120 tiles=1960 wire_b=210000 verbs=click ctrl=observe rcpt=dispatched ttft_ms=24 dur_ms=145 in_tok=1800 out_tok=16"
+    }
+
+    @Test func smallLogsUseExactLegacyFormatFastPath() {
+        let facts = makeReportFacts()
+        let report = DiagnosticReport.text(
+            facts,
+            logs: [
+                (name: "brain.log", text: "brain listening on ws://127.0.0.1:8765\n\(makeAgentTraceLine(step: 1))\nignored raw\n"),
+                (name: "client.log", text: ClientLogStore.formatLine(category: .session, level: .info, message: "connected ok") + "\n"),
+            ],
+            secrets: []
+        )
+        #expect(report.count <= DiagnosticReport.maxReportChars)
+        #expect(report.contains("--- brain.log: 2 lines kept, 1 left out ---"))
+        #expect(report.contains("--- client.log: 1 lines kept, 0 left out ---"))
+        #expect(!report.contains("(newest tail)"))
+        #expect(!report.contains("omitted older logs"))
+    }
+
+    @Test func largeActiveSessionEnforcesBudgetPreservesNewestBrainTailClientErrorsAndSkipsRotated() {
+        let facts = makeReportFacts()
+        let brainLog = (1...300).map(makeAgentTraceLine(step:)).joined(separator: "\n") + "\n"
+        let rotatedBrain1 = (1...200)
+            .map { "ERROR old-rotated-brain1-line-\($0) " + String(repeating: "b", count: 80) }
+            .joined(separator: "\n") + "\n"
+        let rotatedBrain2 = (1...100)
+            .map { "ERROR old-rotated-brain2-line-\($0) " + String(repeating: "c", count: 80) }
+            .joined(separator: "\n") + "\n"
+
+        var clientEntries: [String] = []
+        for i in 1...200 {
+            if i == 15 {
+                clientEntries.append(ClientLogStore.formatLine(category: .input, level: .error, message: "early-client-error-marker-15 CGEventTap lost"))
+            } else if i == 40 {
+                clientEntries.append(ClientLogStore.formatLine(category: .audio, level: .warning, message: "early-client-warning-marker-40 mic route switched"))
+            } else {
+                clientEntries.append(ClientLogStore.formatLine(category: .session, level: .info, message: "client-info-seq-\(i) " + String(repeating: "x", count: 60)))
+            }
+        }
+        let clientLog = clientEntries.joined(separator: "\n") + "\n"
+        let rotatedClient1 = (1...120)
+            .map { ClientLogStore.formatLine(category: .session, level: .info, message: "old-rotated-client1-\($0)") }
+            .joined(separator: "\n") + "\n"
+
+        let report = DiagnosticReport.text(
+            facts,
+            logs: [
+                (name: "brain.log", text: brainLog),
+                (name: "brain.1.log", text: rotatedBrain1),
+                (name: "brain.2.log", text: rotatedBrain2),
+                (name: "client.log", text: clientLog),
+                (name: "client.1.log", text: rotatedClient1),
+            ],
+            secrets: []
+        )
+
+        // Hard size cap strictly respected.
+        #expect(report.count <= DiagnosticReport.maxReportChars)
+
+        // Complete Facts header preserved verbatim.
+        #expect(report.contains("App: 0.99.5"))
+        #expect(report.contains("Mode: drive, capture: screen"))
+        #expect(report.contains("Last task: stopped, drive mode, 18 steps, 42.3 s"))
+        #expect(report.contains("Media: sentFrames=320, droppedFrames=4, sentEvents=91"))
+        #expect(report.contains("FinalReview: evaluated=14, allowed=12"))
+        #expect(report.contains("Last problem: Model request timed out after 30s"))
+
+        // Brain keeps continuous newest tail in chronological order.
+        #expect(report.contains("--- brain.log: "))
+        #expect(report.contains("left out (newest tail) ---"))
+        #expect(report.contains("step=300 idx=300"))
+        #expect(report.contains("step=299 idx=299"))
+        #expect(!report.contains("step=1 idx=1"))
+        if let r299 = report.range(of: "step=299 idx=299"), let r300 = report.range(of: "step=300 idx=300") {
+            #expect(r299.lowerBound < r300.lowerBound)
+        } else {
+            Issue.record("Expected both step=299 and step=300 in brain.log tail")
+        }
+
+        // Client keeps newest tail AND early [ERROR] / [WARNING] in chronological order with gap marker.
+        #expect(report.contains("--- client.log: "))
+        #expect(report.contains("early-client-error-marker-15"))
+        #expect(report.contains("early-client-warning-marker-40"))
+        #expect(report.contains("…(earlier info lines omitted)…"))
+        #expect(report.contains("client-info-seq-200"))
+        if let rErr = report.range(of: "early-client-error-marker-15"),
+           let rWarn = report.range(of: "early-client-warning-marker-40"),
+           let rTail = report.range(of: "client-info-seq-200") {
+            #expect(rErr.lowerBound < rWarn.lowerBound)
+            #expect(rWarn.lowerBound < rTail.lowerBound)
+        } else {
+            Issue.record("Expected early error, early warning, and newest tail in client.log")
+        }
+
+        // Rotated historical logs are skipped when active pools consume the budget.
+        #expect(!report.contains("--- brain.1.log:"))
+        #expect(!report.contains("--- brain.2.log:"))
+        #expect(!report.contains("--- client.1.log:"))
+        #expect(!report.contains("old-rotated-brain1-line-"))
+        #expect(!report.contains("old-rotated-client1-"))
+        #expect(report.contains("--- omitted older logs (size cap): brain.1.log, brain.2.log, client.1.log ---"))
+
+        // Chaining with UserFeedback.compactDiagnosticReport keeps facts + newest brain.log line.
+        let compact = UserFeedback.compactDiagnosticReport(report)
+        #expect(compact.count <= UserFeedback.maxCompactReportLength)
+        #expect(compact.contains("App: 0.99.5"))
+        #expect(compact.contains("step=300 idx=300"))
+    }
+
+    @Test func brainCrashRestartPreservesRotatedBrainTracebackWithoutStarvingClientLog() {
+        let facts = makeReportFacts()
+        let activeBrain = "brain listening on ws://127.0.0.1:8765\n"
+        var rotatedLines = (1...195).map(makeAgentTraceLine(step:))
+        rotatedLines.append(contentsOf: [
+            "Traceback (most recent call last):",
+            "  File \"/Users/dev/stardive/session.py\", line 412, in run_turn",
+            "    await adapter.stream_turn(frame)",
+            "  File \"/Users/dev/stardive/ws.py\", line 88, in send",
+            "RuntimeError: fatal_crash_marker_ws_closed",
+        ])
+        let rotatedBrain1 = rotatedLines.joined(separator: "\n") + "\n"
+        let clientLog = (1...200)
+            .map { ClientLogStore.formatLine(category: .session, level: .info, message: "client-heartbeat-\($0) " + String(repeating: "z", count: 55)) }
+            .joined(separator: "\n") + "\n"
+
+        let report = DiagnosticReport.text(
+            facts,
+            logs: [
+                (name: "brain.log", text: activeBrain),
+                (name: "brain.1.log", text: rotatedBrain1),
+                (name: "client.log", text: clientLog),
+            ],
+            secrets: [],
+            home: "/Users/dev"
+        )
+
+        #expect(report.count <= DiagnosticReport.maxReportChars)
+        #expect(report.contains("--- brain.log: 1 lines kept, 0 left out ---"))
+        #expect(report.contains("brain listening on ws://127.0.0.1:8765"))
+
+        // Brain pool surplus feeds brain.1.log and preserves the entire multi-line crash Traceback in order.
+        #expect(report.contains("--- brain.1.log: "))
+        #expect(report.contains("Traceback (most recent call last):"))
+        #expect(report.contains("File \"~/stardive/session.py\", line 412, in run_turn"))
+        #expect(report.contains("RuntimeError: fatal_crash_marker_ws_closed"))
+        if let rTb = report.range(of: "Traceback (most recent call last):"),
+           let rErr = report.range(of: "RuntimeError: fatal_crash_marker_ws_closed") {
+            #expect(rTb.lowerBound < rErr.lowerBound)
+        } else {
+            Issue.record("Expected Traceback before RuntimeError in brain.1.log")
+        }
+
+        // Client pool still gets its 25% share and is never starved.
+        #expect(report.contains("--- client.log: "))
+        #expect(report.contains("client-heartbeat-200"))
+        #expect(!report.contains("…(earlier info lines omitted)…"))
+
+        // Compact feedback report keeps Facts, 1-line brain.log, AND the crash Traceback from brain.1.log.
+        let compact = UserFeedback.compactDiagnosticReport(report)
+        #expect(compact.count <= UserFeedback.maxCompactReportLength)
+        #expect(compact.contains("App: 0.99.5"))
+        #expect(compact.contains("RuntimeError: fatal_crash_marker_ws_closed"))
+    }
+
+    @Test func customMaxCharsAndTinyBudgetNeverTruncateFactsHeader() {
+        let facts = makeReportFacts()
+        let brainLog = (1...200).map(makeAgentTraceLine(step:)).joined(separator: "\n") + "\n"
+        let clientLog = (1...150)
+            .map { ClientLogStore.formatLine(category: .session, level: .info, message: "info-only-\($0) " + String(repeating: "a", count: 60)) }
+            .joined(separator: "\n") + "\n"
+
+        // Custom tighter cap strictly respected.
+        let tighter = DiagnosticReport.text(
+            facts,
+            logs: [(name: "brain.log", text: brainLog), (name: "client.log", text: clientLog)],
+            secrets: [],
+            maxChars: 4_000
+        )
+        #expect(tighter.count <= 4_000)
+        #expect(tighter.contains("App: 0.99.5"))
+        #expect(tighter.contains("step=200 idx=200"))
+        #expect(tighter.contains("info-only-150"))
+        #expect(!tighter.contains("…(earlier info lines omitted)…"))
+
+        // Even when maxChars is smaller than the Facts header, Facts are preserved completely with 0 log sections.
+        let headerOnly = DiagnosticReport.text(
+            facts,
+            logs: [(name: "brain.log", text: brainLog)],
+            secrets: [],
+            maxChars: 100
+        )
+        #expect(headerOnly.contains("App: 0.99.5"))
+        #expect(headerOnly.contains("FinalReview: evaluated=14, allowed=12"))
+        #expect(!headerOnly.contains("--- brain.log:"))
     }
 }

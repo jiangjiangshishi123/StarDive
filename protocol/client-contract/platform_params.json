@@ -62,6 +62,7 @@
         "newline_vk": "VK_RETURN",
         "tab_vk": "VK_TAB",
         "brain_drive_max_chars": 1000,
+        "brain_drive_ack_slack_ms": 5000,
         "crlf_pair_atomic": true
       }
     },

@@ -24,7 +24,11 @@ if sys.platform != "win32" and "native" not in sys.modules:
     sys.modules["native"] = _stub
 
 import bridge  # noqa: E402
-from freefall.agent_trace import filter_diagnostic_log_lines  # noqa: E402
+from freefall.agent_trace import (  # noqa: E402
+    DEFAULT_REPORT_CHAR_BUDGET,
+    filter_diagnostic_log_lines,
+    format_agent_trace,
+)
 from freefall.raixis_auth import RaixisSession  # noqa: E402
 
 
@@ -443,6 +447,100 @@ def test_emit_uses_async_writer_and_flush_drains_in_order():
     assert lines_out[0]["n"] == 1 and lines_out[1]["n"] == 2 and lines_out[2]["ok"] is True
 
 
+def test_diagnostic_report_budget_caps_active_session_and_preserves_crash_traceback():
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(Path, "home", return_value=Path(tmp)),
+        mock.patch.object(bridge, "_saved_secrets_for_redaction", return_value=[]),
+    ):
+        log_dir = Path(tmp) / ".stardive" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: Large active session (300-line brain + rotated brain + 200-line client with early ERROR + rotated client).
+        brain_lines = [
+            format_agent_trace(
+                ts="2026-12-29T09:00:00Z",
+                agent="stardive",
+                sid="cafe1234",
+                turn=1,
+                step=i,
+                idx=i,
+                ev="step",
+                **{"in": "voice"},
+                mode="drive",
+                tier="inspect",
+                inspect_src="model",
+                hires="ok",
+                src="2048x1280",
+                sent="1792x1120",
+                tiles=1960,
+                verbs=["click"],
+                ctrl="observe",
+                rcpt=["dispatched"],
+                ttft_ms=20,
+                dur_ms=110,
+            )
+            for i in range(1, 301)
+        ]
+        (log_dir / "stardive-brain.log").write_text("\n".join(brain_lines) + "\n", encoding="utf-8")
+        (log_dir / "stardive-brain.1.log").write_text(
+            "\n".join(f"ERROR older_brain_backup_{i} " + ("b" * 90) for i in range(1, 151)) + "\n",
+            encoding="utf-8",
+        )
+        client_lines = [
+            "ERROR stardive early_bridge_or_client_error_10" if i == 10 else f"stardive client_line_{i} " + ("x" * 70)
+            for i in range(1, 201)
+        ]
+        (log_dir / "desktop-client.log").write_text("\n".join(client_lines) + "\n", encoding="utf-8")
+        (log_dir / "desktop-client.1.log").write_text(
+            "\n".join(f"stardive older_client_backup_{i} " + ("y" * 70) for i in range(1, 121)) + "\n",
+            encoding="utf-8",
+        )
+
+        report = bridge.build_diagnostic_report({"mode": "drive", "provider": "raixis", "scope": "screen"})["report"]
+        assert len(report) <= DEFAULT_REPORT_CHAR_BUDGET
+        assert "StarDive Diagnostic Report (Windows)" in report
+        assert "step=300 idx=300" in report
+        assert "step=1 idx=1" not in report
+        assert "early_bridge_or_client_error_10" in report
+        assert "…(earlier info lines omitted)…" in report
+        assert "client_line_200" in report
+        assert report.index("early_bridge_or_client_error_10") < report.index("client_line_200")
+        assert "--- stardive-brain.1.log:" not in report
+        assert "--- desktop-client.1.log:" not in report
+        assert "--- omitted older logs (size cap): stardive-brain.1.log, desktop-client.1.log ---" in report
+
+        compact = bridge.compact_diagnostic_report(report, max_chars=1900)
+        assert len(compact) <= 1900
+        assert "step=300 idx=300" in compact
+
+        # Case 2: Brain crash & restart (1-line active brain + rotated brain with Traceback + 200-line client).
+        (log_dir / "desktop-client.1.log").unlink()
+        (log_dir / "stardive-brain.log").write_text(
+            "brain listening on ws://127.0.0.1:8765/v1/session\n",
+            encoding="utf-8",
+        )
+        crash_rotated = [f"ERROR prior_step_{i} " + ("q" * 80) for i in range(1, 195)] + [
+            "Traceback (most recent call last):",
+            '  File "C:/stardive/brain.py", line 99, in main',
+            "    run()",
+            "RuntimeError: crash_restart_marker_995",
+        ]
+        (log_dir / "stardive-brain.1.log").write_text("\n".join(crash_rotated) + "\n", encoding="utf-8")
+
+        crash_report = bridge.build_diagnostic_report({"mode": "drive", "provider": "raixis"})["report"]
+        assert len(crash_report) <= DEFAULT_REPORT_CHAR_BUDGET
+        assert "--- stardive-brain.log: 1 lines kept, 0 left out ---" in crash_report
+        assert "--- stardive-brain.1.log: " in crash_report
+        assert "Traceback (most recent call last):" in crash_report
+        assert "RuntimeError: crash_restart_marker_995" in crash_report
+        assert crash_report.index("Traceback (most recent call last):") < crash_report.index(
+            "RuntimeError: crash_restart_marker_995"
+        )
+        assert "--- desktop-client.log: " in crash_report
+        assert "client_line_200" in crash_report
+
+
 def load_tests(loader, tests, pattern):
     import unittest
 
@@ -464,6 +562,7 @@ if __name__ == "__main__":
     test_service_logs_for_report_reads_tail_only()
     test_breakaway_spawn_and_fallback_in_bridge_and_native()
     test_emit_uses_async_writer_and_flush_drains_in_order()
+    test_diagnostic_report_budget_caps_active_session_and_preserves_crash_traceback()
     print(
         "PASS bridge_logging: rotation fallback, Raixis redaction, tail seek, breakaway spawn, async emit, and background wake guard"
     )
