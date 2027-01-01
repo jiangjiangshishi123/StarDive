@@ -671,6 +671,23 @@ struct ClientContractTests {
 
     // MARK: - Tests
 
+    @Test("R-TAKE-24: takeover questions decode without any approval or options")
+    func takeoverQuestions() throws {
+        struct Cases: Decodable { let questions: [Envelope] }
+        let cases: Cases = try Self.load("takeover_resume_cases.json")
+        #expect(cases.questions.map(\.type) == [EventType.say, EventType.liveTranscript])
+        for event in cases.questions {
+            if event.type == EventType.say {
+                let say = try event.payload(SayEvent.self)
+                #expect(say.kind == "question" && !say.text.isEmpty && say.options == nil)
+            } else {
+                let reply = try event.payload(LiveTranscript.self)
+                #expect(reply.kind == "question" && reply.role == "agent" && reply.final == true)
+                #expect(!reply.text.isEmpty && reply.confirm_id == nil && reply.audio_seq == nil && reply.options == nil)
+            }
+        }
+    }
+
     @Test("Swift FreefallCore matches gate1_cases, arbiter_cases, keys_cases, plan_cases, and pending_swift.json")
     func swiftMatchesSharedClientContractFixtures() throws {
         let pendingFile: PendingFile = try Self.load("pending_swift.json")

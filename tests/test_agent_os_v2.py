@@ -997,15 +997,22 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
     store.close()
 
 
-def test_case16_session_agent_os_wiring_scheduler_and_takeover_resume(tmp_path: Path):
-    from freefall.config import Config
-    from freefall.server.session import Session
-    from freefall.stardive.agent_os.memory_scope import AgentOSConsolidationScheduler, DeepSeekMemoryConsolidator
-    from freefall.stardive.agent_os.takeover_resume import TakeoverResumeController
+@pytest.mark.parametrize("notify", [True, False])
+def test_case16_session_agent_os_wiring_scheduler_and_takeover_resume(tmp_path: Path, notify: bool):
+    import json
 
     cfg = Config()
     cfg.data_dir = str(tmp_path)
-    s = Session(cfg)
+
+    class Socket:
+        def __init__(self):
+            self.messages = []
+
+        async def send(self, raw):
+            self.messages.append(json.loads(raw))
+
+    ws = Socket()
+    s = Session(cfg, ws=ws)
     s.takeover_resume = TakeoverResumeController(resume_idle_s=0.05, long_yield_prompt_s=1.0)
 
     async def _run():
@@ -1024,18 +1031,18 @@ def test_case16_session_agent_os_wiring_scheduler_and_takeover_resume(tmp_path: 
         assert updated == 1
         assert "15" in s.agent_os_store.get_matter("M-sched").summary_md
 
-        # Physical takeover arms yield watchdog; explicit stop cancels it immediately
-        sent_events: list[tuple[str, dict[str, Any]]] = []
-
-        async def _fake_send(ev_type, payload):
-            sent_events.append((ev_type, payload))
-
-        s.send = _fake_send
+        # Ask on the real client wire. A clarification must never mint an approval.
         s.takeover_resume.on_interrupt(NackReason.USER_TAKEOVER)
         task = s.arm_yield_resume(goal="帮我整理表格", next_action_is_payment=True, poll_interval_s=0.02)
         assert task is not None
-        await asyncio.sleep(0.12)
-        assert any(ev == "speech.say" and "支付" in str(p.get("text", "")) for ev, p in sent_events)
+        await asyncio.wait_for(task, timeout=1)
+        questions = [msg["data"] for msg in ws.messages if msg["type"] == "say"]
+        assert len(questions) == 1 and questions[0]["kind"] == "question" and "支付" in questions[0]["text"]
+        assert not s._pending_confirms and not s.pending
+        await s.stop(notify=notify)
+        assert s.takeover_resume.mode == "stopped" and s._pending_resume_question is None
+        labels = [msg["data"]["label"] for msg in ws.messages if msg["type"] == "computer.label.updated"]
+        assert ("Paused" in labels) is notify
 
         await s.close()
         assert s.consolidator_scheduler is None
