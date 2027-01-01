@@ -95,4 +95,63 @@ private func deliverFrame(_ client: ClientSession) {
         #expect(state.overlay.model.state == .error)
         state.overlay.model.answerConfirm(false)
     }
+
+    @Test @MainActor func nonNoAccessScreenHoldOverlayClearsOnHoldClearAndKeepsUnrelatedErrors() {
+        let suite = "Wave4AppHardeningTests.screen-hold.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, mic: Wave4StubMic(), edition: .openSource)
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in { } }
+
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        defer { client.close() }
+        state.session = client
+        state.wire(client)
+
+        // 1) Every non-.noAccess screen hold clears immediately when heldFrames(nil, since: 0) arrives.
+        let nonAccessHolds: [SecureFieldMask.Hold] = [
+            .webPageHidden, .focusedUnknown, .webFieldUnknown, .webPageTooLarge, .windowScanPending, .noBounds,
+        ]
+        for hold in nonAccessHolds {
+            state.live = false
+            client.heldFrames(hold, since: 1.0)
+            #expect(state.overlay.model.state == .error, "\(hold) should show error state")
+            #expect(state.overlay.model.labelText == CompanionNotice.fit(CompanionNotice.screenHold(hold.rawValue).short))
+
+            client.heldFrames(nil, since: 0)
+            #expect(state.overlay.model.state == .idle, "\(hold) should clear to .idle when not live")
+        }
+
+        // 2) When Live is active, clearing a non-.noAccess screen hold restores .listening.
+        state.live = true
+        client.heldFrames(.webPageHidden, since: 2.0)
+        #expect(state.overlay.model.state == .error)
+        client.heldFrames(nil, since: 0)
+        #expect(state.overlay.model.state == .listening)
+
+        // 3) Frame recovery in AppState also clears raw overlayText of non-.noAccess holds.
+        state.live = false
+        state.overlay.model.showError(SecureFieldMask.Hold.webPageHidden.overlayText)
+        #expect(state.overlay.model.state == .error)
+        client.noteScreenFrame()
+        deliverFrame(client)
+        #expect(state.overlay.model.state == .idle)
+
+        // 4) Unrelated error notices are NOT cleared by heldFrames(nil, since: 0) or frames.
+        state.overlay.model.showError("Blocked for safety")
+        client.heldFrames(nil, since: 0)
+        #expect(state.overlay.model.state == .error)
+        #expect(state.overlay.model.labelText == CompanionNotice.fit("Blocked for safety"))
+
+        // 5) Active confirmation cards are NOT cleared by heldFrames(nil, since: 0).
+        state.overlay.model.showError(CompanionNotice.screenHold(SecureFieldMask.Hold.focusedUnknown.rawValue).short)
+        state.overlay.model.confirm = BuddyModel.Confirm(id: "c2", summary: "Confirm action", total: 10, start: 0)
+        client.heldFrames(nil, since: 0)
+        #expect(state.overlay.model.confirm != nil)
+        #expect(state.overlay.model.state == .error)
+        state.overlay.model.answerConfirm(false)
+    }
 }

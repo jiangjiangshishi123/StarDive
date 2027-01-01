@@ -32,7 +32,14 @@ from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import clean_transcript, is_stop
 from ..capture.ring import shows_after
-from ..commands import Command, MUTATING, parse_line, quote
+from freefall.commands import (
+    MUTATING,
+    TIMED_KEYS_WHITELIST,
+    TIMED_KEYS_WHITELIST_SET,
+    Command,
+    parse_line,
+    quote,
+)
 from ..platforms import resolve_platform
 from ..config import (
     LIVE_DEFAULT_CHECKPOINT_SECONDS,
@@ -60,8 +67,15 @@ from freefall.stardive.adapters.qwen_realtime import (
     normalize_native_vad,
     realtime_error_message,
 )
-from ..stardive.intent import references_history, references_previous_answer, voice_clarification
-from ..stardive.audio import (
+from freefall.stardive.intent import (
+    has_desktop_action_intent,
+    is_readonly_intent,
+    is_self_quit_intent,
+    references_history,
+    references_previous_answer,
+    voice_clarification,
+)
+from freefall.stardive.audio import (
     CHUNK_BYTES,
     SAMPLE_RATE,
     SpectralSileroVAD,
@@ -119,7 +133,6 @@ from freefall.stardive.dsl import (
 )
 from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
-from ..stardive.intent import is_readonly_intent, is_self_quit_intent
 from ..stardive.memory_policy import (
     clear_legacy_store,
     open_managed_cold_store,
@@ -138,7 +151,10 @@ from freefall.stardive.focus_policy import (
     is_schedule_or_time_picker_goal,
     is_user_meta_complaint_to_ai,
     looks_like_ai_meta_reply,
+    looks_like_bare_completion_claim,
     looks_like_calculator_word_function_type,
+    looks_like_done_refusal_or_blocker,
+    looks_like_hollow_action_done,
     looks_like_hollow_deliverable_done,
     looks_like_hollow_promise_done,
     should_block_type_in_recipient_field,
@@ -481,6 +497,7 @@ def _is_roi_fullscreen_coord_echo(
 
 
 _MAX_STICKY_ROI_STEPS = 24
+_MAX_GENERIC_SLICE_STICKY_STEPS = 4
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
 _STICKY_ROI_VERBS = frozenset(
@@ -530,7 +547,7 @@ _CLIPBOARD_COPIED_HINT = "区域截图已复制到剪贴板。可直接继续下
 _ARROW_KEY_NAMES = frozenset({"left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"})
 
 
-def _no_visual_change_hint(cmd: ActionCommand) -> str:
+def _no_visual_change_hint(cmd: ActionCommand, *, timed_keys_enabled: bool = False) -> str:
     """Return an evidence-driven modality-switch hint for zero-visual-change actions."""
     if cmd.verb == "drag":
         return (
@@ -544,6 +561,22 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
         )
     if cmd.verb == "key":
         combo = str(cmd.args.get("combo", "")).strip().lower()
+        norm_single = normalize_key(combo) if combo and "+" not in combo else None
+        if timed_keys_enabled and norm_single in TIMED_KEYS_WHITELIST_SET:
+            pair_example = f"hold_key {norm_single}+up 350" if norm_single != "up" else "hold_key right+up 350"
+            if combo in _ARROW_KEY_NAMES:
+                return (
+                    f"上一步方向键 {combo} 已派发但界面未变化（该方向可能已顶边，或在实时游戏/画布中单次短按过短无法生效）。"
+                    f"若当前为实时游戏或画布角色移动/跳跃，请改用定时长按 hold_key {norm_single} 400"
+                    f"（或双键同时按如 hold_key right+d 500 / {pair_example}）；"
+                    "若为普通棋盘或列表已顶边，请禁止重复同一方向键并立即改用其他有效方向。"
+                )
+            return (
+                f"上一步按键 {combo} 已派发但界面未变化。"
+                f"若当前为实时游戏或画布角色移动/跳跃，单次短按可能过短无法生效，请改用定时长按 hold_key {norm_single} 400"
+                f"（或双键同时按如 hold_key right+d 500 / {pair_example}）；"
+                "否则请检查焦点位置或改用其他操作。"
+            )
         if combo in _ARROW_KEY_NAMES:
             return (
                 f"上一步方向键 {combo} 已派发但界面未变化（该方向可能已顶边或无法合并）。"
@@ -562,6 +595,49 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
             "输入框已聚焦时直接 type 或 key enter，否则输出 inspect 用全屏高清视图核对位置。"
         )
     return _NO_VISUAL_CHANGE_HINT
+
+
+def _normalize_cancel_why(interrupt_reason: str, turn_err: str = "") -> str:
+    """Map internal cancellation reasons to the allowlisted `agent_trace.CANCEL_REASONS` enum."""
+    if turn_err == "frame_held" or interrupt_reason == "frame_held":
+        return "frame_held"
+    if interrupt_reason in ("voice_barge_in", "user_takeover", "superseded", "cancel_tools"):
+        return interrupt_reason
+    if interrupt_reason == "text_input":
+        return "superseded"
+    return "other"
+
+
+def _summarize_action_for_turn_memory(cmd: ActionCommand, *, sensitive_intent: bool = False) -> str:
+    """Build a compact, sanitized action summary for multi-turn dialogue history without raw click coordinates."""
+    if cmd.verb in ("open", "type", "key", "ui", "copy"):
+        return sanitize_action_for_memory(
+            sanitize_memory_text(cmd.raw, redact_type_lines=sensitive_intent)
+        )
+    if cmd.verb == "click":
+        return "点击界面"
+    if cmd.verb == "double_click":
+        return "双击界面"
+    if cmd.verb == "right_click":
+        return "右键点击"
+    if cmd.verb == "drag":
+        pts = cmd.args.get("points")
+        if isinstance(pts, (list, tuple)) and len(pts) > 2:
+            return f"拖拽({len(pts)}点)"
+        return "拖拽操作"
+    if cmd.verb == "scroll":
+        return "滚动页面"
+    if cmd.verb == "combo":
+        actions = cmd.args.get("actions") or ()
+        return f"combo({len(actions)} steps)"
+    if cmd.verb == "timed_keys":
+        segs = cmd.args.get("segments") or ()
+        label = ",".join(f"{k}:{d}ms" for k, _s, d in segs[:4])
+        return f"timed_keys({label})" if label else "timed_keys"
+    if cmd.verb in ("hold_key", "release_key"):
+        key_name = str(cmd.args.get("key", "")).strip()
+        return f"{cmd.verb} {key_name}".strip()
+    return ""
 
 
 _POST_ACTION_LATE_PAINT_S = 0.32
@@ -2574,6 +2650,39 @@ class QwenDirectLiveAgent:
         if not voice_turn and not self._needs_contact_homophone_prompt(user_hint):
             base_prompt = self._strip_voice_homophone_block(base_prompt)
         prompt = base_prompt.replace("- key COMBO", key_hint)
+        timed_keys_enabled = (
+            getattr(self.s, "mode", None) == "drive"
+            and "input.timed_keys.v1" in getattr(self.s, "capabilities", ())
+        )
+        if timed_keys_enabled:
+            prompt = prompt.replace(
+                "- hold_key MOD (hold modifier ctrl/shift/alt/option/cmd for multi-select clicks or modified drags)",
+                "- hold_key MOD / hold_key KEY MS / hold_key K1+K2 MS ("
+                "修饰键长按 ctrl/shift/alt/option/cmd；游戏与实时画布定时长按，如 hold_key right 600、"
+                "hold_key right+d 500、hold_key right+up 400)\n"
+                "- combo keys ... end (错峰组合键时间线，批内用 hold_key/wait/release_key 编排并在 end 前配对释放，例如：\n"
+                "  combo keys\n"
+                "  hold_key right\n"
+                "  wait 200\n"
+                "  hold_key up\n"
+                "  wait 150\n"
+                "  release_key up\n"
+                "  wait 250\n"
+                "  release_key right\n"
+                "  end)",
+                1,
+            )
+        prompt = prompt.replace(
+            "- clear\n",
+            "- clear\n"
+            "- combo ... end (多步连招：当多个目标坐标在当前画面清晰可见时，一次输出多行动作连续执行，例如：\n"
+            "  combo\n"
+            "  click 380 860\n"
+            "  click 460 860\n"
+            "  click 620 740\n"
+            "  end)\n",
+            1,
+        )
         if self._needs_copy_region_prompt(user_hint):
             prompt = prompt.replace(
                 "- clear",
@@ -2621,7 +2730,7 @@ class QwenDirectLiveAgent:
             "若牌面遮挡或坐标不稳，则先连选牌再看下一帧出牌。\n"
         )
         next_rule += 5
-        if self.s.mode == "drive" and "input.timed_keys.v1" in getattr(self.s, "capabilities", ()):
+        if timed_keys_enabled:
             prompt += (
                 f"{next_rule}. 游戏与实时画布定时长按键盘（仅前台 drive 模式、严禁在终端或文本输入框使用）：\n"
                 "  - 单键定时长按/短点按：hold_key KEY MS（例如 hold_key right 600 持续右移、hold_key up 40 保证 60FPS 游戏起跳）\n"
@@ -2681,6 +2790,31 @@ class QwenDirectLiveAgent:
             if rule_tpl:
                 prompt += rule_tpl.format(next_rule=next_rule)
         return prompt
+
+    def _hollow_reply_violation(
+        self,
+        reply_text: str,
+        *,
+        user_goal: str,
+        turn_acted: bool,
+        readonly: bool,
+    ) -> str | None:
+        """Detect 0-action hollow `done` / plain-prose replies that promise work or fabricate desktop actions."""
+        text = (reply_text or "").strip()
+        if not text:
+            return None
+        if looks_like_hollow_promise_done(text):
+            return "promise"
+        if not readonly and not turn_acted and getattr(self.s, "mode", None) in ("drive", "background"):
+            if looks_like_done_refusal_or_blocker(text):
+                return None
+            if looks_like_hollow_deliverable_done(text):
+                return "deliverable"
+            if looks_like_hollow_action_done(text):
+                return "action_claim"
+            if user_goal and has_desktop_action_intent(user_goal) and looks_like_bare_completion_claim(text):
+                return "unexecuted_intent"
+        return None
 
     def _can_quit_self(self) -> bool:
         return can_quit_self(self.s)
@@ -3286,6 +3420,10 @@ class QwenDirectLiveAgent:
             raise
         if self.flywheel is not None:
             self.flywheel.start()
+        if self.native_vad is not None:
+            preload_fn = getattr(self.native_vad, "preload_busy_probe", None)
+            if callable(preload_fn):
+                preload_fn()
         self._emit_diag_trace(
             ev="session_start",
             mode=self.s.mode,
@@ -3524,6 +3662,9 @@ class QwenDirectLiveAgent:
                         cmds=self.stats["commands_dispatched"],
                         roi_blk=self.stats["roi_blocks"],
                         barge=self.stats["barge_ins"],
+                        barge_abs=int(self.stats.get("barge_absorbed", 0)),
+                        barge_abt=int(self.stats.get("barge_aborts", 0)),
+                        barge_coa=int(self.stats.get("barge_coalesced", 0)),
                         ws_roll=self.stats["ws_rollovers"] + int(getattr(self.adapter, "_ws_clean_resets", 0) or 0),
                     )
                 if self.flywheel is not None:
@@ -3550,6 +3691,8 @@ class QwenDirectLiveAgent:
             out.append("tile_grid")
         if any(c.startswith("ax.") for c in raw_caps):
             out.append("ax")
+        if "input.timed_keys.v1" in raw_caps:
+            out.append("timed_keys")
         return out or ["none"]
 
     def _emit_diag_trace(self, **fields: Any) -> None:
@@ -4862,6 +5005,7 @@ class QwenDirectLiveAgent:
                     planned.target_norm[1],
                     mode="pre_click",
                     mean_diff_threshold=self.roi_threshold,
+                    ambient_tiles=self.pixel_diff.active_ambient_coords(self.s.clock.now()),
                 )
                 if roi.mutated:
                     self.stats["roi_blocks"] += 1
@@ -6325,10 +6469,22 @@ class QwenDirectLiveAgent:
             owned_ws_ids.add(id(native_vad_turn.session_ws))
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
+        turn_dispatched_action = False
         speech_label_active = False
+        speech_label_draws = 0
         zero_action_plain_reply = False
+        hollow_unexecuted_done = False
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
+
+        def turn_has_acted() -> bool:
+            # Keep temporary labels in drawing telemetry, even after a clear,
+            # without treating them as evidence for a desktop completion claim.
+            return (
+                turn_dispatched_action
+                or self.stats["commands_dispatched"] > dispatched_at_turn_start
+                or self.stats["draws_emitted"] > draws_at_turn_start + speech_label_draws
+            )
 
         async def answer(text: str) -> None:
             # Keep the unverified-typing prefix whenever typing lacked both AX
@@ -6619,6 +6775,29 @@ class QwenDirectLiveAgent:
                 and not self.s.stopping
                 and self._turn_block_reason(turn_authority) != "cancelled"
             )
+
+        async def _reject_frame_held(*, clear_ink: bool) -> None:
+            saved_ckpt = (
+                (action_steps > 0 or index > 0)
+                and self._has_resumable_goal()
+                and not self._cancel_event.is_set()
+                and not self._closed
+                and not self._memory_revoked
+            )
+            saved_active = ""
+            saved_pinned = ""
+            if saved_ckpt:
+                self._checkpoint_paused = True
+                self.context._queue_checkpoint(generation=_turn_write_gen())
+                if isinstance(self.adapter, QwenRealtimeAdapter):
+                    saved_active = self.adapter._active_voice_goal
+                    saved_pinned = self.adapter._pinned_voice_transcript
+            await self._reject_blocked("frame_held", clear_ink=clear_ink, text_input=text_input)
+            if saved_ckpt and isinstance(self.adapter, QwenRealtimeAdapter):
+                if saved_active and not self.adapter._active_voice_goal:
+                    self.adapter._active_voice_goal = saved_active
+                if saved_pinned and not self.adapter._pinned_voice_transcript:
+                    self.adapter._pinned_voice_transcript = saved_pinned
 
         def _should_retire_for_discard(native_turn: Any = None) -> bool:
             if getattr(self.adapter, "arch", "") != "realtime_ws" or not hasattr(self.adapter, "retire_socket"):
@@ -7083,7 +7262,7 @@ class QwenDirectLiveAgent:
                             reason = "frame_held"
                             outcome = "error"
                             turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            await _reject_frame_held(clear_ink=index > 0)
                         break
                     raw_frame = step_native_turn.raw_frame
                 elif (
@@ -7123,7 +7302,10 @@ class QwenDirectLiveAgent:
                         rcpt=[reason],
                         err=reason,
                     )
-                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                    if reason == "frame_held":
+                        await _reject_frame_held(clear_ink=index > 0)
+                    else:
+                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
                 audio_only_confirm_step = (
@@ -7271,13 +7453,7 @@ class QwenDirectLiveAgent:
                     step_t0 = time.monotonic()
                     step_session_t = self.s.clock.now()
                     frame_ts = step_t0
-                    # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
-                    step_inspect_src = (
-                        "other"
-                        if next_inspect_src
-                        in ("watchdog", "pre_click_roi", "roi_coord_echo", "sticky_roi", "done_hires_verify")
-                        else next_inspect_src
-                    )
+                    step_inspect_src = next_inspect_src
                     # The socket may have retired while waiting for the snapshot.
                     if next_tier == "inspect" and step_roi_request is not None and not self._has_crop_context():
                         step_roi_request = None
@@ -7331,7 +7507,7 @@ class QwenDirectLiveAgent:
                             reason = "frame_held"
                             outcome = "error"
                             turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            await _reject_frame_held(clear_ink=index > 0)
                         break
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
                     if (
@@ -7374,10 +7550,17 @@ class QwenDirectLiveAgent:
                                 if reason != "cancelled":
                                     outcome = "error"
                                     turn_err = reason
-                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    if reason == "frame_held":
+                                        await _reject_frame_held(clear_ink=index > 0)
+                                    else:
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                         scaled = replace(scaled, crop_region=client_crop_region)
-                        step_requested_region = _freeze_crop_region(client_crop_region)
+                        if step_requested_region is None or any(
+                            abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 5.0
+                            for i in range(4)
+                        ):
+                            step_requested_region = _freeze_crop_region(client_crop_region)
                     else:
                         if step_roi_request is None and marker is None:
                             scaled = passthrough_jpeg(
@@ -7421,7 +7604,10 @@ class QwenDirectLiveAgent:
                                 if reason != "cancelled":
                                     outcome = "error"
                                     turn_err = reason
-                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    if reason == "frame_held":
+                                        await _reject_frame_held(clear_ink=index > 0)
+                                    else:
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                     active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
                     if (
@@ -7448,7 +7634,7 @@ class QwenDirectLiveAgent:
                             reason = "frame_held"
                             outcome = "error"
                             turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            await _reject_frame_held(clear_ink=index > 0)
                         break
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
@@ -7462,7 +7648,7 @@ class QwenDirectLiveAgent:
                         and (step_roi_request.focus is not None or step_roi_request.window_snap)
                     )
                     if step_crop_region is not None:
-                        last_roi_region = _freeze_crop_region(step_crop_region)
+                        last_roi_region = step_requested_region or _freeze_crop_region(step_crop_region)
                     if scaled.tier == "inspect" or step_crop_active:
                         needs_hires_done_verify = False
                     step_crop_src_dim = (
@@ -7883,6 +8069,7 @@ class QwenDirectLiveAgent:
 
                 ink_foreground = self._ink_foreground()
                 deferred_label_id: int | None = None
+                draws_before_label = self.stats["draws_emitted"]
 
                 async def consume(
                     events,
@@ -7917,7 +8104,7 @@ class QwenDirectLiveAgent:
                     _is_realtime_ws=is_realtime_ws,
                     ink_foreground=ink_foreground,
                 ):
-                    nonlocal speech_label_active, deferred_label_id
+                    nonlocal speech_label_active, speech_label_draws, deferred_label_id, draws_before_label
                     nonlocal \
                         control, \
                         blocked_reason, \
@@ -7942,11 +8129,12 @@ class QwenDirectLiveAgent:
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
+                    nonlocal hollow_unexecuted_done, zero_action_plain_reply, turn_dispatched_action
                     nonlocal calc_func_type_guard_retries
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
-                    nonlocal sticky_roi_no_change_streak
+                    nonlocal sticky_roi_steps, sticky_roi_no_change_streak
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
@@ -7972,6 +8160,9 @@ class QwenDirectLiveAgent:
                         if ev.kind == "ready" and ev.command is not None and step_clock_marks["ready"] is None:
                             step_clock_marks["ready"] = time.monotonic()
                         speech_ink = self.holding_input() and _speech_overlay_event(ev)
+                        if ev.kind == "begin" and ev.verb == "draw_label":
+                            # Speech can begin after this same line was previewed.
+                            draws_before_label = self.stats["draws_emitted"]
                         if speech_ink and ev.verb == "draw_label":
                             deferred_label_id = ev.action_id
                         # A filler verdict can arrive between two fragments. Keep
@@ -8071,6 +8262,7 @@ class QwenDirectLiveAgent:
                                 defer_label=defer_label,
                             )
                             continue
+                        temporary_ink = defer_label or (ev.verb == "clear" and (speech_ink or speech_label_active))
                         if defer_label:
                             latest = self.s.ring.newest() or self._latest_frame
                             if (
@@ -8557,27 +8749,72 @@ class QwenDirectLiveAgent:
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             elif (
                                 cmd.verb in ("done", "answer")
-                                and hollow_done_retries < 1
                                 and not self.bypass_gate
-                                and step_has_verify_budget
                                 and (
-                                    looks_like_hollow_promise_done(str(cmd.args.get("text", "")))
+                                    hollow_violation := self._hollow_reply_violation(
+                                        str(cmd.args.get("text", "")),
+                                        user_goal=(
+                                            (user_note or "").strip()
+                                            if text_input
+                                            else (
+                                                (
+                                                    (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                                    if native_vad_turn is not None
+                                                    else ""
+                                                )
+                                                or (local_transcript or "")
+                                            ).strip()
+                                        ),
+                                        turn_acted=turn_has_acted(),
+                                        readonly=readonly_intent,
+                                    )
+                                )
+                                is not None
+                                and (
+                                    (hollow_done_retries < 1 and step_has_verify_budget)
                                     or (
-                                        not readonly_intent
-                                        and self.stats["commands_dispatched"] == dispatched_at_turn_start
-                                        and self.stats["draws_emitted"] == draws_at_turn_start
-                                        and looks_like_hollow_deliverable_done(str(cmd.args.get("text", "")))
+                                        hollow_violation in ("action_claim", "unexecuted_intent", "promise")
+                                        and not turn_has_acted()
+                                        and not readonly_intent
                                     )
                                 )
                             ):
-                                hollow_done_retries += 1
-                                input_hint = (
-                                    "[提醒：done 是终止指令，输出后任务会立刻停止、不会自动执行任何后续操作！"
-                                    "若需要操作桌面或搜索资料，请立刻输出第一步操作指令（如 open 浏览器 / open 应用名 / click）；"
-                                    "若可直接回答或制定行程/方案，请在 done 后直接写出完整详实的多行 Markdown 正文，"
-                                    "严禁说「好的马上为您处理/请稍等」或未给内容就谎称「已为您制定好/已完成」。]"
-                                )
-                                rcpt, control = "hollow_done_retry", "observe"
+                                nt_cur = step_native_ws_box[0]
+                                if (
+                                    nt_cur is not None
+                                    and nt_cur.output_ids
+                                    and isinstance(self.adapter, QwenRealtimeAdapter)
+                                ):
+                                    with suppress(Exception):
+                                        await self.adapter.discard_native_output(set(nt_cur.output_ids))
+                                if hollow_done_retries < 1 and step_has_verify_budget:
+                                    hollow_done_retries += 1
+                                    if hollow_violation in ("action_claim", "unexecuted_intent"):
+                                        input_hint = (
+                                            "[提醒：done 是终止指令，且本轮实际已执行动作数为 0（cmds=0）！"
+                                            "严禁谎称已经打开、点击、切换、缩放或完成桌面操作。"
+                                            "请立即输出第一步真实操作指令（如 open 应用名 / click / key / scroll）开始执行；"
+                                            "若当前确实无法自动执行或找不到目标，请在 done 中如实说明无法执行的原因与阻塞点。]"
+                                        )
+                                    else:
+                                        input_hint = (
+                                            "[提醒：done 是终止指令，输出后任务会立刻停止、不会自动执行任何后续操作！"
+                                            "若需要操作桌面或搜索资料，请立刻输出第一步操作指令（如 open 浏览器 / open 应用名 / click）；"
+                                            "若可直接回答或制定行程/方案，请在 done 后直接写出完整详实的多行 Markdown 正文，"
+                                            "严禁说「好的马上为您处理/请稍等」或未给内容就谎称「已为您制定好/已完成」。]"
+                                        )
+                                    rcpt, control = "hollow_done_retry", "observe"
+                                else:
+                                    hollow_unexecuted_done = True
+                                    zero_action_plain_reply = True
+                                    if native_vad_turn is not None:
+                                        native_vad_turn.reply_emitted = True
+                                    await self._emit_reply(
+                                        "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
+                                        text_input=text_input,
+                                    )
+                                    replied_this_step = True
+                                    rcpt, control = "hollow_done_retry", "incomplete"
                             elif (
                                 cmd.verb == "type"
                                 and pre_click_type_retries < 2
@@ -9023,6 +9260,8 @@ class QwenDirectLiveAgent:
                                     ),
                                     prior_recipient_selected=turn_recipient_selected,
                                 )
+                                if defer_label:
+                                    speech_label_draws += self.stats["draws_emitted"] - draws_before_label
                                 if cmd.verb == "clear" and rcpt == "ok":
                                     speech_label_active = False
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
@@ -9108,7 +9347,17 @@ class QwenDirectLiveAgent:
                                 '或改用 type 直接输入符号/文字（如 type "+"）。'
                             )
                         elif control == "observe" and rcpt == "dispatched_no_visual_change":
-                            input_hint = _CHECK_TYPING if cmd.verb == "type" else _no_visual_change_hint(cmd)
+                            input_hint = (
+                                _CHECK_TYPING
+                                if cmd.verb == "type"
+                                else _no_visual_change_hint(
+                                    cmd,
+                                    timed_keys_enabled=(
+                                        getattr(self.s, "mode", None) == "drive"
+                                        and "input.timed_keys.v1" in getattr(self.s, "capabilities", ())
+                                    ),
+                                )
+                            )
                             if cmd.verb == "type":
                                 unverified_typing = True
                             elif (
@@ -9118,6 +9367,12 @@ class QwenDirectLiveAgent:
                                 and self._can_native_roi()
                             ):
                                 click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                is_generic_slice_roi = bool(
+                                    step_crop_region is not None
+                                    and step_crop_region[2] >= 450.0
+                                    and step_crop_region[3] >= 450.0
+                                    and len(viewport_stack) <= 1
+                                )
                                 if not step_crop_active:
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
@@ -9131,6 +9386,21 @@ class QwenDirectLiveAgent:
                                         funnel_level=1,
                                     )
                                     input_hint = _ROI_AUTO_FOCUS_HINT
+                                elif is_generic_slice_roi and sticky_roi_no_change_streak >= 1:
+                                    viewport_stack.clear()
+                                    roi_origin_global_point = None
+                                    roi_origin_global_points = ()
+                                    roi_echo_retries = 0
+                                    last_roi_region = None
+                                    sticky_roi_steps = 0
+                                    sticky_roi_no_change_streak = 0
+                                    next_tier = "inspect"
+                                    next_inspect_src = "other"
+                                    next_inspect_roi = None
+                                    input_hint = (
+                                        "[已退出局部裁剪并切回全屏高清视图：当前局部视图连续操作未见画面变化，"
+                                        "目标控件或牌面可能不在本框内或位置已变。请对照完整整屏高清画面重新看牌/定位后再操作。]"
+                                    )
                                 elif (
                                     step_crop_region is not None
                                     and len(viewport_stack) < 2
@@ -9143,7 +9413,9 @@ class QwenDirectLiveAgent:
                                     if drill_region[2] < math.floor(step_crop_region[2]) or drill_region[
                                         3
                                     ] < math.floor(step_crop_region[3]):
-                                        viewport_stack.append(_freeze_crop_region(step_crop_region))
+                                        viewport_stack.append(
+                                            step_requested_region or _freeze_crop_region(step_crop_region)
+                                        )
                                         next_tier = "inspect"
                                         next_inspect_src = "click_loop"
                                         roi_origin_global_point = None
@@ -9239,12 +9511,18 @@ class QwenDirectLiveAgent:
                             "waited",
                         ):
                             consecutive_stale_click_vetoes = 0
-                        if rcpt in (
-                            "ok",
-                            "dispatched_check_new_frame",
-                            "dispatched_no_visual_change",
-                            "field_value_verified",
-                            "clipboard_copied",
+                        if (
+                            rcpt
+                            in (
+                                "ok",
+                                "dispatched_check_new_frame",
+                                "dispatched_no_visual_change",
+                                "field_value_verified",
+                                "clipboard_copied",
+                                "held",
+                                "released",
+                            )
+                            or rcpt.startswith("combo_dispatched")
                         ):
                             action_pixel_changed = bool(
                                 self._last_action_pixel_changed
@@ -9252,14 +9530,13 @@ class QwenDirectLiveAgent:
                             )
                             if action_pixel_changed:
                                 step_pixel_changed = True
+                            if cmd.verb not in _SPEECH_SAFE_VERBS and not temporary_ink:
+                                turn_dispatched_action = True
                             self.context.remember_action(cmd.raw, rcpt)
-                            if cmd.verb in ("open", "type", "key", "ui", "copy"):
-                                safe_act = sanitize_action_for_memory(
-                                    sanitize_memory_text(cmd.raw, redact_type_lines=sensitive_intent)
-                                )
-                                if safe_act:
-                                    ev_state = evidence_from_receipt(ok=True, receipt=rcpt)
-                                    turn_action_summaries.append(f"{safe_act} [{ev_state.label_zh()}]")
+                            safe_act = _summarize_action_for_turn_memory(cmd, sensitive_intent=sensitive_intent)
+                            if safe_act:
+                                ev_state = evidence_from_receipt(ok=True, receipt=rcpt)
+                                turn_action_summaries.append(f"{safe_act} [{ev_state.label_zh()}]")
                             if cmd.verb in _MUTATING_HIRES_VERIFY_VERBS:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
@@ -9483,7 +9760,7 @@ class QwenDirectLiveAgent:
                         if _can_notify_frame_held():
                             outcome = "error"
                             turn_err = "frame_held"
-                            await self._reject_blocked("frame_held", clear_ink=_index > 0, text_input=_text_input)
+                            await _reject_frame_held(clear_ink=_index > 0)
                         _record_step_timing()
 
                     if _step_frame_discarded():
@@ -9939,7 +10216,10 @@ class QwenDirectLiveAgent:
                         if notify_blocked:
                             outcome = "error"
                             turn_err = blocked_reason
-                            await self._reject_blocked(blocked_reason, clear_ink=True, text_input=text_input)
+                            if blocked_reason == "frame_held":
+                                await _reject_frame_held(clear_ink=True)
+                            else:
+                                await self._reject_blocked(blocked_reason, clear_ink=True, text_input=text_input)
                         self._emit_diag_trace(
                             turn=self.stats["turns"],
                             step=turn_rec.step_id,
@@ -10001,7 +10281,7 @@ class QwenDirectLiveAgent:
                         if notify_held:
                             outcome = "error"
                             turn_err = "frame_held"
-                            await self._reject_blocked("frame_held", clear_ink=True, text_input=text_input)
+                            await _reject_frame_held(clear_ink=True)
                         self._emit_diag_trace(
                             turn=self.stats["turns"],
                             step=turn_rec.step_id,
@@ -10159,7 +10439,7 @@ class QwenDirectLiveAgent:
                         executed.append("blocked_readonly")
                     await self._emit_reply("当前请求仅做说明或标注，未执行键鼠操作。", text_input=text_input)
                     blocked_by = None
-                terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
+                terminal = control in ("done", "asked", "cancelled", "failed", "blocked", "incomplete")
 
                 tel = self.adapter.last_telemetry
                 if self.replay:
@@ -10292,19 +10572,92 @@ class QwenDirectLiveAgent:
                 raw_text = "".join(raw_chunks)
                 if not executed and not tel.error and not tel.cancelled and not self._cancel_event.is_set():
                     reply = plain_reply(raw_text)
-                    turn_acted = (
-                        self.stats["commands_dispatched"] > dispatched_at_turn_start
-                        or self.stats["draws_emitted"] > draws_at_turn_start
-                    )
+                    turn_acted = turn_has_acted()
                     if reply:
-                        await answer(reply)
-                        executed.append("answer")
-                        if self.s.mode in ("drive", "background") and not readonly_intent and not turn_acted:
-                            control = "incomplete"
+                        plain_goal = (
+                            (user_note or "").strip()
+                            if text_input
+                            else (
+                                (
+                                    (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                    if native_vad_turn is not None
+                                    else ""
+                                )
+                                or (local_transcript or "")
+                            ).strip()
+                        )
+                        plain_violation = (
+                            None
+                            if self.bypass_gate
+                            else self._hollow_reply_violation(
+                                reply,
+                                user_goal=plain_goal,
+                                turn_acted=turn_acted,
+                                readonly=readonly_intent,
+                            )
+                        )
+                        plain_has_verify_budget = self.max_steps <= 0 or (
+                            action_steps + 1 < self.max_steps
+                            and index + 1 < self.max_steps + self.max_observe_steps
+                        )
+                        if plain_violation is not None and hollow_done_retries < 1 and plain_has_verify_budget:
+                            hollow_done_retries += 1
+                            if (
+                                step_native_turn is not None
+                                and step_native_turn.output_ids
+                                and isinstance(self.adapter, QwenRealtimeAdapter)
+                            ):
+                                with suppress(Exception):
+                                    await self.adapter.discard_native_output(set(step_native_turn.output_ids))
+                            if plain_violation in ("action_claim", "unexecuted_intent"):
+                                input_hint = (
+                                    "[提醒：done 是终止指令，且本轮实际已执行动作数为 0（cmds=0）！"
+                                    "严禁谎称已经打开、点击、切换、缩放或完成桌面操作。"
+                                    "请立即输出第一步真实操作指令（如 open 应用名 / click / key / scroll）开始执行；"
+                                    "若当前确实无法自动执行或找不到目标，请在 done 中如实说明无法执行的原因与阻塞点。]"
+                                )
+                            else:
+                                input_hint = (
+                                    "[提醒：done 是终止指令，输出后任务会立刻停止、不会自动执行任何后续操作！"
+                                    "若需要操作桌面或搜索资料，请立刻输出第一步操作指令（如 open 浏览器 / open 应用名 / click）；"
+                                    "若可直接回答或制定行程/方案，请在 done 后直接写出完整详实的多行 Markdown 正文，"
+                                    "严禁说「好的马上为您处理/请稍等」或未给内容就谎称「已为您制定好/已完成」。]"
+                                )
+                            executed.append("hollow_done_retry")
+                            control = "observe"
+                            terminal = False
+                        elif (
+                            plain_violation in ("action_claim", "unexecuted_intent", "promise")
+                            and not turn_acted
+                            and not readonly_intent
+                        ):
+                            hollow_unexecuted_done = True
                             zero_action_plain_reply = True
+                            if (
+                                step_native_turn is not None
+                                and step_native_turn.output_ids
+                                and isinstance(self.adapter, QwenRealtimeAdapter)
+                            ):
+                                with suppress(Exception):
+                                    await self.adapter.discard_native_output(set(step_native_turn.output_ids))
+                            if native_vad_turn is not None:
+                                native_vad_turn.reply_emitted = True
+                            await self._emit_reply(
+                                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
+                                text_input=text_input,
+                            )
+                            executed.append("hollow_done_retry")
+                            control = "incomplete"
+                            terminal = True
                         else:
-                            control = "done"
-                        terminal = True
+                            await answer(reply)
+                            executed.append("answer")
+                            if self.s.mode in ("drive", "background") and not readonly_intent and not turn_acted:
+                                control = "incomplete"
+                                zero_action_plain_reply = True
+                            else:
+                                control = "done"
+                            terminal = True
                     elif (
                         audio_only_confirm_step
                         and initial_self_quit_confirm is not None
@@ -10532,6 +10885,15 @@ class QwenDirectLiveAgent:
                     next_inspect_roi = None
                 if step_crop_active and control in ("continue", "observe") and next_tier != "inspect":
                     has_saved_parent = len(viewport_stack) >= 2 and viewport_stack[-1] is not None
+                    is_generic_slice_roi = bool(
+                        step_crop_region is not None
+                        and step_crop_region[2] >= 450.0
+                        and step_crop_region[3] >= 450.0
+                        and len(viewport_stack) <= 1
+                    )
+                    max_sticky_steps = (
+                        _MAX_GENERIC_SLICE_STICKY_STEPS if is_generic_slice_roi else _MAX_STICKY_ROI_STEPS
+                    )
                     if step_hard_reset:
                         viewport_stack.clear()
                         sticky_roi_steps = 0
@@ -10545,13 +10907,11 @@ class QwenDirectLiveAgent:
                         and self._can_native_roi()
                         and last_action is not None
                         and last_action.verb in _STICKY_ROI_VERBS
-                        and sticky_roi_steps < _MAX_STICKY_ROI_STEPS
+                        and sticky_roi_steps < max_sticky_steps
                         and sticky_roi_no_change_streak < _MAX_STICKY_ROI_NO_CHANGE_STREAK
                     ):
-                        retry_reg = (
-                            _freeze_crop_region(step_crop_region)
-                            if step_crop_region is not None
-                            else step_requested_region
+                        retry_reg = step_requested_region or (
+                            _freeze_crop_region(step_crop_region) if step_crop_region is not None else None
                         )
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
@@ -10580,7 +10940,7 @@ class QwenDirectLiveAgent:
                         and self._can_native_roi()
                         and last_action is not None
                         and last_action.verb in _STICKY_ROI_VERBS
-                        and sticky_roi_steps < _MAX_STICKY_ROI_STEPS
+                        and sticky_roi_steps < max_sticky_steps
                         and (sticky_roi_no_change_streak + (1 if step_no_visual_change else 0))
                         <= _MAX_STICKY_ROI_NO_CHANGE_STREAK
                     ):
@@ -10602,7 +10962,7 @@ class QwenDirectLiveAgent:
                             )
                         else:
                             next_inspect_roi = _InspectROIRequest(
-                                exact_region=_freeze_crop_region(step_crop_region),
+                                exact_region=step_requested_region or _freeze_crop_region(step_crop_region),
                                 sticky=True,
                                 funnel_level=max(1, len(viewport_stack)),
                                 window_snap=step_l1_window_snapped,
@@ -10722,7 +11082,11 @@ class QwenDirectLiveAgent:
             goal_status = (
                 "paused"
                 if (is_steering_barge or preserve_takeover_goal)
-                else ("done" if zero_action_plain_reply and status == "incomplete" else status)
+                else (
+                    "done"
+                    if zero_action_plain_reply and not hollow_unexecuted_done and status == "incomplete"
+                    else status
+                )
             )
             if preserve_takeover_goal and not self_quit_emitted:
                 self._takeover_paused = True
@@ -10821,6 +11185,7 @@ class QwenDirectLiveAgent:
                 and not turn_err
                 and status == "done"
                 and not zero_action_plain_reply
+                and not hollow_unexecuted_done
                 and not self._voice_question
                 and self._pending_confirm is None
                 and not sensitive_intent
@@ -10928,6 +11293,34 @@ class QwenDirectLiveAgent:
             if should_restore_self_quit:
                 self._pending_confirm = initial_self_quit_confirm
                 self._checkpoint_paused = True
+            if (
+                not text_input
+                and native_vad_turn is not None
+                and self.native_vad is not None
+                and status == "done"
+                and not turn_err
+                and not self._cancel_event.is_set()
+                and not zero_action_plain_reply
+                and not hollow_unexecuted_done
+                and not getattr(native_vad_turn, "barge_in", False)
+                and not getattr(native_vad_turn, "steering", False)
+                and not getattr(native_vad_turn, "busy_probe_absorbed", False)
+                and not getattr(native_vad_turn, "barge_absorbed_counted", False)
+                and not getattr(native_vad_turn, "audio_only_confirm", False)
+            ):
+                cal_tx = (
+                    getattr(native_vad_turn, "transcript", "")
+                    or getattr(native_vad_turn, "transcript_partial", "")
+                    or local_transcript
+                    or ""
+                ).strip()
+                if not cal_tx or not is_filler_transcript(cal_tx):
+                    med_fn = getattr(self.native_vad, "_candidate_median_rms", None)
+                    rec_fn = getattr(self.native_vad, "_record_owner_speech_rms", None)
+                    if callable(med_fn) and callable(rec_fn):
+                        cand_rms = med_fn(native_vad_turn)
+                        if cand_rms > 0.0:
+                            rec_fn(cand_rms)
             self._clear_in_flight_self_quit()
             self._trace("turn_end", status=status)
             turn_end_fields: dict[str, Any] = {
@@ -10946,6 +11339,8 @@ class QwenDirectLiveAgent:
                 "verbs": turn_verbs or ["none"],
                 "dur_ms": round((time.monotonic() - turn_t0) * 1000),
             }
+            if status == "cancelled":
+                turn_end_fields["cancel_why"] = _normalize_cancel_why(self._interrupt_reason, turn_err)
             if turn_err:
                 turn_end_fields["err"] = turn_err
             self._emit_diag_trace(**turn_end_fields)
@@ -12133,6 +12528,7 @@ class QwenDirectLiveAgent:
                     y,
                     mode="pre_click",
                     mean_diff_threshold=self.roi_threshold,
+                    ambient_tiles=self.pixel_diff.active_ambient_coords(self.s.clock.now()),
                 )
                 target = self._roi_reobserved_target
                 reobserve_tol_px = 32.0

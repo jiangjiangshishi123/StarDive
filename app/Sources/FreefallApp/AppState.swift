@@ -745,14 +745,8 @@ final class AppState: ObservableObject {
         answerIsProblem && problemPane == .privacy && answer == ScreenCapturer.needsAccessibility
     }
 
-    static func isAccessibilityHoldOverlayLabel(_ text: String) -> Bool {
-        let candidates: Set<String> = [
-            CompanionNotice.fit(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short),
-            CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText),
-            CompanionNotice.fit("辅助功能不可用，已暂停共享"),
-            CompanionNotice.fit("Sharing needs Accessibility access."),
-        ]
-        return candidates.contains(text)
+    static func isScreenHoldOverlayLabel(_ text: String) -> Bool {
+        SecureFieldMask.Hold.isScreenHoldOverlayLabel(text)
     }
 
     static func isCaptureIssueOverlayLabel(_ text: String, issue: String) -> Bool {
@@ -3018,7 +3012,7 @@ final class AppState: ObservableObject {
                 }
                 let model = self.overlay.model
                 if model.state == .error, model.confirm == nil,
-                   Self.isAccessibilityHoldOverlayLabel(model.labelText) {
+                   Self.isScreenHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
                 if self.arkFrameReady, let issue = self.arkCaptureIssue, !self.screenCaptureRefused {

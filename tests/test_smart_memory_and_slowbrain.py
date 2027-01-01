@@ -456,7 +456,7 @@ def test_voice_followup_preserves_spoken_goal_across_multistep_roi_inspect(tmp_p
         adapter = _ScriptedFastAdapter(
             [
                 ("wait 10\n", "继续给他发我们在修改了"),
-                ("done 已继续发送给李若涵\n", ""),
+                ("done 收到继续发给李若涵的内容\n", ""),
             ]
         )
         agent = QwenDirectLiveAgent(s, adapter=adapter)
@@ -482,7 +482,7 @@ def test_voice_followup_preserves_spoken_goal_across_multistep_roi_inspect(tmp_p
         assert len(adapter.calls) == 2
         assert "[当前用户语音指令：继续给他发我们在修改了]" in adapter.calls[1]["user_text"]
         assert "给李若涵发消息，今天架构不对" in adapter.calls[0]["dialogue_block"]
-        assert ws.replies() == ["已继续发送给李若涵"]
+        assert ws.replies() == ["收到继续发给李若涵的内容"]
 
     asyncio.run(run())
 

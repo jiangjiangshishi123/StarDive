@@ -31,8 +31,8 @@ class InkClient(Client):
         await super().send(raw)
 
 
-async def open_mic(agent, mic, peer):
-    await mic.say("看一下")
+async def open_mic(agent, mic, peer, request="看一下"):
+    await mic.say(request)
     await peer.started.wait()
     await mic.feed(20)
     assert agent.holding_input()
@@ -60,6 +60,52 @@ def test_open_mic_delivers_exact_ink_messages(monkeypatch, platform, mode, lines
             assert client.ink == expected
             assert client.answers == ["好"]
             assert not client.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "lines, retry, expected_shapes, start_during_label",
+    [
+        ([_LABEL], "done ", ["text"], False),
+        ([_CLEAR], "answer ", ["clear"], False),
+        (_INK["lines"], "", ["text", "clear"], False),
+        (['里"', _CLEAR], "done ", ["text", "text", "clear"], True),
+    ],
+)
+def test_speech_ink_cannot_substantiate_a_desktop_action(
+    monkeypatch, lines, retry, expected_shapes, start_during_label
+):
+    async def run():
+        request = "帮我点击右下角图标"
+        claim = "已经帮你点击右下角图标了。"
+        peer = PausedReply("\n".join([*lines, f"done {claim}", ""]), f"{retry}{claim}\n")
+        if start_during_label:
+            peer._turns[0].extra = [{"type": "response.text.delta", "delta": 'draw_label 100 200 "这'}]
+        async with live(monkeypatch, [peer], client=InkClient()) as (agent, client, mic, _):
+            if start_during_label:
+                handle = agent._handle_stream_event
+
+                async def speak_after_preview(ev, *args, **kwargs):
+                    await handle(ev, *args, **kwargs)
+                    if ev.kind == "delta" and not agent.holding_input():
+                        assert client.ink[0]["params"]["text"] == "这"
+                        await mic.feed(20)
+
+                monkeypatch.setattr(agent, "_handle_stream_event", speak_after_preview)
+                await mic.say(request)
+                await peer.started.wait()
+                peer.send_delta.set()
+            else:
+                await open_mic(agent, mic, peer, request)
+            async with asyncio.timeout(1):
+                await asyncio.shield(agent.turn)
+            assert agent.holding_input() and not client.commands
+            assert [item["shape"] for item in client.ink] == expected_shapes
+            assert agent.stats["draws_emitted"] == expected_shapes.count("text")
+            assert peer._turn == 2
+            assert client.answers == ["本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。"]
+            assert not agent.context._dialogue_history
 
     asyncio.run(run())
 
