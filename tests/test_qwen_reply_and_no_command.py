@@ -369,3 +369,292 @@ def test_readonly_and_post_action_plain_reply_still_completes_as_done(monkeypatc
             await a_act.close()
 
     asyncio.run(run())
+
+
+def test_zero_action_hollow_done_and_plain_reply_guard_retries_blocks_hallucination_and_protects_dialogue_memory(
+    monkeypatch, capsys
+):
+    """0-action hollow `done` / `plain_reply` claims retry once (with native output discard),
+    block stubborn fabrications without polluting dialogue memory, allow honest refusals,
+    and record pointer/combo actions in multi-turn action summaries."""
+
+    async def run():
+        # 1. 0-action hollow action-claim `done` retries once -> recovers with real click + records action summary.
+        ws_rec = _RecordingWS()
+        s_rec = _new_session(monkeypatch, ws_rec, mode="drive")
+        ad_rec = _OfflineRealtimeAdapter(
+            [
+                ("done 已为您打开浏览器并切到3D卫星视图，然后放大了三下。\n", ""),
+                ("click 500 500\n", ""),
+                ("done 已切换到3D卫星视图。\n", ""),
+            ]
+        )
+        ag_rec = s_rec.live = QwenDirectLiveAgent(s_rec, adapter=ad_rec, max_steps=6)
+        ag_rec.duplex = None
+        try:
+            await ag_rec._run_utterance(None, "去日本富士山，切3D卫星视图并放大三下", text_input=True)
+            assert len(ad_rec.calls) == 3
+            assert "cmds=0" in ad_rec.calls[1]
+            assert ag_rec.stats["commands_dispatched"] == 1
+            assert ws_rec.agent_replies() == ["已切换到3D卫星视图。"]
+            hist = list(ag_rec.context._dialogue_history)
+            assert len(hist) == 1
+            assert any("点击界面" in act for act in hist[0].actions)
+            assert all(not act.startswith("click ") for act in hist[0].actions)
+        finally:
+            await ag_rec.close()
+
+        # 2. Stubborn 0-action `done` fabrication on retry -> honest fallback, incomplete goal, ZERO dialogue memory.
+        ws_blk = _RecordingWS()
+        s_blk = _new_session(monkeypatch, ws_blk, mode="drive")
+        ad_blk = _OfflineRealtimeAdapter(
+            [
+                ("done 已为您打开浏览器并切到3D卫星视图。\n", ""),
+                ("done 已经切到3D卫星视图并放大三下。\n", ""),
+            ]
+        )
+        ag_blk = s_blk.live = QwenDirectLiveAgent(s_blk, adapter=ad_blk, max_steps=6)
+        ag_blk.duplex = None
+        try:
+            await ag_blk._run_utterance(None, "去富士山切3D视图", text_input=True)
+            assert len(ad_blk.calls) == 2
+            assert ag_blk.stats["commands_dispatched"] == 0
+            assert ws_blk.agent_replies() == [
+                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。"
+            ]
+            assert not [t for t in ws_blk.task_updates() if t.get("state") == "done"]
+            assert ag_blk.context.primary_goal is not None
+            assert ag_blk.context.primary_goal.status == "incomplete"
+            assert list(ag_blk.context._dialogue_history) == []
+        finally:
+            await ag_blk.close()
+
+        # 3. Stubborn 0-action `plain_reply` with desktop action intent -> retried then blocked cleanly.
+        ws_pl = _RecordingWS()
+        s_pl = _new_session(monkeypatch, ws_pl, mode="drive")
+        ad_pl = _OfflineRealtimeAdapter(
+            [
+                ("已经帮你点击右下角图标了。", ""),
+                ("好的，点完了。", ""),
+            ]
+        )
+        ag_pl = s_pl.live = QwenDirectLiveAgent(s_pl, adapter=ad_pl, max_steps=6)
+        ag_pl.duplex = None
+        try:
+            await ag_pl._run_utterance(None, "帮我点击右下角图标", text_input=True)
+            assert len(ad_pl.calls) == 2
+            assert "cmds=0" in ad_pl.calls[1]
+            assert ws_pl.agent_replies() == [
+                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。"
+            ]
+            assert list(ag_pl.context._dialogue_history) == []
+        finally:
+            await ag_pl.close()
+
+        # 4. Honest refusal / blocker on 0-action `done` passes immediately without retry.
+        ws_ref = _RecordingWS()
+        s_ref = _new_session(monkeypatch, ws_ref, mode="drive")
+        ad_ref = _OfflineRealtimeAdapter([("done 无法点击目标按钮，请先手动登录。\n", "")])
+        ag_ref = s_ref.live = QwenDirectLiveAgent(s_ref, adapter=ad_ref, max_steps=6)
+        ag_ref.duplex = None
+        try:
+            await ag_ref._run_utterance(None, "帮我点击右下角按钮", text_input=True)
+            assert len(ad_ref.calls) == 1
+            assert ws_ref.agent_replies() == ["无法点击目标按钮，请先手动登录。"]
+        finally:
+            await ag_ref.close()
+
+        # 5. Combo action summary records `combo(N steps)` in multi-turn dialogue history.
+        class _ComboWS(_RecordingWS):
+            def __init__(self) -> None:
+                super().__init__()
+                self._clicks = 0
+
+            async def send(self, raw) -> None:
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                if msg.get("type") == "computer.commands" and self.session is not None:
+                    for item in (msg.get("data") or {}).get("cmds") or []:
+                        self._clicks += 1
+                        now = self.session.clock.now()
+                        self.session.resolve(item["cmd_id"], {"ok": True, "at": now})
+                        if self._clicks >= 3:
+                            prev = self.session.ring.newest()
+                            seq = self.session.ring.seq + 1
+                            self.session.ring.push(
+                                Frame(
+                                    seq=seq,
+                                    t=max(now, prev.t if prev is not None else 0.0) + 0.05,
+                                    jpeg=_jpeg(color=(120, 180, 190)),
+                                    width=1280,
+                                    height=800,
+                                    meta={"display": 1, "scale": 1, "meta_received": True},
+                                )
+                            )
+
+        ws_cmb = _ComboWS()
+        s_cmb = _new_session(monkeypatch, ws_cmb, mode="drive")
+        ad_cmb = _OfflineRealtimeAdapter(
+            [
+                ("combo\nclick 380 860\nclick 460 860\nclick 620 740\nend\n", ""),
+                ("done 已连点三张牌。\n", ""),
+            ]
+        )
+        ag_cmb = s_cmb.live = QwenDirectLiveAgent(s_cmb, adapter=ad_cmb, max_steps=6, enable_roi_guard=False)
+        ag_cmb.duplex = None
+        try:
+            await ag_cmb._run_utterance(None, "点击三张牌", text_input=True)
+            hist_cmb = list(ag_cmb.context._dialogue_history)
+            assert len(hist_cmb) == 1
+            assert any("combo(3 steps)" in act for act in hist_cmb[0].actions), hist_cmb[0].actions
+        finally:
+            await ag_cmb.close()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    assert "rcpt=hollow_done_retry" in err and "outcome=incomplete" in err
+
+
+def test_0995_idle_filler_early_exit_and_controlled_owner_rms_update(monkeypatch):
+    """0.99.5 Group 3 regression:
+    1. Idle filler transcript (`嗯`/`啊`) aborts early without clearing `primary_goal`,
+       without popping UI replies, without ingesting into Agent OS, and without writing
+       DialogueExchange / LTM; restores `Listening`.
+    2. `_owner_speech_rms_p50` update checks `owner_rms_recorded` (no double EMA) and skips
+       downward pull when `owner_rms > 0`, `turn_dispatched_action` is False, and
+       `cand_rms < 0.50 * owner_rms` (0-action far-field anti-poisoning).
+    """
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    class _StubNativeVad:
+        def __init__(self, initial_owner_rms: float = 0.0) -> None:
+            self.active = None
+            self.current = None
+            self.takeover = False
+            self.cleanup: tuple = ()
+            self._owner_speech_rms_p50 = initial_owner_rms
+            self.aborted: list[tuple[NativeVoiceTurn, str, bool]] = []
+            self.recorded_rms: list[float] = []
+
+        async def abort_turn(self, turn: NativeVoiceTurn, reason: str, *, preserve_goal: bool = True) -> None:
+            self.aborted.append((turn, reason, preserve_goal))
+            turn.cancel_event.set()
+            turn.stop_tx()
+
+        def _candidate_median_rms(self, turn: NativeVoiceTurn) -> float:
+            return float(turn.onset_rms)
+
+        def _record_owner_speech_rms(self, rms: float) -> None:
+            self.recorded_rms.append(float(rms))
+            if self._owner_speech_rms_p50 <= 0.0:
+                self._owner_speech_rms_p50 = float(rms)
+            else:
+                self._owner_speech_rms_p50 = 0.85 * self._owner_speech_rms_p50 + 0.15 * float(rms)
+
+        def arm_idle_disconnect(self) -> None:
+            return None
+
+        def reset(self, **_kw) -> None:
+            return None
+
+        def reset_gate(self) -> None:
+            return None
+
+        def reset_candidate(self, _reason: str = "") -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def run():
+        ws = _RecordingWS()
+        s = _new_session(monkeypatch, ws, mode="drive")
+        ad = _OfflineRealtimeAdapter([])
+        ag = s.live = QwenDirectLiveAgent(s, adapter=ad, max_steps=4, db_path=":memory:")
+        nv = _StubNativeVad(initial_owner_rms=2000.0)
+        ag.native_vad = nv  # type: ignore[assignment]
+        ag.duplex = None
+        ag._resolve_slow_brain = lambda: None  # type: ignore[method-assign]
+        try:
+            # Seed an active primary goal so we can prove idle filler never clears it.
+            ag.context.queue_goal("帮我整理周报", "active", source="text")
+            s.ensure_agent_os(cold_store=ag.context.store)
+            events_before = len(s.agent_os_store.list_events(limit=50))
+            dialogue_before = len(ag.context._dialogue_history)
+
+            f1 = s.ring.newest()
+            assert f1 is not None
+            # 1. Idle filler ("嗯") exits early silently, preserves primary_goal, zero Agent OS / dialogue writes.
+            nt_filler = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "1"),
+                onset_ts=1.0,
+                barge_in=False,
+                onset_rms=450.0,
+                transcript="嗯",
+                raw_frame=f1,
+            )
+            nt_filler.delta_queue.put_nowait("done 好的，我在听。\n")
+            nt_filler.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_filler)
+
+            assert len(nv.aborted) == 1
+            assert nv.aborted[0][1] == "filler" and nv.aborted[0][2] is True
+            assert ws.agent_replies() == []
+            assert ag.context.active_primary_goal_text == "帮我整理周报"
+            assert len(s.agent_os_store.list_events(limit=50)) == events_before
+            assert len(ag.context._dialogue_history) == dialogue_before
+            assert nv.recorded_rms == []
+
+            # 2a. Zero-action far-field voice turn (cand_rms=700 < 0.50 * 2000) MUST NOT pull down baseline!
+            nt_far = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "2"),
+                onset_ts=2.0,
+                barge_in=False,
+                onset_rms=700.0,
+                transcript="今天天气怎么样",
+                raw_frame=f1,
+            )
+            nt_far.delta_queue.put_nowait("done 今天天气不错。\n")
+            nt_far.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_far)
+            assert nv.recorded_rms == []
+            assert nt_far.owner_rms_recorded is False
+            assert nv._owner_speech_rms_p50 == 2000.0
+
+            # 2b. Turn already marked `owner_rms_recorded=True` (from native_vad bootstrap) MUST NOT double-update EMA!
+            nt_boot = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "3"),
+                onset_ts=3.0,
+                barge_in=False,
+                onset_rms=1900.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=f1,
+            )
+            nt_boot.owner_rms_recorded = True
+            nt_boot.delta_queue.put_nowait("done 当前显示空白桌面。\n")
+            nt_boot.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_boot)
+            assert nv.recorded_rms == []
+
+            # 2c. Normal near-field turn (`cand_rms >= 0.50 * owner_rms`) updates once & sets `owner_rms_recorded=True`.
+            nt_near = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "4"),
+                onset_ts=4.0,
+                barge_in=False,
+                onset_rms=1800.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=f1,
+            )
+            nt_near.delta_queue.put_nowait("done 屏幕正常显示中。\n")
+            nt_near.delta_queue.put_nowait(None)
+            await ag._run_utterance(bytes(640), native_vad_turn=nt_near)
+            assert nv.recorded_rms == [1800.0]
+            assert nt_near.owner_rms_recorded is True
+        finally:
+            await ag.close()
+
+    asyncio.run(run())

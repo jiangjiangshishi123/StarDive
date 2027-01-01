@@ -1,4 +1,4 @@
-# @contract: docs/design/client-contract.md (§2,§4.1) & protocol/client-contract/error_codes.json,client_state_cases.json,platform_forks_allowlist.json — keep Brain/macOS/Windows symmetric
+# @contract: docs/design/client-contract.md (§2,§3.3,§4.1) & protocol/client-contract/error_codes.json,client_state_cases.json,platform_forks_allowlist.json,platform_params.json — keep Brain/macOS/Windows symmetric
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio
@@ -163,19 +163,21 @@ def target(cmd, frame):
 
 CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
 
-# Windows Drive types one character per SendInput call with a 15 ms pause
-# (keys.rs TYPE_GAP_MS, public #939, #1129): 1,000 characters take about 15 s,
-# inside the 30 s the brain waits for a command. A longer line is refused here
-# before it gets a command id, and the model is told to split it.
+# The line limit applies before Windows Drive folds CRLF into one Return.
 WINDOWS_DRIVE_TYPE_CHARS = 1_000
+
+
+def _paced_type_text(cmd: Command, mode: str, platform: str | None) -> str:
+    """Use the same client plan for admission and receipt timing."""
+    if cmd.verb != "type" or mode != "drive" or resolve_platform(platform) != "windows":
+        return ""
+    return cmd.args.get("text", "")
 
 
 def type_too_long(cmd: Command, mode: str, platform: str | None) -> str | None:
     """The refusal for a Windows Drive `type` line over
     WINDOWS_DRIVE_TYPE_CHARS characters, else None."""
-    if cmd.verb != "type" or mode != "drive" or resolve_platform(platform) != "windows":
-        return None
-    n = len(cmd.args.get("text", ""))
+    n = len(_paced_type_text(cmd, mode, platform))
     if n <= WINDOWS_DRIVE_TYPE_CHARS:
         return None
     return (
@@ -976,6 +978,7 @@ class LiveStep:
     clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
+    pre_press_veto: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
     posted_client_at: float | None = None
@@ -1450,6 +1453,7 @@ class WireSink(Executor):
         state_dict = getattr(s, "state", None) if native_open else None
         raw_pre_bundle = state_dict.get("frontmost_bundle") if isinstance(state_dict, dict) else None
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
+        paced_text = _paced_type_text(cmd, item["mode"], getattr(s, "platform", None))
         ack_timeout = command_ack_timeout_s(
             cmd.verb,
             wait_ms=(
@@ -1457,6 +1461,8 @@ class WireSink(Executor):
                 if cmd.verb == "wait"
                 else (cmd.args.get("total_ms") if cmd.verb == "timed_keys" else None)
             ),
+            # keys.rs pace_typing sends one Unicode scalar per call, with CRLF kept atomic.
+            paced_type_chars=len(paced_text) - paced_text.count("\r\n"),
         )
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if step and step.record_command:
@@ -1509,6 +1515,16 @@ class WireSink(Executor):
                     )
                 ):
                     step.not_executed = True
+                elif (
+                    reply.get("ok") is False
+                    and step.error == "stale_target"
+                    and isinstance(observed_err, dict)
+                    and observed_err.get("via") != "none"
+                    and observed_err.get("pre_press_veto") == "1"
+                    and step.confirm_token is None
+                    and item.get("confirm_token") is None
+                ):
+                    step.pre_press_veto = True
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (frame.seq, typed_table)
             return ExecResult(cmd, error=error, posted_client_t=client_t)

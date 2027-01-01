@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§5.2) & protocol/client-contract/readonly_view_cases.json
 """One muted text question's screen evidence, from selection to delivery."""
 
 from __future__ import annotations
@@ -8,14 +9,14 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypedDict
 
-from ..types import Frame
+from freefall.types import Frame
 
 # Initializing stardive loads the realtime adapter, which imports this module.
 # Keep its runtime helpers local to the methods that use them.
 if TYPE_CHECKING:
-    from ..stardive.context import TurnRecord
-    from ..stardive.vision import ScaledFrame
-    from .qwen_direct import QwenDirectLiveAgent, _TurnAuthority
+    from freefall.stardive.context import TurnRecord
+    from freefall.stardive.vision import ScaledFrame
+    from freefall.live.qwen_direct import QwenDirectLiveAgent, _TurnAuthority
 
 
 class _ReplacementOptions(TypedDict):
@@ -32,7 +33,7 @@ class ViewUnavailable(Exception):
 
 def refers_to_current_screen(text: str) -> bool:
     """Narrow an already read-only request to the visible surface, excluding recall."""
-    from ..stardive.intent import references_history, references_previous_answer
+    from freefall.stardive.intent import references_history, references_previous_answer
 
     return bool(
         re.search(r"屏幕|画面|页面|界面|当前窗口|这个窗口|这页|当前页|\b(?:screen|page|window)\b", text, re.I)
@@ -46,15 +47,25 @@ class ReadonlyView:
     """Never retained by a session, an adapter or a saved turn."""
 
     def __init__(self, agent: QwenDirectLiveAgent, authority: _TurnAuthority):
+        from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+        if not isinstance(agent.adapter, QwenRealtimeAdapter):
+            raise ViewUnavailable
         self.agent = agent
         self.authority = deepcopy(authority)
         self.target = self._target()
         self.adapter = agent.adapter
         self.turn = agent._active_turn
+        self.session_id = agent.s.voice_session_id
         self.job = agent.s.job
         self.goal = agent.context.primary_goal
+        self.start_step = agent.context.step_count
+        self.notes: list[tuple[int, str]] = []
         self.source: Frame
         self.record: TurnRecord | None = None
+        self.socket: object | None = None
+        self.invalid = False
+        self._replacement: Frame | None = None
         self.reprepared = False
         self.sent = False
         self.track: list[tuple[Frame, int, int, int | None]] = []
@@ -77,6 +88,11 @@ class ReadonlyView:
             s.confirmations,
         )
 
+    def socket_replaced(self) -> bool:
+        return self.socket is not None and any(
+            ws is not None and ws is not self.socket for ws in (self.adapter._ws, self.adapter._handshake_ws)
+        )
+
     def owns_request(self) -> bool:
         a = self.agent
         return (
@@ -87,7 +103,8 @@ class ReadonlyView:
             and a.s.job is self.job
             and a._active_turn is self.turn
             and a.context.primary_goal is self.goal
-            and (self.record is None or a.context.step_count == self.record.step_id)
+            and a.context.step_count == (self.start_step if self.record is None else self.record.step_id)
+            and not self.socket_replaced()
         )
 
     def select(self, source: Frame, *, budget: int, can_refresh: bool) -> None:
@@ -100,12 +117,13 @@ class ReadonlyView:
         self.can_refresh = can_refresh
 
     def check_authority(self) -> None:
-        from ..stardive.vision import same_surface_geometry
+        from freefall.stardive.vision import same_surface_geometry
 
         a = self.agent
         s = a.s
         if (
-            a._turn_block_reason(self.authority)
+            self.invalid
+            or a._turn_block_reason(self.authority)
             or a._memory_revoked
             or not self.owns_request()
             or s.owner is not True
@@ -120,7 +138,7 @@ class ReadonlyView:
             raise ViewUnavailable
 
     def _changed(self, before: Frame, after: Frame, now: float) -> bool:
-        from ..stardive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, frame_diff_tiles
+        from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, frame_diff_tiles
 
         # Lossless interior edits (e.g. a single digit) can round to zero in a tile average.
         tiles, overflow = frame_diff_tiles(after)
@@ -137,15 +155,79 @@ class ReadonlyView:
             return any(self.agent.diff_detector.post_click_change(before.jpeg, after.jpeg))
         return any(self.agent.diff_detector.post_click_change(before, after))
 
-    def check(self, *, allow_refresh: bool = False) -> Frame | None:
-        from ..server.dispatch import _approval_mismatch
-        from ..stardive.action_barrier import _valid_nonneg_client_ts
+    def observe_target(self) -> None:
+        # Two client.state events can switch away and back between JPEGs.
+        if self._target() != self.target:
+            self.invalid = True
 
-        self.check_authority()
+    def observe(self, frame: Frame) -> None:
+        """Check completed intervals before the bounded capture ring rolls over."""
+        self.observe_target()
+        if self.invalid or frame.seq <= self.checked.seq + 1:
+            return
+        # Leave the newest frame to the next heartbeat or the delivery check.
+        # Its metadata can still be amended in place after arrival.
+        try:
+            self._advance(frame, include_latest=False)
+        except ViewUnavailable:
+            self.invalid = True
+
+    def _advance(self, latest: Frame, *, include_latest: bool) -> None:
+        from freefall.server.dispatch import _approval_mismatch
+        from freefall.stardive.action_barrier import _valid_nonneg_client_ts
+
         a = self.agent
         s = a.s
+        if latest is self.checked:
+            return
+        count = latest.seq - self.checked.seq
+        frames = s.ring.latest(count)
+        if not frames or len(frames) != count or frames[-1] is not latest:
+            raise ViewUnavailable
+        for frame in frames if include_latest else frames[:-1]:
+            prev = self.checked
+            anchor = self._replacement or self.source
+            captured = _valid_nonneg_client_ts(frame.meta.get("captured", frame.meta.get("client_ts")))
+            previous = _valid_nonneg_client_ts(prev.meta.get("captured", prev.meta.get("client_ts")))
+            if (
+                frame.seq != prev.seq + 1
+                or not 0 <= frame.t - prev.t <= 2.5
+                or captured is None
+                or previous is None
+                or not 0 <= captured - previous <= 2.5
+                or not frame.meta.get("meta_received")
+                or not prev.meta.get("meta_received")
+                or not s._frame_ready(frame, s._fresh_cutoff)
+                or frame.meta.get("display") != s.display
+                or frame.meta.get("crop_region") is not None
+                or _approval_mismatch(anchor, frame, frame.t) not in (None, "pixels")
+            ):
+                raise ViewUnavailable
+            if self._changed(anchor, frame, frame.t):
+                if (
+                    captured <= previous
+                    or self.sent
+                    or not self.can_refresh
+                    or self.reprepared
+                    or self._replacement is not None
+                    or s.display not in s.displays
+                    or len(s.displays) != 1
+                    or not (s.state.get("frontmost_bundle") or s.state.get("frontmost_app"))
+                    or not any(a._ax_focus_signature()[1:])
+                ):
+                    raise ViewUnavailable
+                self._replacement = frame
+            self.checked = frame
+
+    def check(self, *, allow_refresh: bool = False) -> Frame | None:
+        from freefall.server.dispatch import _approval_mismatch
+
+        self.check_authority()
+        s = self.agent.s
         latest = s.ring.newest()
         now = s.clock.now()
+        # Age is measured at delivery only for the latest frame. A slow reply
+        # still needs a continuous sequence of unchanged, timely heartbeats.
         if (
             latest is None
             or max(s._pending_meta_frames, default=-1) > latest.seq
@@ -155,48 +237,18 @@ class ReadonlyView:
             or _approval_mismatch(self.source, latest, now) not in (None, "pixels")
         ):
             raise ViewUnavailable
-        if latest is self.checked:
+        self._advance(latest, include_latest=True)
+        if self._replacement is None:
             return None
-
-        # A transient intervening change matters even if the last JPEG matches.
-        # Do not infer intervening views after an eviction or capture restart.
-        frames = s.ring.latest(latest.seq - self.checked.seq + 1)
-        if not frames or frames[0] is not self.checked or frames[-1] is not latest:
+        if not allow_refresh:
             raise ViewUnavailable
-        anchor = self.source
-        for prev, frame in zip(frames, frames[1:]):
-            captured = _valid_nonneg_client_ts(frame.meta.get("captured", frame.meta.get("client_ts")))
-            previous = _valid_nonneg_client_ts(prev.meta.get("captured", prev.meta.get("client_ts")))
-            if (
-                not s._frame_ready(frame, s._fresh_cutoff)
-                or _approval_mismatch(anchor, frame, now) not in (None, "pixels")
-                or frame.t < prev.t
-                or captured is None
-                or previous is None
-                or captured < previous
-                or not frame.meta.get("meta_received")
-                or not anchor.meta.get("meta_received")
-                or frame.meta["display"] != s.display
-                or frame.meta.get("crop_region") is not None
-            ):
-                raise ViewUnavailable
-            if self._changed(anchor, frame, now):
-                if (
-                    not allow_refresh
-                    or captured <= previous
-                    or self.sent
-                    or not self.can_refresh
-                    or self.reprepared
-                    or anchor is not self.source
-                    or s.display not in s.displays
-                    or len(s.displays) != 1
-                    or not (s.state.get("frontmost_bundle") or s.state.get("frontmost_app"))
-                    or not any(a._ax_focus_signature()[1:])
-                ):
-                    raise ViewUnavailable
-                anchor = frame
-        self.checked = latest
-        return latest if anchor is not self.source else None
+        return latest
+
+    async def retire(self) -> None:
+        # A completed provider response can still lose its view while the
+        # consumer is processing it. Never retire a successor's connection.
+        if self.socket is not None and self.adapter._ws is self.socket and not self.socket_replaced():
+            await self.adapter.retire_socket(abort=True, preserve_goal=not self.owns_request())
 
     async def prepare(self, text: str) -> tuple[ScaledFrame, str]:
         """Called immediately before the first question or image, after setup and any silence."""
@@ -205,10 +257,12 @@ class ReadonlyView:
         if rec is None or rec.frame is None or rec.frame.seq != self.source.seq:
             raise ViewUnavailable
         if replacement is not None:
-            from ..stardive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
+            from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
 
             self.reprepared = True
             self.source = replacement
+            self.snapshot = replace(replacement, meta=deepcopy(replacement.meta))
+            self._replacement = None
             opts: _ReplacementOptions = dict(
                 frame_ts=replacement.t,
                 seq=replacement.seq,

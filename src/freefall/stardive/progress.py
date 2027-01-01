@@ -20,7 +20,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from freefall.stardive.dsl import ActionCommand
-from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
+from freefall.stardive.vision import (
+    TILE_GRID_COLS,
+    TILE_GRID_LUMA_BYTES,
+    TILE_GRID_RGB_BYTES,
+    TILE_GRID_ROWS,
+    TileDiffDetector,
+)
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
@@ -39,6 +45,32 @@ _VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
 _INTERNAL_VERBS = frozenset({"note", "task", "vfs_patch"})
 _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
+_INTERACTIVE_CONTROL_KEYS = frozenset(
+    {
+        "left",
+        "right",
+        "up",
+        "down",
+        "arrowleft",
+        "arrowright",
+        "arrowup",
+        "arrowdown",
+        "w",
+        "a",
+        "s",
+        "d",
+        "space",
+        "j",
+        "k",
+        "l",
+        "z",
+        "x",
+        "c",
+    }
+)
+_NON_INTERACTIVE_KEY_MODIFIERS = frozenset(
+    {"cmd", "command", "meta", "super", "win", "ctrl", "control", "alt", "option"}
+)
 
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
@@ -49,8 +81,10 @@ DEFAULT_MAX_ACTIVE_WAITS = 15
 DEFAULT_MAX_CONSECUTIVE_REPLANS = 10
 DEFAULT_MAX_SAME_ACTION_REPEATS = 6
 DEFAULT_MAX_SAME_ACTION_PROGRESS_REPEATS = 24
+DEFAULT_MAX_INTERACTIVE_SAME_ACTION_REPEATS = 48
 DEFAULT_MAX_ACTION_CYCLES = 5
 DEFAULT_MAX_STALLED_ACTION_CYCLES = 3
+DEFAULT_MAX_INTERACTIVE_ACTION_CYCLES = 12
 DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 DEFAULT_LOCALIZED_CLICK_WARN_STEPS = 8
@@ -147,6 +181,7 @@ class StateFingerprint:
     page_key: tuple[str, str]
     artifact_rev: int
     rgb: bytes | None = None
+    fine_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -302,6 +337,124 @@ def _fine_frame_hash(jpeg: bytes | None) -> str:
     if not jpeg:
         return ""
     return hashlib.sha256(jpeg).hexdigest()[:16]
+
+
+def _is_clock_corner_tile(tile_idx: int) -> bool:
+    row = tile_idx // TILE_GRID_COLS
+    col = tile_idx % TILE_GRID_COLS
+    return (row == 0 or row == TILE_GRID_ROWS - 1) and (col < 4 or col >= TILE_GRID_COLS - 4)
+
+
+def _local_grid_delta(
+    before_luma: bytes | None,
+    after_luma: bytes | None,
+    before_rgb: bytes | None = None,
+    after_rgb: bytes | None = None,
+    *,
+    threshold: int = 8,
+) -> bool:
+    """True when at least one non-clock-corner tile changed by >= `threshold` in RGB or luma."""
+    if (
+        before_rgb is not None
+        and after_rgb is not None
+        and len(before_rgb) == TILE_GRID_RGB_BYTES
+        and len(after_rgb) == TILE_GRID_RGB_BYTES
+        and before_rgb != after_rgb
+    ):
+        for tile_idx in range(TILE_GRID_LUMA_BYTES):
+            if _is_clock_corner_tile(tile_idx):
+                continue
+            o = tile_idx * 3
+            if (
+                max(
+                    abs(before_rgb[o] - after_rgb[o]),
+                    abs(before_rgb[o + 1] - after_rgb[o + 1]),
+                    abs(before_rgb[o + 2] - after_rgb[o + 2]),
+                )
+                >= threshold
+            ):
+                return True
+    if (
+        before_luma is not None
+        and after_luma is not None
+        and len(before_luma) == TILE_GRID_LUMA_BYTES
+        and len(after_luma) == TILE_GRID_LUMA_BYTES
+        and before_luma != after_luma
+    ):
+        for tile_idx in range(TILE_GRID_LUMA_BYTES):
+            if _is_clock_corner_tile(tile_idx):
+                continue
+            if abs(before_luma[tile_idx] - after_luma[tile_idx]) >= threshold:
+                return True
+    return False
+
+
+def _only_clock_corner_changed(
+    before_luma: bytes | None,
+    after_luma: bytes | None,
+    before_rgb: bytes | None = None,
+    after_rgb: bytes | None = None,
+) -> bool:
+    """True when a tile grid differs solely in masked clock/dock corners (all non-corner tiles identical)."""
+    if (
+        before_rgb is not None
+        and after_rgb is not None
+        and len(before_rgb) == TILE_GRID_RGB_BYTES
+        and len(after_rgb) == TILE_GRID_RGB_BYTES
+        and before_rgb != after_rgb
+    ):
+        if _local_grid_delta(None, None, before_rgb, after_rgb, threshold=1):
+            return False
+        return True
+    if (
+        before_luma is not None
+        and after_luma is not None
+        and len(before_luma) == TILE_GRID_LUMA_BYTES
+        and len(after_luma) == TILE_GRID_LUMA_BYTES
+        and before_luma != after_luma
+    ):
+        if _local_grid_delta(before_luma, after_luma, threshold=1):
+            return False
+        return True
+    return False
+
+
+def _is_interactive_key_combo(combo: str) -> bool:
+    parts = [p.strip().casefold() for p in combo.split("+") if p.strip()]
+    if not parts:
+        return False
+    if any(p in _NON_INTERACTIVE_KEY_MODIFIERS for p in parts):
+        return False
+    return all(p in _INTERACTIVE_CONTROL_KEYS or p == "shift" for p in parts) and any(
+        p in _INTERACTIVE_CONTROL_KEYS for p in parts
+    )
+
+
+def _is_interactive_control_step(
+    norm_verbs: Sequence[str],
+    action_signatures: Sequence[str] = (),
+    receipts: Sequence[str] = (),
+) -> bool:
+    """True for continuous interactive control steps (`timed_keys`, `combo`, or directional/game `key`)."""
+    if any(v in ("timed_keys", "combo") for v in norm_verbs):
+        return True
+    if not any(v in ("key", "hold_key", "release_key") for v in norm_verbs):
+        return False
+    for sig in action_signatures:
+        s = (sig or "").strip().casefold()
+        if s.startswith(("timed_keys:", "combo:")):
+            return True
+        for prefix in ("key:", "hold_key:", "release_key:"):
+            if s.startswith(prefix) and _is_interactive_key_combo(s[len(prefix) :]):
+                return True
+    for receipt in receipts:
+        head = (receipt or "").partition("->")[0].strip().casefold()
+        if head.startswith(("timed_keys", "combo")):
+            return True
+        for prefix in ("key ", "hold_key ", "release_key "):
+            if head.startswith(prefix) and _is_interactive_key_combo(head[len(prefix) :]):
+                return True
+    return False
 
 
 def _valid_frame_size(size: tuple[int, int] | None) -> tuple[int, int] | None:
@@ -535,7 +688,7 @@ class TaskProgress:
         pkey = _normalize_page_key(page_key)
         fhash = _fine_frame_hash(jpeg)
         self._last_page_key = pkey
-        if luma is None and not pkey[0]:
+        if luma is None and not pkey[0] and not fhash:
             return
         self._state_ring.append(
             StateFingerprint(
@@ -544,6 +697,7 @@ class TaskProgress:
                 page_key=pkey,
                 artifact_rev=self.artifact_rev,
                 rgb=frame_rgb,
+                fine_hash=fhash,
             )
         )
         sig = self._visit_signature(frame_rgb or luma, pkey)
@@ -632,6 +786,47 @@ class TaskProgress:
                 return True
         return False
 
+    def _matches_earlier_interactive_revert(
+        self,
+        luma: bytes | None,
+        rgb: bytes | None,
+        page_key: tuple[str, str],
+        *,
+        fine_hash: str = "",
+        grid_tracks_motion: bool = False,
+    ) -> bool:
+        """True when an interactive control step reverts to an identical earlier state >= 2 steps back."""
+        if len(self._state_ring) < 2:
+            return False
+        earlier = list(self._state_ring)[:-1]
+        for prev in reversed(earlier):
+            if prev.artifact_rev != self.artifact_rev:
+                continue
+            if page_key[0] and prev.page_key[0] and page_key != prev.page_key:
+                continue
+            if fine_hash and prev.fine_hash and fine_hash == prev.fine_hash:
+                return True
+            has_grids = (rgb is not None and prev.rgb is not None) or (luma is not None and prev.luma is not None)
+            if has_grids and not _local_grid_delta(prev.luma, luma, prev.rgb, rgb):
+                if grid_tracks_motion or not (fine_hash and prev.fine_hash):
+                    return True
+        return False
+
+    def _has_seen_fine_state_this_rev(
+        self,
+        grid: bytes | None,
+        page_key: tuple[str, str],
+        *,
+        fine_hash: str,
+    ) -> bool:
+        if not fine_hash:
+            return False
+        sig = self._visit_signature(grid, page_key, fine_hash=fine_hash, small_local_change=True)
+        if not sig:
+            return False
+        visits = self._page_visits.get(sig)
+        return bool(visits and self.artifact_rev in visits)
+
     def _record_visit_and_check_revisit_loop(
         self,
         grid: bytes | None,
@@ -694,8 +889,9 @@ class TaskProgress:
 
         Full-screen JPEG hashes vary on every live desktop frame due to cursor position,
         clock ticks, or overlay animations; tracking the click trajectory catches both
-        single-point repeat hammering (k=1: >=3 consecutive clicks on the same spot,
-        while allowing 2 legitimate clicks) and multi-button misclick-and-clear loops (k=2..4).
+        single-point repeat hammering (k=1: >=4 consecutive clicks on the same spot,
+        while allowing up to 3 legitimate stepper clicks such as zoom/volume x3) and
+        multi-button misclick-and-clear loops (k=2..4).
         When frame dimensions are known, physical `AVOID_RADIUS_PX` prevents adjacent dense
         high-DPI controls from being merged as the same button.
         """
@@ -707,8 +903,8 @@ class TaskProgress:
         n = len(trail)
         if len(sizes) != n:
             sizes = [None] * max(0, n - len(sizes)) + sizes[-n:]
-        # Period k=1: >=3 consecutive clicks on the exact same spot without coarse screen progress.
-        if n >= 3 and all(_click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in (n - 3, n - 2)):
+        # Period k=1: >=4 consecutive clicks on the exact same spot without coarse screen progress.
+        if n >= 4 and all(_click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in (n - 4, n - 3, n - 2)):
             return True
         # Period k=2..4: a multi-button sequence repeated twice back-to-back.
         for period in (2, 3, 4):
@@ -962,6 +1158,7 @@ class TaskProgress:
                         rgb=after_rgb,
                         page_key=pkey,
                         artifact_rev=self.artifact_rev,
+                        fine_hash=_fine_frame_hash(after_jpeg),
                     )
                 )
 
@@ -1093,10 +1290,11 @@ class TaskProgress:
             self.stall_reason = ""
             progressed = True
         else:
+            resolved_before_luma = _resolve_luma(before_jpeg, before_luma)
             coarse_changed = _screen_changed(
                 before_jpeg,
                 after_jpeg,
-                before_luma=before_luma,
+                before_luma=resolved_before_luma,
                 after_luma=resolved_after_luma,
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
@@ -1106,19 +1304,65 @@ class TaskProgress:
             background_animation = coarse_changed and no_visual_change
             changed = verified_pixel_change or (coarse_changed and not no_visual_change)
             is_pure_click_step = bool(norm_verbs) and all(v in _CLICK_VERBS for v in norm_verbs)
+            is_interactive_control = _is_interactive_control_step(norm_verbs, action_signatures, receipts)
             localized_area_change = _frame_stalled(
                 before_jpeg,
                 after_jpeg,
-                before_luma=before_luma,
+                before_luma=resolved_before_luma,
                 after_luma=resolved_after_luma,
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
             )
-            small_local_change = bool(
-                verified_pixel_change and (not coarse_changed or (localized_area_change and is_pure_click_step))
-            )
             fine_hash = _fine_frame_hash(after_jpeg)
             before_fine_hash = _fine_frame_hash(before_jpeg)
+            local_grid_changed = _local_grid_delta(
+                resolved_before_luma, resolved_after_luma, before_rgb, after_rgb
+            )
+            only_clock_corner = _only_clock_corner_changed(
+                resolved_before_luma, resolved_after_luma, before_rgb, after_rgb
+            )
+            fine_jpeg_changed = bool(fine_hash and before_fine_hash and fine_hash != before_fine_hash)
+            novel_fine_hash = bool(fine_hash and (not before_fine_hash or fine_hash != before_fine_hash))
+            has_distinct_local_delta = local_grid_changed or (fine_jpeg_changed and not only_clock_corner)
+            interactive_local_delta = bool(
+                is_interactive_control
+                and verified_pixel_change
+                and not no_visual_change
+                and not coarse_changed
+                and has_distinct_local_delta
+            )
+            interactive_reverted = bool(
+                is_interactive_control
+                and not no_visual_change
+                and (
+                    (
+                        interactive_local_delta
+                        and self._matches_earlier_interactive_revert(
+                            resolved_after_luma,
+                            after_rgb,
+                            pkey,
+                            fine_hash=fine_hash,
+                            grid_tracks_motion=local_grid_changed,
+                        )
+                    )
+                    or (
+                        coarse_changed
+                        and self._matches_earlier_cycle(resolved_after_luma, after_rgb, pkey)
+                    )
+                )
+            )
+            interactive_active_progress = bool(
+                is_interactive_control
+                and not no_visual_change
+                and not background_animation
+                and not interactive_reverted
+                and (coarse_changed or interactive_local_delta)
+            )
+            small_local_change = bool(
+                verified_pixel_change
+                and not interactive_local_delta
+                and (not coarse_changed or (localized_area_change and is_pure_click_step))
+            )
             unobservable_in_jpeg = bool(
                 small_local_change
                 and not coarse_changed
@@ -1127,7 +1371,43 @@ class TaskProgress:
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             no_progress = not changed and not page_changed and not novel_note_written
-            stalled_or_local = no_progress or background_animation or small_local_change
+            pure_click_reverted = bool(
+                is_pure_click_step
+                and small_local_change
+                and not no_visual_change
+                and has_distinct_local_delta
+                and (
+                    self._matches_earlier_interactive_revert(
+                        resolved_after_luma,
+                        after_rgb,
+                        pkey,
+                        fine_hash=fine_hash,
+                        grid_tracks_motion=local_grid_changed,
+                    )
+                    or self._has_seen_fine_state_this_rev(
+                        after_rgb or resolved_after_luma,
+                        pkey,
+                        fine_hash=fine_hash,
+                    )
+                )
+            )
+            progressive_click_step = bool(
+                is_pure_click_step
+                and small_local_change
+                and verified_pixel_change
+                and not no_visual_change
+                and not background_animation
+                and not no_progress
+                and not only_clock_corner
+                and has_distinct_local_delta
+                and novel_fine_hash
+                and not pure_click_reverted
+            )
+            stalled_or_local = (
+                False
+                if (interactive_active_progress or progressive_click_step)
+                else (no_progress or background_animation or small_local_change)
+            )
             if action_sig and self.consecutive_same_action > 0:
                 if stalled_or_local:
                     self.consecutive_stalled_same_action += 1
@@ -1135,18 +1415,27 @@ class TaskProgress:
                     self.consecutive_stalled_same_action = 0
             stalled_same_cap = self.max_same_action_repeats if self.max_same_action_repeats > 0 else 0
             progress_same_cap = (
-                max(self.max_same_action_repeats, self.max_same_action_progress_repeats)
+                max(
+                    self.max_same_action_repeats,
+                    DEFAULT_MAX_INTERACTIVE_SAME_ACTION_REPEATS
+                    if interactive_active_progress
+                    else self.max_same_action_progress_repeats,
+                )
                 if self.max_same_action_repeats > 0
                 else 0
             )
             _, cycle_repeats = self._action_cycle_repeats()
-            cycle_cap = (
-                0
-                if self.max_action_cycles <= 0
-                else (self.max_stalled_action_cycles if stalled_or_local else self.max_action_cycles)
-            )
+            if self.max_action_cycles <= 0:
+                cycle_cap = 0
+            elif stalled_or_local:
+                cycle_cap = self.max_stalled_action_cycles
+            elif interactive_active_progress:
+                cycle_cap = max(self.max_action_cycles, DEFAULT_MAX_INTERACTIVE_ACTION_CYCLES)
+            else:
+                cycle_cap = self.max_action_cycles
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
+                or interactive_active_progress
                 or page_changed
                 or novel_note_written
                 or vfs_write_committed
@@ -1263,10 +1552,14 @@ class TaskProgress:
                     self.stall_score += stall_delta
                     self.stall_reason = "click_cycle"
                     is_cycle = True
-                elif not small_local_change and self._matches_earlier_cycle(
-                    resolved_after_luma,
-                    after_rgb,
-                    pkey,
+                elif interactive_reverted or (
+                    not small_local_change
+                    and not interactive_local_delta
+                    and self._matches_earlier_cycle(
+                        resolved_after_luma,
+                        after_rgb,
+                        pkey,
+                    )
                 ):
                     stall_delta = 2.0
                     self.stall_score += stall_delta
@@ -1276,7 +1569,7 @@ class TaskProgress:
                     after_rgb or resolved_after_luma,
                     pkey,
                     fine_hash=fine_hash,
-                    small_local_change=small_local_change,
+                    small_local_change=(small_local_change or interactive_local_delta),
                 ):
                     stall_delta = 2.0
                     self.stall_score += stall_delta
@@ -1334,7 +1627,7 @@ class TaskProgress:
                             if self._pending_inspect is None:
                                 self._pending_inspect = ("watchdog", None)
                             self._pending_watchdog_hint = msg
-                if resolved_after_luma is not None or pkey[0]:
+                if resolved_after_luma is not None or pkey[0] or fine_hash:
                     self._state_ring.append(
                         StateFingerprint(
                             step_id=self._ring_step_seq,
@@ -1342,6 +1635,7 @@ class TaskProgress:
                             rgb=after_rgb,
                             page_key=pkey,
                             artifact_rev=self.artifact_rev,
+                            fine_hash=fine_hash,
                         )
                     )
         if pkey[0]:
@@ -1699,8 +1993,12 @@ class TaskProgress:
                 zone.prompted = True
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
-                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}。"
-                    "请在全屏高清图上核对目标和状态；若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，否则改用更小范围 inspect X Y W H 精确定位或换路径。"
+                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}；"
+                    "请在全屏高清图上核对目标和状态。"
+                )
+                hints.append(
+                    f"提示：同一位置已连续点击 {zone.hits} 次未生效{reason}，若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，"
+                    "否则改用更小范围 inspect X Y W H 精确定位或换路径。"
                 )
         if self._pending_watchdog_hint:
             hints.append(self._pending_watchdog_hint)

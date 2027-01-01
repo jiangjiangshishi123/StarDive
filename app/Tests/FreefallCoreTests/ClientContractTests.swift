@@ -671,6 +671,22 @@ struct ClientContractTests {
 
     // MARK: - Tests
 
+    @Test("Muted screen questions distinguish holds, scope changes and stale answers")
+    func readonlyViewNotices() throws {
+        struct Fixture: Decodable {
+            let notices: [String: ErrorEvent]
+        }
+        let file = try Self.load("readonly_view_cases.json", as: Fixture.self)
+        #expect(Set(file.notices.keys) == Set(["frame_held", "scope_changed", "stale_view"]))
+        #expect(Set(file.notices.values.map { $0.message }).count == 3)
+        for event in file.notices.values {
+            #expect(event.code == "task" && event.category == "task" && event.terminal == true)
+            let decision = CompanionNotice.classify(event, taskActive: true)
+            #expect(decision.showNow && !decision.shouldBuffer)
+            #expect(decision.notice.full == event.message)
+        }
+    }
+
     @Test("Swift FreefallCore matches gate1_cases, arbiter_cases, keys_cases, plan_cases, and pending_swift.json")
     func swiftMatchesSharedClientContractFixtures() throws {
         let pendingFile: PendingFile = try Self.load("pending_swift.json")
@@ -843,6 +859,25 @@ struct ClientContractTests {
                         "\(c.id): bare-code fallback must produce localized guidance without bare code")
             }
         }
+    }
+
+    @Test("Unverified files end a standalone task or display a non-final Live notice")
+    func unverifiedFileReply() throws {
+        struct Fixture: Decodable {
+            struct Event<Payload: Decodable>: Decodable {
+                let type: String
+                let data: Payload
+            }
+            let text: Event<ErrorEvent>
+            let live: Event<LiveTranscript>
+        }
+        let file = try Self.load("file_fallback_cases.json", as: Fixture.self)
+        #expect(file.text.type == EventType.error)
+        #expect(file.text.data.code == "task" && file.text.data.category == "task")
+        #expect(file.text.data.terminal == true && file.text.data.message == "未能确认文件已生成。")
+        #expect(file.live.type == EventType.liveTranscript)
+        #expect(file.live.data.role == "agent" && file.live.data.final == false)
+        #expect(file.live.data.text == file.text.data.message && file.live.data.kind == nil)
     }
 
     private struct TimedInputFile: Decodable {

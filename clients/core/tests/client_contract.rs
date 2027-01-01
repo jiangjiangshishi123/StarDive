@@ -2224,6 +2224,47 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
 }
 
 #[test]
+fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("file_fallback_cases.json");
+    let BrainEvent::Error(text) = BrainEvent::parse(&file["text"].to_string()).unwrap() else {
+        panic!("expected a standalone task failure");
+    };
+    let BrainEvent::LiveTranscript(live) = BrainEvent::parse(&file["live"].to_string()).unwrap() else {
+        panic!("expected a non-final Live notice");
+    };
+    assert_eq!(text.code, "task");
+    assert_eq!(text.category.as_deref(), Some("task"));
+    assert_eq!(text.terminal, Some(true));
+    assert_eq!(text.message, "未能确认文件已生成。");
+    assert_eq!(live.role, brain::Speaker::Agent);
+    assert_eq!(live.is_final, Some(false));
+    assert_eq!(live.text, text.message);
+    assert!(live.kind.is_none());
+}
+
+#[test]
+fn cap_vision_02_muted_screen_question_notices() {
+    use freefall_protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("readonly_view_cases.json");
+    let mut messages = std::collections::BTreeSet::new();
+    for reason in ["frame_held", "scope_changed", "stale_view"] {
+        let notice = &fixture["notices"][reason];
+        let envelope = json!({ "type": "error", "data": notice }).to_string();
+        let BrainEvent::Error(event) = BrainEvent::parse(&envelope).unwrap() else {
+            panic!("{reason}: expected a terminal task notice");
+        };
+        assert_eq!(event.code, "task");
+        assert_eq!(event.category.as_deref(), Some("task"));
+        assert_eq!(event.terminal, Some(true));
+        assert_eq!(event.message, notice["message"].as_str().unwrap());
+        assert!(messages.insert(event.message));
+    }
+}
+
+#[test]
 fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
 

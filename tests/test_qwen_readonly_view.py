@@ -349,7 +349,8 @@ def test_readonly_aborted_reply_preserves_last_completed_question_and_history():
     asyncio.run(run())
 
 
-def test_readonly_abandoned_turn_cannot_remove_a_successors_goal_or_ask():
+@pytest.mark.parametrize("stage", [IMAGE, TEXT, "input_audio_buffer.commit", GENERATE, "response.done"])
+def test_readonly_abandoned_turn_cannot_remove_a_successors_goal_or_ask(stage):
     async def run():
         async with _turn() as t:
             ctx = t.agent.context
@@ -358,14 +359,15 @@ def test_readonly_abandoned_turn_cannot_remove_a_successors_goal_or_ask():
             def replace_task():
                 ctx.record_user_intent("another request", force_new_goal=True, persist=False)
                 successor.append(ctx.start_turn(user_text="another request", frame=None))
+                t.agent.adapter._active_voice_goal = "another request"
                 t.agent._pending_ask_options = ["another option"]
                 t.agent._awaiting_ask_reply = True
                 t.show(SECOND)
 
-            t.change_at(GENERATE, replace_task)
+            t.change_at(stage, replace_task)
             await t.run()
             assert ctx._window_turns == successor
-            assert ctx.active_primary_goal_text == "another request"
+            assert ctx.active_primary_goal_text == t.agent.adapter._active_voice_goal == "another request"
             assert t.agent._pending_ask_options == ["another option"]
             assert t.agent._awaiting_ask_reply
             assert not t.says()
@@ -577,5 +579,348 @@ def test_readonly_heartbeat_also_checks_pixels_instead_of_trusting_changed_rect(
                 assert t.says() == [ANSWER]
             t.peer.assert_image(FIRST)
             assert len(t.peer.events(GENERATE)) == 1
+
+    asyncio.run(run())
+
+
+_VIEW_FIXTURE = json.loads(
+    (Path(__file__).resolve().parents[1] / "protocol/client-contract/readonly_view_cases.json").read_text("utf-8")
+)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("case", _VIEW_FIXTURE["cases"], ids=lambda case: case["id"])
+def test_readonly_heartbeat_continuity(monkeypatch, platform, case):
+    async def run():
+        async with _turn(platform) as t:
+            s = t.session
+            start = s.ring.newest().t = 10.0
+            now = start
+            monkeypatch.setattr(s.clock, "now", lambda: now)
+
+            def heartbeat():
+                nonlocal now
+                kind = case["id"]
+                for second in range(1, case["heartbeats"] + 1):
+                    now = start + second
+                    t.show(SECOND if second == 2 and kind == "page_return" else FIRST)
+                    if second == 2 and kind == "window_return":
+                        s.ring.newest().meta["windows"] = [123]
+                now = start + case["now_ms"] / 1000
+                if kind in ("hold", "hold_clear"):
+                    s.note_frames_held("secure")
+                    if kind == "hold_clear":
+                        s.note_frames_held(None)
+                elif kind == "display":
+                    s.display = 2
+
+            t.change_at(GENERATE, heartbeat)
+            await t.run()
+            t.peer.assert_image(FIRST)
+            assert len(t.peer.events(GENERATE)) == len(t.peer.events(TEXT)) == 1
+            errors = [m["data"] for m in t.client.messages if m["type"] == "error"]
+            if case["expect"] == "answer":
+                assert not errors and t.says() == [ANSWER]
+            else:
+                assert errors == [_VIEW_FIXTURE["notices"][case["expect"]]]
+                t.assert_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("problem", ["sequence", "arrival_gap", "arrival_nan", "capture_gap", "capture_nan"])
+def test_readonly_rejects_discontinuous_heartbeats_with_same_pixels(monkeypatch, problem):
+    async def run():
+        async with _turn() as t:
+            s = t.session
+            now = s.ring.newest().t = 10.0
+            monkeypatch.setattr(s.clock, "now", lambda: now)
+
+            def heartbeat():
+                nonlocal now
+                now += 3 if problem == "arrival_gap" else 1
+                t.show(FIRST)
+                frame = s.ring.newest()
+                if problem == "sequence":
+                    frame.seq += 1
+                elif problem == "capture_gap":
+                    frame.meta.update(captured=4.0, client_ts=4.0)
+                elif problem == "capture_nan":
+                    frame.meta["captured"] = float("nan")
+                elif problem == "arrival_nan":
+                    frame.t = float("nan")
+                    now += 1
+                    t.show(FIRST)
+
+            t.change_at(GENERATE, heartbeat)
+            await t.run()
+            t.assert_paused()
+
+    asyncio.run(run())
+
+
+def test_readonly_frontmost_change_and_return_between_frames():
+    async def run():
+        async with _turn() as t:
+            send = t.peer.send
+
+            async def switch(raw):
+                await send(raw)
+                if json.loads(raw)["type"] == GENERATE:
+                    state = dict(t.session.state)
+                    for new in (dict(state, frontmost_bundle="other.app"), state):
+                        await t.session.receive(json.dumps({"type": "client.state", "data": new}))
+
+            t.peer.send = switch
+            await t.run()
+            t.assert_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["success", "change", "cancel", "supersede"])
+def test_readonly_retry_archive_belongs_to_one_request(end):
+    async def run():
+        async with _turn() as t:
+            await t.run()
+            ctx = t.agent.context
+            await ctx.writes.join()
+            [prior] = ctx._window_turns
+            previous_goal = ctx.primary_goal
+            t.peer = _Peer()
+            t.opens = 0
+            t.agent.max_steps = 3
+            successor = []
+            entered = asyncio.Event()
+            send = t.peer.send
+
+            async def retry(raw):
+                if json.loads(raw)["type"] == GENERATE:
+                    if not t.peer.events(GENERATE):
+                        t.peer.reply = ""
+                    else:
+                        t.peer.reply = f"done {ANSWER}\n"
+                        if end == "change":
+                            t.show(SECOND)
+                        elif end == "cancel":
+                            entered.set()
+                            await asyncio.Event().wait()
+                        elif end == "supersede":
+                            ctx.record_user_intent("new task", force_new_goal=True, persist=False)
+                            successor.append(ctx.start_turn(user_text="new task", frame=None))
+                            t.agent._pending_ask_options = ["new option"]
+                            t.agent.adapter._active_voice_goal = "new task"
+                await send(raw)
+
+            t.peer.send = retry
+            question = "只读当前页面上的代号，不要操作。"
+            if end == "cancel":
+                task = asyncio.create_task(t.agent.run_text_once(question))
+                await asyncio.wait_for(entered.wait(), 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                assert t.peer.closed
+            else:
+                await t.run(question)
+                assert len(t.peer.events(GENERATE)) == 2
+            await ctx.writes.join()
+            assert ctx.recall_frame(prior.step_id).jpeg == prior.frame.jpeg
+            assert not ctx._pending
+            if end == "success":
+                assert len(ctx._window_turns) == 3 and len(ctx.dialogue_history) == 2
+                assert ctx.history_frame_steps() == [1, 2, 3]
+                assert t.says() == [ANSWER, ANSWER]
+            else:
+                assert ctx._window_turns == [prior, *successor]
+                assert ctx.history_frame_steps() == [prior.step_id]
+                assert ctx.recall_frame(2) is None and ctx.recall_frame(3) is None
+                assert len(ctx.dialogue_history) == 1 and t.says() == [ANSWER]
+                if successor:
+                    assert ctx.active_primary_goal_text == t.agent.adapter._active_voice_goal == "new task"
+                    assert t.agent._pending_ask_options == ["new option"]
+                else:
+                    assert ctx.primary_goal is previous_goal
+                assert sum(m["type"] == "error" for m in t.client.messages) == int(end == "change")
+            assert not any(m["type"] == "computer.commands" for m in t.client.messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("question", [QUESTION, "只读核对屏幕上的删除提示，不要操作。", "请删除合成清单。"])
+def test_text_question_never_pins_an_unverified_or_sensitive_goal(question):
+    async def run():
+        async with _turn() as t:
+            adapter = t.agent.adapter
+            adapter._active_voice_goal = adapter._pinned_voice_transcript = "previous task"
+            adapter._pinned_voice_pcm = b"old audio"
+            seen = []
+            t.peer.change = lambda _: seen.append(
+                (adapter._active_voice_goal, adapter._pinned_voice_transcript, adapter._pinned_voice_pcm)
+            )
+            await t.run(question)
+            assert seen and all(row == ("", "", b"") for row in seen)
+            texts = json.dumps(t.peer.events(TEXT), ensure_ascii=False)
+            assert question in texts and "previous task" not in texts
+            assert "[Active " not in texts
+            assert len(t.peer.events(GENERATE)) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["dial", "input_audio_buffer.append"])
+@pytest.mark.parametrize("change", ["none", "replace", "return"])
+def test_readonly_long_setup_uses_only_one_verified_snapshot(monkeypatch, stage, change):
+    async def run():
+        async with _turn() as t:
+            s = t.session
+            now = s.ring.newest().t = 10.0
+            monkeypatch.setattr(s.clock, "now", lambda: now)
+            snapshots = []
+            from freefall.live.qwen_readonly import ReadonlyView
+
+            prepare = ReadonlyView.prepare
+
+            async def capture(view, text):
+                result = await prepare(view, text)
+                snapshots.append((view.source.seq, view.snapshot.seq, view.snapshot.t))
+                return result
+
+            monkeypatch.setattr(ReadonlyView, "prepare", capture)
+
+            def setup(event):
+                nonlocal now
+                if event == stage:
+                    for tick in range(1, 11):
+                        now += 1
+                        t.show(SECOND if change == "replace" or (change == "return" and tick == 1) else FIRST)
+
+            t.peer.change = setup
+            await t.run()
+            if change == "return":
+                assert not t.peer.events(IMAGE) and not t.peer.events(GENERATE)
+                t.assert_paused()
+            else:
+                t.peer.assert_image(SECOND if change == "replace" else FIRST)
+                assert snapshots == ([(11, 11, 20.0)] if change == "replace" else [(1, 1, 10.0)])
+                assert t.says() == [ANSWER] and len(t.peer.events(GENERATE)) == 1
+            assert getattr(t.agent, "_readonly_view", None) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_readonly_expired_socket_cleanup_does_not_close_a_replacement(replace):
+    async def run():
+        async with _turn() as t:
+            adapter = t.agent.adapter
+            successor = _Peer()
+            send = t.client.send
+            close = t.peer.close
+            closed = 0
+            states = []
+
+            async def count_close():
+                nonlocal closed
+                closed += 1
+                await close()
+
+            async def report(raw):
+                if json.loads(raw)["type"] == "error":
+                    states.append((t.peer.closed, adapter._ws is None))
+                    if replace:
+                        adapter._ws = successor
+                        adapter._active_voice_goal = "next request"
+                await send(raw)
+
+            t.peer.close = count_close
+            t.client.send = report
+            t.change_at("response.done", lambda: t.show(SECOND))
+            await t.run()
+            assert states == [(True, True)] and closed == 1
+            if replace:
+                assert adapter._ws is successor and not successor.closed
+                assert adapter._active_voice_goal == "next request"
+            else:
+                assert adapter._ws is None and not adapter._recovery_allowed
+            t.assert_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_readonly_retry_notes_follow_the_answer(valid):
+    async def run():
+        async with _turn() as t:
+            ctx = t.agent.context
+            t.agent.max_steps = 3
+            send = t.peer.send
+
+            async def retry(raw):
+                if json.loads(raw)["type"] == GENERATE:
+                    if not t.peer.events(GENERATE):
+                        t.peer.reply = "note synthetic draft\ninspect\n"
+                    else:
+                        if not valid:
+                            t.show(SECOND)
+                        t.peer.reply = f"done {ANSWER}\n"
+                await send(raw)
+
+            t.peer.send = retry
+            await t.run()
+            await ctx.writes.join()
+            assert len(t.peer.events(GENERATE)) == 2
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md") or ""
+            if valid:
+                assert t.says() == [ANSWER]
+                assert len(ctx._note_log_tail) == 1
+                assert "[step 1] synthetic draft" in notes and "[step 1] synthetic draft" in ctx._live_notes
+            else:
+                t.assert_paused()
+                assert not ctx._note_log_tail and not ctx._live_notes and not notes
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replacement", ["agent", "turn", "session", "scope_owner"])
+def test_readonly_expiry_before_delivery_has_a_single_request_owner(replacement):
+    async def run():
+        async with _turn() as t:
+            following = asyncio.create_task(asyncio.Event().wait())
+            a = t.agent
+            s = t.session
+
+            def change():
+                if replacement == "agent":
+                    s._qwen_text_agent = None
+                elif replacement == "turn":
+                    a._active_turn = following
+                elif replacement == "scope_owner":
+                    s.owner = False
+                else:
+                    s.voice_session_id = "new-scope"
+
+            t.change_at("dial", change)
+            try:
+                job = asyncio.create_task(a.run_text_once(QUESTION))
+                result = (await asyncio.gather(job, return_exceptions=True))[0]
+                errors = [m["data"]["message"] for m in t.client.messages if m["type"] == "error"]
+                if replacement in ("agent", "turn"):
+                    assert isinstance(result, asyncio.CancelledError)
+                    assert not errors and not t.says()
+                else:
+                    assert result is None and len(errors) == 1
+                    assert "共享范围" in errors[0]
+                assert not t.peer.events(IMAGE) and not t.peer.events(GENERATE)
+                assert not any(m["type"] == "computer.commands" for m in t.client.messages)
+                if replacement == "turn":
+                    assert a._active_turn is following and not following.done()
+            finally:
+                following.cancel()
+                await asyncio.gather(following, return_exceptions=True)
+                if a._active_turn is following:
+                    a._active_turn = None
+                s._qwen_text_agent = a
+                s.owner = True
 
     asyncio.run(run())

@@ -43,6 +43,7 @@ from freefall.providers.base import ProviderError
 from freefall.redact import MARK as REDACT_MARK
 from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.audio import CHUNK_BYTES, wait_for_qwen_session
+from freefall.stardive.completion_evidence import COMPLETION_EVIDENCE
 from freefall.stardive.context import ContextManager, contains_sensitive_secret, sanitize_memory_text
 from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
@@ -482,15 +483,15 @@ def _vad_candidates(
         vads: tuple[dict[str, object], ...] = (
             {"type": "semantic_vad_ec"},
             {"type": "semantic_vad"},
-            {"type": "server_vad", "silence_duration_ms": 800},
+            {"type": "server_vad", "silence_duration_ms": 1000},
         )
     elif vad_type == "semantic_vad":
         vads = (
             {"type": "semantic_vad"},
-            {"type": "server_vad", "silence_duration_ms": 800},
+            {"type": "server_vad", "silence_duration_ms": 1000},
         )
     else:
-        vads = ({"type": "server_vad", "silence_duration_ms": 800},)
+        vads = ({"type": "server_vad", "silence_duration_ms": 1000},)
     out: list[tuple[dict[str, object], dict[str, object] | None]] = []
     for vad in vads:
         if enable_transcription:
@@ -2171,6 +2172,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self.close(abort=True)
             raise
         except ViewUnavailable:
+            # A successor can take ownership between image and text sends.
+            # Detach this view's socket before generic failure cleanup can
+            # erase the successor's goal.
+            if readonly_view is not None:
+                await readonly_view.retire()
             raise
         except Exception as exc:
             recoverable_drop = cancel_event is None or not cancel_event.is_set()
@@ -2200,6 +2206,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
         if readonly_view is not None:
+            readonly_view.socket = ws
             if audio_pcm or self._prestreamed or recalled_frame is not None:
                 raise ViewUnavailable
             readonly_view.check_authority()
@@ -2315,6 +2322,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 for turn in self._ws_turn_items:
                     if turn.is_voice_source and turn.audio_item_id:
                         turn.preserve_audio_order = True
+        elif readonly_view is not None or getattr(context, "_turn_sensitive", False):
+            # A new screen question or sensitive text must never be promoted
+            # into a standalone goal item, even on a hot or recovered socket.
+            self.retire_active_goal()
         elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
             recovered_goal = getattr(context, "active_primary_goal_text", "")
             if recovered_goal:
@@ -2391,9 +2402,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._ws_pruned_items += 1
                     deleting.add(self._goal_item_id)
                     self._goal_item_id = None
-                # The pinned goal itself is already user content.
-                if readonly_view is not None:
-                    frame, user_text = await readonly_view.prepare(user_text)
                 await self._ws_send(
                     ws,
                     json.dumps(
@@ -2512,6 +2520,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
             if recall_anchor not in user_text:
                 user_text = f"{recall_anchor}\n{user_text}" if user_text else recall_anchor
+
+        # Model-only guidance belongs after recall and snapshot assembly. A speculative
+        # audio preview has no user text and must never inherit the last turn's request.
+        if initial_user_text and getattr(context, "verify_completion", False) is True:
+            user_text = f"{user_text}\n{COMPLETION_EVIDENCE}"
 
         # Snapshot turn audio bytes before `_prestreamed.clear()` so a completed
         # primary pure-audio turn can pin bounded PCM in RAM for zero-ASR reconnect recovery.
