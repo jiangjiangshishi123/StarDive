@@ -3442,31 +3442,47 @@ public final class ClientSession {
                 }
             }
             var allowAnimatedGate3Retry = false
+            func matchesAnimatedGate3Memo(_ memo: Gate3AnimatedTargetMemo,
+                                          point: CGPoint, seq: UInt32,
+                                          recipient: ProcessIdentity, snap: AXTargetSnapshot,
+                                          now: Double) -> Bool {
+                memo.generation == ticket
+                    && memo.surface == surface
+                    && seq > memo.frameSeq
+                    && hypot(point.x - memo.point.x, point.y - memo.point.y) <= Self.animatedGate3MaxDistancePt
+                    && now >= memo.recordedAt
+                    && now - memo.recordedAt <= Self.animatedGate3TTL
+                    && memo.recipient == recipient
+                    && memo.snapshot == snap
+            }
             func passesPreDispatchGate3() -> Bool {
                 let state = evaluatePatchState(afterMove: false)
+                let eligibleAnimated = isSimpleClickForAnimatedGate3
+                    && !strictHover
+                    && !axOutcome.isFailure
+                    && target.map(Self.isEligibleAnimatedGate3Target) == true
                 if state == .unchanged || state == .moderateHoverHighlight {
+                    if eligibleAnimated,
+                       let point,
+                       let seq = cmd.frame_seq,
+                       let recipient,
+                       let snap = target,
+                       let memo = self.gate3AnimatedMemo,
+                       matchesAnimatedGate3Memo(memo, point: point, seq: seq, recipient: recipient, snap: snap, now: self.clock.now()) {
+                        allowAnimatedGate3Retry = true
+                    }
                     self.gate3AnimatedMemo = nil
                     return true
                 }
                 if state == .pixelMutated,
-                   isSimpleClickForAnimatedGate3,
-                   !strictHover,
-                   !axOutcome.isFailure,
+                   eligibleAnimated,
                    let point,
                    let seq = cmd.frame_seq,
                    let recipient,
-                   let snap = target,
-                   Self.isEligibleAnimatedGate3Target(snap) {
+                   let snap = target {
                     let now = self.clock.now()
                     if let memo = self.gate3AnimatedMemo,
-                       memo.generation == ticket,
-                       memo.surface == surface,
-                       seq > memo.frameSeq,
-                       hypot(point.x - memo.point.x, point.y - memo.point.y) <= Self.animatedGate3MaxDistancePt,
-                       now >= memo.recordedAt,
-                       now - memo.recordedAt <= Self.animatedGate3TTL,
-                       memo.recipient == recipient,
-                       memo.snapshot == snap {
+                       matchesAnimatedGate3Memo(memo, point: point, seq: seq, recipient: recipient, snap: snap, now: now) {
                         self.gate3AnimatedMemo = nil
                         allowAnimatedGate3Retry = true
                         return true
@@ -3634,25 +3650,55 @@ public final class ClientSession {
                     // and highlighted the target, never veto click 2 against the pre-click frame.
                     if backend.postedCount == postedBefore || (validatePatch && !buttonPressedOnce && backend.held.button == nil) {
                         // Discovery itself can outlive the original receiver.
-                        if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
+                        if recipient != nil && reviewRecipient() != recipient {
+                            self.gate3AnimatedMemo = nil
+                            return "stale_target"
+                        }
                         let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
                         let postState = evaluatePatchState(afterMove: afterMove)
                         if postState != .unchanged && postState != .moderateHoverHighlight {
-                            let animatedStillValid: Bool = {
-                                guard allowAnimatedGate3Retry, postState == .pixelMutated,
-                                      let point, let expectedRecipient = recipient, let expectedSnap = target else {
-                                    return false
+                            let verifiedPostSnap: AXTargetSnapshot? = {
+                                guard postState == .pixelMutated,
+                                      !strictHover,
+                                      isSimpleClickForAnimatedGate3,
+                                      !axOutcome.isFailure,
+                                      let point,
+                                      let expectedRecipient = recipient,
+                                      let expectedSnap = target,
+                                      Self.isEligibleAnimatedGate3Target(expectedSnap) else {
+                                    return nil
                                 }
                                 guard self.generation == ticket, !self.hasPendingTakeoverStop,
                                       self.surfaceEpoch == surface || !needsView,
-                                      reviewRecipient() == expectedRecipient else { return false }
+                                      reviewRecipient() == expectedRecipient else { return nil }
                                 let postAX = inspectPointer(point)
                                 guard !postAX.isFailure, let postSnap = postAX.snapshot,
                                       postSnap == expectedSnap,
-                                      Self.isEligibleAnimatedGate3Target(postSnap) else { return false }
-                                return true
+                                      Self.isEligibleAnimatedGate3Target(postSnap) else { return nil }
+                                guard self.generation == ticket, !self.hasPendingTakeoverStop,
+                                      self.surfaceEpoch == surface || !needsView,
+                                      reviewRecipient() == expectedRecipient else { return nil }
+                                return postSnap
                             }()
+                            let animatedStillValid = allowAnimatedGate3Retry && verifiedPostSnap != nil
                             if !animatedStillValid {
+                                // First-hit post-move hover flyouts (Δ > 48) still strictly veto `stale_target`
+                                // (`R-G3-11`), while recording a one-shot animated target memo when the hovered
+                                // non-risky control's live AX identity and owning process remain unchanged.
+                                if let postSnap = verifiedPostSnap,
+                                   let point, let seq = cmd.frame_seq, let expectedRecipient = recipient {
+                                    self.gate3AnimatedMemo = Gate3AnimatedTargetMemo(
+                                        point: point,
+                                        frameSeq: seq,
+                                        surface: surface,
+                                        generation: ticket,
+                                        recipient: expectedRecipient,
+                                        snapshot: postSnap,
+                                        recordedAt: self.clock.now()
+                                    )
+                                } else {
+                                    self.gate3AnimatedMemo = nil
+                                }
                                 self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                                 return "stale_target"
                             }

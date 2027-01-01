@@ -47,6 +47,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
         "src/freefall/commands.py",
+        "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",
         "src/freefall/config.py",
         "src/freefall/act/events.py",
@@ -62,13 +63,20 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/qwen_duplex.py",
         "src/freefall/live/qwen_native_vad.py",
         "src/freefall/live/seed_trace.py",
+        "src/freefall/stardive/action_barrier.py",
         "src/freefall/stardive/vision.py",
+        "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
+        "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",
+        "src/freefall/agent_trace.py",
         "src/freefall/redact.py",
+        "src/freefall/stardive/slow_brain.py",
         "src/freefall/secrets_store.py",
+        "src/freefall/stardive/focus_policy.py",  # R-FILE-01 hollow delivery classification
         "src/freefall/hotfix.py",
         "scripts/brain_boot.py",
         "app/Sources/FreefallCore/Protocol.swift",
@@ -139,6 +147,7 @@ MACOS_PARITY_PATHS: tuple[str, ...] = (
 WINDOWS_PARITY_EXACT: frozenset[str] = frozenset(
     {
         "clients/windows/packaging/stardive.cmd",
+        "clients/windows-app/bridge.py",
     }
 )
 

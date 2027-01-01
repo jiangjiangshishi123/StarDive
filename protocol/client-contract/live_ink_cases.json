@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "description": "CAP-UX-06. While speech is unresolved, only complete temporary labels and a bare clear may update the overlay. Neither event grants input.",
+  "interrupted_after_label": ["text", "clear"],
   "lines": ["draw_label 100 200 这里", "clear"],
   "events": [
     {

@@ -330,3 +330,99 @@ def test_unknown_or_inconsistent_parser_events_stay_behind_the_hold():
         StreamActionEvent("cancelled", 1, "draw_label", reason="parse_rejected"),
     ):
         assert not _speech_overlay_event(event)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("lost_socket", _INK["interrupted_after_label"]),
+        ("timeout", ["text", "clear"]),
+        ("explicit_clear", ["text", "clear"]),
+        ("empty", []),
+        ("rejected", []),
+        ("rejected_second", ["text", "clear"]),
+        ("lost_clear", ["text"]),
+        ("newer_overlay", ["text", "text"]),
+        ("lost_owner", ["text"]),
+        ("scope", ["text", "clear"]),
+    ],
+)
+def test_speech_cleanup_only_retracts_its_own_visible_label(monkeypatch, platform, case, expected):
+    async def run():
+        as_brain_host(monkeypatch, platform)
+        client = InkClient()
+        client.session.platform = platform
+        lines = [] if case == "empty" else [_LABEL]
+        if case == "explicit_clear":
+            lines.append(_CLEAR)
+        if case == "rejected_second":
+            lines.append(_LABEL)
+        peer = PausedReply("\n".join([*lines, "done 好", ""]))
+        async with live(monkeypatch, [peer], client=client) as (agent, _, mic, _):
+            emit, stream = client.session.emit, agent.duplex.stream
+            calls = 0
+
+            async def count_clear(kind, /, **data):
+                nonlocal calls
+                if kind == "ink.draw" and data.get("shape") == "clear":
+                    calls += 1
+                    if case == "lost_clear":
+                        raise OSError("synthetic disconnect")
+                await emit(kind, **data)
+
+            monkeypatch.setattr(client.session, "emit", count_clear)
+            if case.startswith("rejected"):
+                draw = agent._draw_overlay
+
+                async def reject(*args, **kwargs):
+                    if case == "rejected_second" and not client.ink:
+                        return await draw(*args, **kwargs)
+                    return False
+
+                monkeypatch.setattr(agent, "_draw_overlay", reject)
+
+            async def fault(*args, **kwargs):
+                source = stream(*args, **kwargs)
+                try:
+                    async for delta in source:
+                        yield delta
+                        if case == "scope":
+                            client.session.note_frames_held("secure")
+                            return
+                        if case == "newer_overlay":
+                            await client.session.emit("ink.draw", shape="text", params={"text": "下一轮"})
+                        if case == "lost_owner":
+                            agent._active_turn = asyncio.create_task(asyncio.Event().wait())
+                        if case == "timeout":
+                            raise TimeoutError("synthetic read timeout")
+                        raise OSError("synthetic disconnect after delta")
+                finally:
+                    await source.aclose()
+
+            if case == "lost_socket":
+                recv = peer.recv
+
+                async def disconnect():
+                    raw = await recv()
+                    if json.loads(raw)["type"] == "response.done":
+                        raise OSError("synthetic read failed")
+                    return raw
+
+                monkeypatch.setattr(peer, "recv", disconnect)
+            else:
+                monkeypatch.setattr(agent.duplex, "stream", fault)
+            try:
+                await open_mic(agent, mic, peer)
+                async with asyncio.timeout(2):
+                    await asyncio.shield(agent.turn)
+                assert [event["shape"] for event in client.ink] == expected
+                assert calls == int("clear" in expected or case == "lost_clear")
+                assert not client.commands and not agent._busy
+            finally:
+                if case == "lost_owner" and agent._active_turn is not None and agent._active_turn is not agent.turn:
+                    agent._active_turn.cancel()
+                    await asyncio.gather(agent._active_turn, return_exceptions=True)
+                    agent._active_turn = agent.turn
+
+    asyncio.run(run())

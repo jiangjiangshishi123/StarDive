@@ -936,6 +936,7 @@ class Session:
         self._openrouter_reasoning = ReasoningHint()
         self.display = 0
         self.live = None
+        self.ink_revision = 0  # A bare overlay clear must never retire a later drawing.
         self._detached_voice_job = None
         self._qwen_text_agent = None
         self._qwen_text_scope = None
@@ -1070,6 +1071,9 @@ class Session:
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
+            if kind == "ink.draw":
+                # Reserve the revision before send can yield to a successor.
+                self.ink_revision += 1
             replay = (
                 getattr(self.live, "replay", None)
                 if kind in ("live.transcript", "ink.draw", "computer.label.updated")
@@ -4527,7 +4531,7 @@ class Session:
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
-                            eou_default_silence_ms=450,
+                            eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
                     candidate_agent = QwenDirectLiveAgent(

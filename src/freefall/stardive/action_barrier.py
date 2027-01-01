@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§3.3) & protocol/client-contract/platform_params.json
 """Causal frame barrier, replay lock state, and wire-timing primitives for StarDive CUA.
 
 Consolidates per-turn action/frame synchronization logic into one pure-memory module:
@@ -21,6 +22,8 @@ from typing import Any
 
 from ..capture.ring import shows_after
 from ..types import Frame
+
+_PACED_TYPE_GAP_MS = 15  # clients/windows/src/keys.rs TYPE_GAP_MS
 
 
 class FrameCausality(str, Enum):
@@ -57,7 +60,7 @@ def is_proven_post_action_frame(
     return captured is not None and captured > client_at
 
 
-def command_ack_timeout_s(verb: str, *, wait_ms: float | None = None) -> float:
+def command_ack_timeout_s(verb: str, *, wait_ms: float | None = None, paced_type_chars: int = 0) -> float:
     """Verb-tiered timeout (seconds) when awaiting a client command receipt."""
     if verb == "open":
         return 15.0
@@ -67,8 +70,13 @@ def command_ack_timeout_s(verb: str, *, wait_ms: float | None = None) -> float:
         return 10.0
     if verb in ("wait", "timed_keys"):
         ms = max(0.0, float(wait_ms or 0.0))
-        return min(30.0, max(8.0, ms / 1000.0 + 5.0))
-    return 8.0
+    elif verb == "type" and paced_type_chars > 0:
+        # There is no pause after the last character.
+        ms = (paced_type_chars - 1) * _PACED_TYPE_GAP_MS
+    else:
+        return 8.0
+    # Timed plans need bounded room for scheduling, readback and the receipt.
+    return min(30.0, max(8.0, ms / 1000.0 + 5.0))
 
 
 @dataclass(frozen=True)

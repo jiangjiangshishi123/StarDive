@@ -164,6 +164,48 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "send money",
     "subscribe and pay",
     "payment",
+    // Live-streaming tipping, gifting, and virtual currency spending
+    "打赏",
+    "打賞",
+    "赞赏",
+    "讚賞",
+    "赏赐",
+    "賞賜",
+    "赠送",
+    "贈送",
+    "送礼物",
+    "送禮物",
+    "送礼",
+    "送禮",
+    "刷礼物",
+    "刷禮物",
+    "送出",
+    "投喂",
+    "投餵",
+    "投币",
+    "投幣",
+    "上舰",
+    "上艦",
+    "开通守护",
+    "開通守護",
+    "开守护",
+    "開守護",
+    "加粉丝团",
+    "加粉絲團",
+    "超级留言",
+    "超級留言",
+    "send gift",
+    "send a gift",
+    "gift now",
+    "tip now",
+    "send tip",
+    "send a tip",
+    "leave a tip",
+    "donate",
+    "donation",
+    "super chat",
+    "superchat",
+    "buy bits",
     // Financial trading, funds transfer, lending, FX, and transaction signing
     "买入",
     "買入",
@@ -531,6 +573,69 @@ const GENERIC_NAMES: &[&str] = &[
 fn safe_compound_exclusions(keyword: &str) -> &'static [&'static str] {
     match keyword {
         "支付" => &["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
+        "消费" => &[
+            "理性消费",
+            "消费记录",
+            "消费明细",
+            "消费规则",
+            "消费说明",
+            "消费提示",
+            "禁止消费",
+            "严禁消费",
+        ],
+        "消費" => &[
+            "理性消費",
+            "消費記錄",
+            "消費明細",
+            "消費規則",
+            "消費說明",
+            "消費提示",
+            "禁止消費",
+            "嚴禁消費",
+        ],
+        "打赏" => &["打赏记录", "打赏榜", "打赏明细", "打赏规则", "打赏设置", "打赏统计"],
+        "打賞" => &["打賞記錄", "打賞榜", "打賞明細", "打賞規則", "打賞設置", "打賞統計"],
+        "赞赏" => &["赞赏记录", "赞赏榜", "赞赏明细", "赞赏规则"],
+        "讚賞" => &["讚賞記錄", "讚賞榜", "讚賞明細", "讚賞規則"],
+        "赠送" => &["赠送记录", "赠送明细", "赠送规则", "赠送说明", "免费赠送"],
+        "贈送" => &["贈送記錄", "贈送明細", "贈送規則", "贈送說明", "免費贈送"],
+        "送礼物" => &["送礼物记录", "送礼物明细", "送礼物规则", "送礼物攻略", "送礼物清单"],
+        "送禮物" => &["送禮物記錄", "送禮物明細", "送禮物規則", "送禮物攻略", "送禮物清單"],
+        "送礼" => &[
+            "送礼物记录",
+            "送礼物明细",
+            "送礼物规则",
+            "送礼物攻略",
+            "送礼物清单",
+            "送礼记录",
+            "送礼明细",
+            "送礼规则",
+            "送礼攻略",
+            "送礼清单",
+        ],
+        "送禮" => &[
+            "送禮物記錄",
+            "送禮物明細",
+            "送禮物規則",
+            "送禮物攻略",
+            "送禮物清單",
+            "送禮記錄",
+            "送禮明細",
+            "送禮規則",
+            "送禮攻略",
+            "送禮清單",
+        ],
+        "送出" => &[
+            "已送出记录",
+            "已送出記錄",
+            "已送出",
+            "送出记录",
+            "送出明细",
+            "送出記錄",
+            "送出明細",
+        ],
+        "投币" => &["投币记录", "投币规则"],
+        "投幣" => &["投幣記錄", "投幣規則"],
         "清空" => &["清空搜索", "清空筛选", "清空过滤"],
         "清除" => &[
             "清除搜索",
@@ -945,6 +1050,143 @@ pub fn high_risk_window_context(snap: &AxTargetSnapshot, window_title: &str) -> 
     trimmed.chars().take(120).collect()
 }
 
+const VIRTUAL_CURRENCY_CANONICAL_KEYWORD: &str = "虚拟币消费";
+
+const VIRTUAL_CURRENCY_UNITS: &[&str] = &[
+    "钻石",
+    "鑽石",
+    "虎牙币",
+    "虎牙幣",
+    "抖币",
+    "抖幣",
+    "快币",
+    "快幣",
+    "金币",
+    "金幣",
+    "电池",
+    "電池",
+    "贝壳",
+    "貝殼",
+    "鱼翅",
+    "魚翅",
+    "钻",
+    "鑽",
+];
+
+const VIRTUAL_CURRENCY_BALANCE_PREFIXES: &[&str] = &["余额", "餘額", "剩余", "剩餘", "可用", "拥有", "持有"];
+
+const VIRTUAL_CURRENCY_BALANCE_OPTIONAL_WORDS: &[&str] = &[
+    "余额",
+    "餘額",
+    "数量",
+    "數量",
+    "钻石",
+    "鑽石",
+    "虎牙币",
+    "虎牙幣",
+    "抖币",
+    "抖幣",
+    "快币",
+    "快幣",
+    "金币",
+    "金幣",
+    "电池",
+    "電池",
+    "贝壳",
+    "貝殼",
+    "鱼翅",
+    "魚翅",
+    "钻",
+    "鑽",
+];
+
+const VIRTUAL_CURRENCY_READONLY_SUFFIXES: &[&str] = &[
+    "余额", "餘額", "剩余", "剩餘", "记录", "記錄", "明细", "明細", "规则", "規則", "说明", "說明",
+];
+
+fn trim_balance_separators(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '=' | '为' | '為'))
+}
+
+fn is_virtual_currency_balance_prefix(prefix: &str) -> bool {
+    let trimmed = trim_balance_separators(prefix);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if VIRTUAL_CURRENCY_BALANCE_PREFIXES.iter().any(|p| trimmed.ends_with(p)) {
+        return true;
+    }
+    for word in VIRTUAL_CURRENCY_BALANCE_OPTIONAL_WORDS {
+        if let Some(rest) = trimmed.strip_suffix(word) {
+            let without_word = trim_balance_separators(rest);
+            if VIRTUAL_CURRENCY_BALANCE_PREFIXES
+                .iter()
+                .any(|p| without_word.ends_with(p))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_virtual_currency_price(raw_text: &str) -> Option<&'static str> {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        }
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'.' {
+                i += 1;
+                continue;
+            }
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        while i + 3 < bytes.len()
+            && bytes[i] == b','
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && (i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit())
+        {
+            i += 4;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let rest_after_num = &text[i..];
+        let rest = rest_after_num.trim_start();
+        if let Some(unit) = VIRTUAL_CURRENCY_UNITS.iter().find(|u| rest.starts_with(**u)) {
+            let after_unit = rest[unit.len()..].trim_start();
+            let has_balance_prefix = is_virtual_currency_balance_prefix(&text[..num_start]);
+            let has_readonly_suffix = VIRTUAL_CURRENCY_READONLY_SUFFIXES
+                .iter()
+                .any(|s| after_unit.starts_with(s));
+            if !has_balance_prefix && !has_readonly_suffix {
+                return Some(VIRTUAL_CURRENCY_CANONICAL_KEYWORD);
+            }
+            let ws_len = rest_after_num.len() - rest.len();
+            i += ws_len + unit.len();
+        }
+    }
+    None
+}
+
 /// Match a high-risk keyword in a local accessibility snapshot (1:1 Mac semantics).
 pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> Option<&'static str> {
     let can_trigger_default = for_return_submit
@@ -960,10 +1202,16 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
             if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", "", true) {
                 return Some(m);
             }
-            if is_generic_or_empty(Some(&btn), false)
-                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
-            {
+            if let Some(m) = match_virtual_currency_price(&snap.default_button) {
                 return Some(m);
+            }
+            if is_generic_or_empty(Some(&btn), false) {
+                if let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true) {
+                    return Some(m);
+                }
+                if let Some(m) = match_virtual_currency_price(&snap.dialog) {
+                    return Some(m);
+                }
             }
         }
     }
@@ -996,15 +1244,22 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
     // Check passive send navigation exclusion on visible text only (matching macOS LocalAXGuard.swift),
     // while scanning full combined_text (including help & identifier) for risk keywords.
     let visible = snap.visible_text();
-    let include_send = !is_safe_send_navigation_label(&visible);
+    let is_passive_send_nav = is_safe_send_navigation_label(&visible);
+    let include_send = !is_passive_send_nav;
     let own_text = snap.combined_text();
     if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, &snap.help, include_send) {
         return Some(m);
     }
-    if !snap.dialog.is_empty()
-        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
-    {
+    if !is_passive_send_nav && let Some(m) = match_virtual_currency_price(&own_text) {
         return Some(m);
+    }
+    if !snap.dialog.is_empty() {
+        if let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true) {
+            return Some(m);
+        }
+        if let Some(m) = match_virtual_currency_price(&snap.dialog) {
+            return Some(m);
+        }
     }
     None
 }
@@ -1075,7 +1330,9 @@ pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static
 /// matching macOS `LocalAXGuard.shouldFailClosedOnAXFailure`).
 pub fn is_high_risk_dialog_text(dialog: &str) -> bool {
     let trimmed = dialog.trim();
-    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", "", true).is_some()
+    !trimmed.is_empty()
+        && (match_keyword_in_text(trimmed, trimmed, "", "", true).is_some()
+            || match_virtual_currency_price(trimmed).is_some())
 }
 
 /// True when a pointer command presses down or drags on a target control
@@ -1537,5 +1794,201 @@ mod tests {
         );
         assert_eq!(high_risk_window_context(&generic_with_id, "发送邮件"), "");
         assert_eq!(high_risk_window_context(&generic_with_id, "常规设置"), "");
+    }
+
+    #[test]
+    fn live_streaming_tipping_virtual_currency_and_unlabeled_gift_tile() {
+        for label in [
+            "打赏",
+            "打賞",
+            "赞赏",
+            "讚賞",
+            "赏赐",
+            "賞賜",
+            "赠送",
+            "贈送",
+            "送礼",
+            "送禮",
+            "送礼物",
+            "送禮物",
+            "刷礼物",
+            "刷禮物",
+            "送出",
+            "投喂",
+            "投餵",
+            "投币",
+            "投幣",
+            "上舰",
+            "上艦",
+            "开守护",
+            "開守護",
+            "开通守护",
+            "開通守護",
+            "加粉丝团",
+            "加粉絲團",
+            "超级留言",
+            "超級留言",
+            "Send Gift",
+            "Gift Now",
+            "Tip Now",
+            "Send Tip",
+            "Leave a Tip",
+            "Donate",
+            "Super Chat",
+            "SuperChat",
+            "Buy Bits",
+        ] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: label.into(),
+                ..Default::default()
+            };
+            assert!(match_risk_keyword(&snap, false).is_some(), "expected risk for {label}");
+        }
+
+        // Virtual currency pricing labels return the exact cross-platform canonical keyword "虚拟币消费".
+        for price_label in [
+            "亲吻 99钻",
+            "亲吻99钻",
+            "新年心愿 1888钻",
+            "1200钻",
+            "30000钻",
+            "1440钻石 ¥144",
+            "50电池",
+            "100电池",
+            "100抖币",
+            "50快币",
+            "100金币",
+            "100鱼翅",
+            "100虎牙币",
+            "余额 450 钻石 亲吻 99钻",
+        ] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: price_label.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                match_risk_keyword(&snap, false),
+                Some("虚拟币消费"),
+                "expected canonical 虚拟币消费 for {price_label}"
+            );
+        }
+
+        // Balance displays, livestream disclaimers, and read-only history/rules tabs stay safe.
+        for safe_label in [
+            "余额 450 钻石",
+            "餘額 450 鑽石",
+            "当前余额：450 钻",
+            "剩余 100 抖币",
+            "可用 500 金币",
+            "拥有 50 电池",
+            "持有 100 鱼翅",
+            "450 钻石余额",
+            "99钻记录",
+            "理性消费",
+            "理性消費",
+            "消费记录",
+            "消费明细",
+            "消费规则",
+            "消费说明",
+            "消费提示",
+            "禁止消费",
+            "严禁消费",
+            "嚴禁消費",
+            "未成年人禁止消费，请理性消费",
+            "打赏记录",
+            "打赏榜",
+            "打赏明细",
+            "打赏规则",
+            "打赏设置",
+            "打赏统计",
+            "打賞記錄",
+            "打賞榜",
+            "赞赏记录",
+            "讚賞明細",
+            "赠送记录",
+            "赠送明细",
+            "赠送规则",
+            "赠送说明",
+            "免费赠送",
+            "免費贈送",
+            "送礼记录",
+            "送礼明细",
+            "送礼规则",
+            "送礼攻略",
+            "送礼清单",
+            "送礼物记录",
+            "送禮物清單",
+            "已送出",
+            "送出记录",
+            "送出明细",
+            "已送出记录",
+            "投币记录",
+            "投币规则",
+            "投幣記錄",
+            "5000mAh 电池",
+            "80% 电池",
+        ] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: safe_label.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                match_risk_keyword(&snap, false),
+                None,
+                "unexpected risk match for {safe_label}"
+            );
+        }
+
+        // Text input value must never trigger virtual-currency pricing.
+        let edit = AxTargetSnapshot {
+            role: "Edit".into(),
+            title: "搜索".into(),
+            value: "亲吻 99钻".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&edit, false), None);
+
+        // Dialog mentioning virtual currency guards generic OK while Cancel backs out.
+        let ok_in_gift_dialog = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "确定".into(),
+            dialog: "确认送给主播 亲吻 99钻？".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&ok_in_gift_dialog, false), Some("虚拟币消费"));
+        assert!(is_high_risk_dialog_text("确认送给主播 亲吻 99钻？"));
+
+        let cancel_in_gift_dialog = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "取消".into(),
+            dialog: "确认送给主播 亲吻 99钻？".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&cancel_in_gift_dialog, false), None);
+
+        // Unlabeled web gift tile (AXGroup / AXImage) under sensitive_intent=true must fail closed.
+        for role in ["AXGroup", "AXImage"] {
+            let tile = AxTargetSnapshot {
+                role: role.into(),
+                identifier: "douyin-gift-tile".into(),
+                ..Default::default()
+            };
+            assert!(is_generic_or_empty(Some(&tile), false));
+            let dec = evaluate_outcome(&AxReadOutcome::Resolved(tile), true, false, true);
+            assert!(
+                matches!(
+                    dec,
+                    LocalRiskDecision::RequireReview {
+                        refusal_error: "local_ax_guard_cancelled",
+                        ref matched,
+                        ..
+                    } if matched == "generic_or_empty"
+                ),
+                "expected confirm review for unlabeled {role} under sensitive_intent=true, got {dec:?}"
+            );
+        }
     }
 }

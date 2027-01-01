@@ -2500,3 +2500,119 @@ def test_farfield_rms_skips_hold_and_absorbs_without_freezing_clicks_while_nearf
             assert dial.call_count == 1
 
     asyncio.run(run())
+
+
+def test_slow_brain_running_voice_steer_and_abort_via_busy_probe(monkeypatch):
+    """While a Codex slow-brain task is running (`_active_slow_brain_task` + `slow_brain_engine`):
+    - Near-field `follow_up` (e.g. '主题是新年贺词') and `steer` ('不对，改成蓝色简洁风格') call
+      `sb_engine.steer_task(active_sb, text)` directly instead of discarding via
+      `barge_in_followup_absorbed`, emit a non-final progress transcript, release HOLD, and keep
+      the running slow-brain task alive with 0 extra WS dials.
+    - Fillers ('嗯') and far-field speech stay silently absorbed without steering Codex.
+    - Explicit '停' (`abort`) invokes `sb_engine.interrupt_task(active_sb)` for 2-step hard stop."""
+    from freefall.stardive.agent_os.models import TaskRecord
+    from test_qwen_native_vad import _tone
+
+    FARFIELD = _tone(600)
+
+    class _FakeSlowBrainEngine:
+        def __init__(self) -> None:
+            self.steer_calls: list[tuple[TaskRecord, str]] = []
+            self.interrupt_calls: list[TaskRecord] = []
+
+        async def steer_task(self, task: TaskRecord, instruction: str) -> bool:
+            self.steer_calls.append((task, instruction))
+            return True
+
+        async def interrupt_task(self, task: TaskRecord) -> bool:
+            self.interrupt_calls.append(task)
+            return True
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "点击按钮", "reply": "click 500 500\ndone 校准完成\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (agent, _, mic, dial):
+            # Calibrate owner RMS on Turn 1.
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+            assert dial.call_count == 1
+            assert agent.native_vad._owner_speech_rms_p50 > 1500.0
+
+            # Simulate an active slow-brain Codex turn in flight.
+            fake_engine = _FakeSlowBrainEngine()
+            active_task = TaskRecord(
+                task_id="T-sb-ppt",
+                matter_id="M-sb",
+                goal="做个PPT",
+                status="running",
+                engine_kind="codex",
+                engine_thread_id="thr_sb",
+            )
+            agent.s.slow_brain_engine = fake_engine
+            agent.s._active_slow_brain_task = active_task
+            agent._busy = True
+
+            probe_text = ["主题是新年贺词"]
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result=probe_text[0])
+
+            # 1. `follow_up` supplement ("主题是新年贺词") -> steers Codex directly, NOT absorbed!
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: len(fake_engine.steer_calls) == 1 and agent.native_vad.current is None)
+            assert fake_engine.steer_calls[0] == (active_task, "主题是新年贺词")
+            assert fake_engine.interrupt_calls == []
+            assert agent.native_vad.barge_absorbed == 0
+            assert agent.holding_input() is False
+            assert dial.call_count == 1
+            steer_hints = [
+                e["data"]
+                for e in client.all_events
+                if e.get("type") == "live.transcript"
+                and e.get("data", {}).get("role") == "agent"
+                and e.get("data", {}).get("final") is False
+                and "已补充要求" in str(e.get("data", {}).get("text", ""))
+            ]
+            assert len(steer_hints) == 1
+
+            # 2. `steer` correction ("不对，改成蓝色简洁风格") -> also steers Codex without aborting!
+            probe_text[0] = "不对，改成蓝色简洁风格"
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: len(fake_engine.steer_calls) == 2 and agent.native_vad.current is None)
+            assert fake_engine.steer_calls[1] == (active_task, "不对，改成蓝色简洁风格")
+            assert fake_engine.interrupt_calls == []
+            assert agent.native_vad.barge_absorbed == 0
+            assert dial.call_count == 1
+
+            # 3. Filler ("嗯") -> absorbed silently, does NOT steer Codex.
+            probe_text[0] = "嗯"
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and agent.native_vad.current is None)
+            assert len(fake_engine.steer_calls) == 2
+            assert fake_engine.interrupt_calls == []
+
+            # 4. Far-field bystander speech -> absorbed silently, does NOT steer Codex.
+            probe_text[0] = "主题是随便写"
+            await mic.feed(10, FARFIELD)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 2 and agent.native_vad.current is None)
+            assert len(fake_engine.steer_calls) == 2
+            assert fake_engine.interrupt_calls == []
+
+            # 5. Explicit stop ("停") -> invokes 2-step hard stop `interrupt_task(active_task)`!
+            probe_text[0] = "停"
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: len(fake_engine.interrupt_calls) == 1 and agent.native_vad.barge_aborts == 1)
+            assert fake_engine.interrupt_calls[0] is active_task
+            assert client.answers[-1] == "已停止"
+            assert dial.call_count == 1
+
+            agent.s._active_slow_brain_task = None
+            agent._busy = False
+
+    asyncio.run(run())

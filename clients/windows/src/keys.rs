@@ -221,7 +221,7 @@ pub fn typed(text: &str) -> Vec<Typed> {
 /// of 3 2,000-character runs (1,993/2,000 chars, edit distance 10). Keep the
 /// full 15 ms pause at every length. The brain refuses a Windows Drive `type`
 /// line over 1,000 characters (`WINDOWS_DRIVE_TYPE_CHARS` in `dispatch.py`), so
-/// a line takes at most about 15 s, inside its 30 s wait for the command.
+/// its receipt deadline includes up to 999 pauses plus scheduling and readback time.
 pub const TYPE_GAP_MS: u64 = 15;
 
 /// Drive mode types one character per SendInput call, with [`TYPE_GAP_MS`]
@@ -1630,7 +1630,7 @@ mod tests {
         assert_eq!(crlf_pauses.len(), 999);
         assert!(crlf_pauses.iter().all(|&ms| ms == TYPE_GAP_MS));
         // The longest line the brain sends Windows Drive (1,000 characters)
-        // pauses at most half of the brain's 30 s wait for the command.
+        // includes 999 pauses in its receipt deadline.
         let max_pauses_ms: u64 = pause_list("a".repeat(1_000)).into_iter().sum();
         assert_eq!(max_pauses_ms, 999 * TYPE_GAP_MS);
         assert!(max_pauses_ms <= 15_000);

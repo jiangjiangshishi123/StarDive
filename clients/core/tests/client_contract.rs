@@ -1867,6 +1867,7 @@ fn live_temporary_ink_respects_annotation_epoch_and_clears_only_the_overlay() {
 
     let fixture: Value = load_contract_json("live_ink_cases.json");
     let events = fixture["events"].as_array().unwrap();
+    assert_eq!(fixture["interrupted_after_label"], json!(["text", "clear"]));
     assert_eq!(events.len(), 2);
     let BrainEvent::InkDraw(label) = BrainEvent::parse(&events[0].to_string()).unwrap() else {
         panic!("expected a temporary ink label");
@@ -2248,6 +2249,27 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
         *task_id_events.lock().unwrap(),
         vec![Some("t-1".to_string()), Some("t-2".to_string()), None]
     );
+}
+
+#[test]
+fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("file_fallback_cases.json");
+    let BrainEvent::Error(text) = BrainEvent::parse(&file["text"].to_string()).unwrap() else {
+        panic!("expected a standalone task failure");
+    };
+    let BrainEvent::LiveTranscript(live) = BrainEvent::parse(&file["live"].to_string()).unwrap() else {
+        panic!("expected a non-final Live notice");
+    };
+    assert_eq!(text.code, "task");
+    assert_eq!(text.category.as_deref(), Some("task"));
+    assert_eq!(text.terminal, Some(true));
+    assert_eq!(text.message, "未能确认文件已生成。");
+    assert_eq!(live.role, brain::Speaker::Agent);
+    assert_eq!(live.is_final, Some(false));
+    assert_eq!(live.text, text.message);
+    assert!(live.kind.is_none());
 }
 
 #[test]
