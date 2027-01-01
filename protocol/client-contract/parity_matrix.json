@@ -373,6 +373,26 @@
       }
     },
     {
+      "id": "CAP-FILE-01",
+      "area": "ux",
+      "rule": "R-FILE-01",
+      "summary": "An unverified zero-action file claim ends incomplete. Standalone text gets a task error. Live speech and manual text get a non-final notice without a completion count or successful history.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/stardive/engines/codex.py", "src/freefall/stardive/focus_policy.py"],
+        "tests": ["tests/test_qwen_file_fallback.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallAppTests/ContinuityTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/windows-app/tests/compose.cjs"]
+      }
+    },
+    {
       "id": "CAP-UX-03",
       "area": "ux",
       "rule": "R-PROD-14",

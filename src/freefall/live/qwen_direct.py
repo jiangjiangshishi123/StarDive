@@ -635,6 +635,21 @@ _POST_ACTION_SETTLE_CAP_S = 0.35
 _POST_ACTION_SETTLE_MAX_HOPS = 4
 _OPEN_APP_OBS_BUDGET_S = 4.0
 
+# The file engine also handles inline drafts. Require an output request
+# naming a file or document format in the same clause, not a topic like "PPT 大纲".
+_FILE_OUTPUT_TARGET = re.compile(
+    r"(?:(?:生成|制作|输出|修改|做|写成|整理成|导出[成为]|(?:编?写|整理)一份)[^，,。；;！？!?]{0,24}?|"
+    r"(?:编?写|整理)(?:[^，,。；;！？!?]{0,16}(?:汇报|报告|总结))?\s*)"
+    r"(?:(?<![a-z])(?:pptx?|excel|xlsx|csv|pdf|word|docx)(?:\s*(?:文件|文档|报告|文稿|表格))?|"
+    r"(?:幻灯片|演示文稿)(?:文件)?|(?:报告|表格|代码|脚本|程序|网页|html|markdown)\s*文件)"
+    r"(?:\s*(?:发)?给我)?(?:\s*(?:吧|好吗|谢谢))?(?=\s*(?:$|[，,。.!！?？、；;]|(?:并|后)?保存[到为]))",
+    re.I,
+)
+
+_FILE_OUTPUT_EXCLUDED = re.compile(
+    r"(?:如何|怎么|不要|不用|无需|不需要|别)[^，,。；;！？!?]{0,8}(?:生成|制作|输出|文件|附件)"
+)
+
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?P<phrase>允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
     r"allow(?:\s+once)?|approve|confirm|yes|ok|okay|send(?:\s+it)?|go\s+ahead|proceed)[。！!.,，\s]*$",
@@ -6734,6 +6749,46 @@ class QwenDirectLiveAgent:
         turn_uploaded_frames: list[Frame] = []
         turn_discard_retired = False
 
+        def unverified_file_claim(violation: str | None) -> bool:
+            # "deliverable" already requires a writable turn with zero actions. Read
+            # the current final request here, after any late transcript, never a prior goal.
+            if violation != "deliverable" or getattr(self.s, "readonly_mode", False):
+                return False
+            from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+            request = (
+                user_note
+                if text_input
+                else (native_vad_turn.transcript if native_vad_turn is not None else local_transcript)
+            )
+            return bool(
+                request
+                and _FILE_OUTPUT_TARGET.search(request)
+                and not _FILE_OUTPUT_EXCLUDED.search(request)
+                and not is_readonly_intent(request)
+                and is_codex_slow_brain_intent(request)
+            )
+
+        async def report_hollow_reply(violation: str | None) -> None:
+            nonlocal hollow_unexecuted_done, zero_action_plain_reply
+            hollow_unexecuted_done = True
+            zero_action_plain_reply = True
+            if native_vad_turn is not None:
+                native_vad_turn.reply_emitted = True
+            if violation == "deliverable":
+                message = "未能确认文件已生成。"
+                if text_input and self is getattr(self.s, "_qwen_text_agent", None):
+                    await self._emit_action_failure(message, text_input=True)
+                else:
+                    # Live also accepts typed requests. A final answer counts as
+                    # success and a terminal error can hide the next Live reply.
+                    await self.s.emit("live.transcript", role="agent", text=message, final=False)
+                return
+            await self._emit_reply(
+                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
+                text_input=text_input,
+            )
+
         def _can_notify_frame_held() -> bool:
             return (
                 not self._cancel_event.is_set()
@@ -8089,7 +8144,7 @@ class QwenDirectLiveAgent:
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
-                    nonlocal hollow_unexecuted_done, zero_action_plain_reply, turn_dispatched_action
+                    nonlocal turn_dispatched_action
                     nonlocal calc_func_type_guard_retries
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
@@ -8713,6 +8768,7 @@ class QwenDirectLiveAgent:
                                 is not None
                                 and (
                                     (hollow_done_retries < 1 and step_has_verify_budget)
+                                    or unverified_file_claim(hollow_violation)
                                     or (
                                         hollow_violation in ("action_claim", "unexecuted_intent", "promise")
                                         and not (
@@ -8750,14 +8806,7 @@ class QwenDirectLiveAgent:
                                         )
                                     rcpt, control = "hollow_done_retry", "observe"
                                 else:
-                                    hollow_unexecuted_done = True
-                                    zero_action_plain_reply = True
-                                    if native_vad_turn is not None:
-                                        native_vad_turn.reply_emitted = True
-                                    await self._emit_reply(
-                                        "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
-                                        text_input=text_input,
-                                    )
+                                    await report_hollow_reply(hollow_violation)
                                     replied_this_step = True
                                     rcpt, control = "hollow_done_retry", "incomplete"
                             elif (
@@ -10564,13 +10613,11 @@ class QwenDirectLiveAgent:
                             executed.append("hollow_done_retry")
                             control = "observe"
                             terminal = False
-                        elif (
+                        elif unverified_file_claim(plain_violation) or (
                             plain_violation in ("action_claim", "unexecuted_intent", "promise")
                             and not turn_acted
                             and not readonly_intent
                         ):
-                            hollow_unexecuted_done = True
-                            zero_action_plain_reply = True
                             if (
                                 step_native_turn is not None
                                 and step_native_turn.output_ids
@@ -10578,12 +10625,7 @@ class QwenDirectLiveAgent:
                             ):
                                 with suppress(Exception):
                                     await self.adapter.discard_native_output(set(step_native_turn.output_ids))
-                            if native_vad_turn is not None:
-                                native_vad_turn.reply_emitted = True
-                            await self._emit_reply(
-                                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
-                                text_input=text_input,
-                            )
+                            await report_hollow_reply(plain_violation)
                             executed.append("hollow_done_retry")
                             control = "incomplete"
                             terminal = True
