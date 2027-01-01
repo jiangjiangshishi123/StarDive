@@ -6,25 +6,24 @@ import math
 import re
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
-from ..stardive.action_barrier import _valid_nonneg_client_ts
-from ..stardive.intent import references_history, references_previous_answer
-from ..stardive.vision import (
-    REALTIME_MAX_IMAGE_BYTES,
-    TILE_GRID_COLS,
-    TILE_GRID_ROWS,
-    ScaledFrame,
-    frame_diff_tiles,
-    passthrough_jpeg,
-    same_surface_geometry,
-    scale_frame,
-)
 from ..types import Frame
 
+# Initializing stardive loads the realtime adapter, which imports this module.
+# Keep its runtime helpers local to the methods that use them.
 if TYPE_CHECKING:
     from ..stardive.context import TurnRecord
+    from ..stardive.vision import ScaledFrame
     from .qwen_direct import QwenDirectLiveAgent, _TurnAuthority
+
+
+class _ReplacementOptions(TypedDict):
+    frame_ts: float
+    seq: int
+    tier: str
+    budget_tokens: int
+    max_bytes: int
 
 
 class ViewUnavailable(Exception):
@@ -33,6 +32,8 @@ class ViewUnavailable(Exception):
 
 def refers_to_current_screen(text: str) -> bool:
     """Narrow an already read-only request to the visible surface, excluding recall."""
+    from ..stardive.intent import references_history, references_previous_answer
+
     return bool(
         re.search(r"屏幕|画面|页面|界面|当前窗口|这个窗口|这页|当前页|\b(?:screen|page|window)\b", text, re.I)
         and not references_history(text)
@@ -56,7 +57,7 @@ class ReadonlyView:
         self.record: TurnRecord | None = None
         self.reprepared = False
         self.sent = False
-        self.track = []
+        self.track: list[tuple[Frame, int, int, int | None]] = []
 
     def _target(self):
         a = self.agent
@@ -99,6 +100,8 @@ class ReadonlyView:
         self.can_refresh = can_refresh
 
     def check_authority(self) -> None:
+        from ..stardive.vision import same_surface_geometry
+
         a = self.agent
         s = a.s
         if (
@@ -117,6 +120,8 @@ class ReadonlyView:
             raise ViewUnavailable
 
     def _changed(self, before: Frame, after: Frame, now: float) -> bool:
+        from ..stardive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, frame_diff_tiles
+
         # Lossless interior edits (e.g. a single digit) can round to zero in a tile average.
         tiles, overflow = frame_diff_tiles(after)
         if overflow or (
@@ -134,6 +139,7 @@ class ReadonlyView:
 
     def check(self, *, allow_refresh: bool = False) -> Frame | None:
         from ..server.dispatch import _approval_mismatch
+        from ..stardive.action_barrier import _valid_nonneg_client_ts
 
         self.check_authority()
         a = self.agent
@@ -199,9 +205,11 @@ class ReadonlyView:
         if rec is None or rec.frame is None or rec.frame.seq != self.source.seq:
             raise ViewUnavailable
         if replacement is not None:
+            from ..stardive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
+
             self.reprepared = True
             self.source = replacement
-            opts = dict(
+            opts: _ReplacementOptions = dict(
                 frame_ts=replacement.t,
                 seq=replacement.seq,
                 tier="cruise",

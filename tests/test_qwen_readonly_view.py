@@ -6,6 +6,9 @@ import asyncio
 import base64
 import io
 import json
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,6 +28,21 @@ TEXT = "conversation.item.create"
 GENERATE = "response.create"
 FIRST = _jpeg(color=(178, 32, 39))
 SECOND = _jpeg(color=(31, 59, 179))
+
+
+def test_readonly_view_imports_before_realtime_adapter(tmp_path):
+    # The session imports above would otherwise hide a circular import on first use.
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from freefall.live.qwen_readonly import ReadonlyView, ViewUnavailable\n"
+        "from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter\n"
+    )
+    env = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, str(src)], cwd=tmp_path, env=env, check=True, timeout=20)
 
 
 def _patch(box):

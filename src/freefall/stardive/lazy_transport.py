@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, TypedDict
 
 from freefall.live.qwen_readonly import ReadonlyView
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
@@ -18,6 +18,10 @@ from freefall.stardive.vision import ScaledFrame
 
 _log = logging.getLogger(__name__)
 MAX_TURN_QUEUE_ITEMS = 32_768  # >10 min of 20ms packets; last slot reserved for _Commit
+
+
+class _ViewArgs(TypedDict, total=False):
+    readonly_view: ReadonlyView
 
 
 @dataclass
@@ -461,13 +465,14 @@ class LazyTransport:
         audio_pcm = request.audio_pcm
         if audio_pcm is not None and len(audio_pcm) % 2:
             raise ValueError("invalid audio length")
+        view_args: _ViewArgs = {"readonly_view": request.readonly_view} if request.readonly_view is not None else {}
         async for delta in self._adapter.stream_turn(
             context=self._context,
             frame=request.frame,
             user_text=request.user_text,
             audio_pcm=audio_pcm,
             required_prefix_bytes=t.size,
-            **({"readonly_view": request.readonly_view} if request.readonly_view is not None else {}),
+            **view_args,
         ):
             self._check(t)
             if request.on_delta:
