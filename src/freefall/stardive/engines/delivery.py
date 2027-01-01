@@ -30,11 +30,38 @@ _FORMATS = {
     ),
 }
 _KNOWN_OUTPUTS = set().union(*_FORMATS.values(), {".txt", ".json", ".xml", ".zip", ".png", ".jpg", ".svg", ".css"})
+_CHINESE_COUNTS = {word: number for number, word in enumerate("一二三四五六七八九十", 1)}
+_OUTPUT_VERB = re.compile(r"导出|另存|转换|转成|转为|保存为|制作|生成|编写|输出|做|写")
+_FILE_COUNT = re.compile(r"([0-9]+|[两一二三四五六七八九十百千几多若干]+)\s*(?:份|个)\s*$")
 
 
 def _output_request(goal: str) -> str:
-    # A conversion can mention an input format before the requested output.
-    return re.split(r"导出|另存|转换|转成|转为|保存为|制作|生成|编写|输出|做一份", goal.lower())[-1].strip()
+    # Only the prefix before the first output verb can be discarded as source
+    # context. Later verbs introduce additional required outputs.
+    clauses = _OUTPUT_VERB.split(goal.lower())
+    return "\n".join(clauses[1:] or clauses).strip()
+
+
+def _required_count(output: str, pattern: str) -> int | None:
+    """Count explicit file quantities by format, never pages or slides."""
+    required = 0
+    for clause in output.splitlines():
+        mentions = list(re.finditer(rf"(?<![a-z])(?:{pattern})(?![a-z])", clause))
+        if not mentions:
+            continue
+        quantity = 0
+        for mention in mentions:
+            count = _FILE_COUNT.search(clause[: mention.start()])
+            if not count:
+                continue
+            raw = count[1].replace("两", "二")
+            n = int(raw) if raw.isdecimal() else _CHINESE_COUNTS.get(raw, 0)
+            if n < 1:
+                return None
+            quantity += n
+        # Repeating a format in a filename or description is not a new request.
+        required += max(1, quantity)
+    return required
 
 
 def _named_outputs(output: str) -> set[str]:
@@ -50,12 +77,14 @@ def _matches_goal(goal: str, files: set[Path]) -> bool:
     output = _output_request(goal)
     if not files or not _named_outputs(output).issubset(p.name.lower() for p in files):
         return False
-    suffixes = {p.suffix.lower() for p in files}
-    return suffixes.issubset(_KNOWN_OUTPUTS) and all(
-        suffixes & allowed
-        for pattern, allowed in _FORMATS.items()
-        if re.search(rf"(?<![a-z])(?:{pattern})(?![a-z])", output)
-    )
+    suffixes = [p.suffix.lower() for p in files]
+    if not _KNOWN_OUTPUTS.issuperset(suffixes):
+        return False
+    for pattern, allowed in _FORMATS.items():
+        needed = _required_count(output, pattern)
+        if needed is None or sum(suffix in allowed for suffix in suffixes) < needed:
+            return False
+    return True
 
 
 def _workspace_path(workdir: Path, name: str) -> Path | None:

@@ -748,3 +748,50 @@ def test_closed_store_during_handoff_never_masks_cancellation(monkeypatch, tmp_p
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "goal,files,complete",
+    [
+        ("帮我生成一份 PPT 并输出一份 PDF", ("only.pdf",), False),
+        ("帮我生成一份 PPT 并输出一份 PDF", ("deck.pptx", "copy.pdf"), True),
+        ("帮我生成一个 Excel 表格，再制作汇报 PPT", ("deck.pptx",), False),
+        ("帮我生成一个 Excel 表格，再制作汇报 PPT", ("sheet.xlsx", "deck.pptx"), True),
+        ("帮我做两份PPT", ("deck.pptx",), False),
+        ("帮我做两份PPT", ("deck.pptx", "second.pptx"), True),
+        ("生成两个 CSV 文件", ("first.csv",), False),
+        ("生成两个 CSV 文件", ("first.csv", "second.csv"), True),
+        ("帮我生成 2 份 PPT 和 1 份 PDF", ("deck.pptx", "copy.pdf", "extra.pdf"), False),
+        ("帮我生成 2 份 PPT 和 1 份 PDF", ("deck.pptx", "second.pptx", "copy.pdf"), True),
+        ("帮我做两页 PPT", ("deck.pptx",), True),
+        ("根据 PDF 内容生成一份 Excel 表", ("sheet.xlsx",), True),
+        ("帮我写两份 PPT 并制作一份 PPT", ("deck.pptx", "second.pptx"), False),
+        ("帮我写两份 PPT 并制作一份 PPT", ("deck.pptx", "second.pptx", "third.pptx"), True),
+        ("帮我做几份 PPT", ("deck.pptx",), False),
+        ("用 Codex 把年度 PPT 导出为一份 PDF", ("copy.pdf",), True),
+    ],
+)
+def test_live_text_requires_every_output_and_requested_count(monkeypatch, tmp_path, goal, files, complete):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        events = [_item(type="fileChange", path=name) for name in files]
+        rpc = _Rpc([*events, _end(status="completed")], files=files)
+        engine._client_factory = lambda wd: rpc
+        try:
+            await agent.run_text_once(goal)
+            assert rpc.requests.count("turn/start") == 1
+            agent._try_slow_brain_qa.assert_not_awaited()
+            assert not agent.adapter.turn_texts
+            store = agent.s.coordinator.store
+            (saved,) = store.list_tasks()
+            assert saved.status == ("completed" if complete else "unknown")
+            assert store.get_engine_run(saved.run_id).status == saved.status
+            assert len(store.list_artifacts()) == (len(files) if complete else 0)
+            replies = [m for m in ws.messages if m["type"] in ("say", "error")]
+            assert [m["type"] for m in replies] == (["say"] if complete else ["error"])
+            if not complete:
+                assert replies[0]["data"]["terminal"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
