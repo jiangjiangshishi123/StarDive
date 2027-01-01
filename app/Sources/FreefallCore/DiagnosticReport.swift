@@ -210,7 +210,11 @@ public enum DiagnosticReport {
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
         "tier": ["cruise", "inspect", "recalled", "other"],
-        "inspect_src": ["none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn", "other"],
+        "inspect_src": [
+            "none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn",
+            "pre_click_roi", "sticky_roi", "roi_coord_echo", "done_hires_verify", "watchdog", "other",
+        ],
+        "cancel_why": ["voice_barge_in", "user_takeover", "superseded", "cancel_tools", "frame_held", "other"],
         "hires": ["none", "ok", "same_res", "timeout", "no_cap", "blocked", "cancelled", "other"],
         "ctrl": ["continue", "observe", "inspect", "recall", "done", "asked", "failed", "blocked", "cancelled", "other"],
         "step_cause": ["initial", "post_input", "no_visual_change", "verified_input", "verify_done", "inspect",
@@ -232,7 +236,7 @@ public enum DiagnosticReport {
     private static let agentTraceIntKeys: Set<String> = [
         "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
-        "cmds", "roi_blk", "barge", "ws_roll", "compactions",
+        "cmds", "roi_blk", "barge", "barge_abs", "barge_abt", "barge_coa", "ws_roll", "compactions",
         "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
         "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
         "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
@@ -241,7 +245,8 @@ public enum DiagnosticReport {
 
     private static let agentTraceVerbs: Set<String> = [
         "click", "double", "double_click", "right_click", "move", "drag", "scroll",
-        "type", "key", "press", "open", "wait", "inspect", "ask", "note", "task",
+        "type", "key", "press", "combo", "timed_keys", "hold_key", "release_key", "hold", "release",
+        "open", "wait", "inspect", "ask", "note", "task",
         "say", "load_history", "draw_box", "draw_circle", "draw_arrow", "draw_line",
         "draw_label", "draw_ink", "highlight", "copy", "clear", "done", "none", "other",
     ]
@@ -250,17 +255,21 @@ public enum DiagnosticReport {
         "ok", "dispatched", "dispatched_no_visual_change", "verified", "waited", "scheduled_inspect", "recalled",
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
         "no_command_retry", "loop_blocked_same_zone", "focus_in_recipient_field", "focus_in_subject_field",
-        "no_change_done_retry", "pre_click_not_executed", "roi_coord_frame_mismatch",
-        "own_floating_window", "overlay_draw_in_canvas_task", "ai_meta_text_in_type", "calc_word_func_in_type", "skipped_roi_mutated",
+        "no_change_done_retry", "pre_click_not_executed", "done_needs_hires_verify", "hollow_done_retry",
+        "roi_coord_frame_mismatch",
+        "own_floating_window", "overlay_draw_in_canvas_task", "ai_meta_text_in_type", "user_utterance_echo_in_type",
+        "calc_word_func_in_type", "skipped_roi_mutated",
         "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
         "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
+        "combo_dispatched", "combo_aborted", "combo_aborted_unknown", "empty_combo", "timed_keys_unsupported",
+        "mode_unavailable", "combo_rejected",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "post_permission_denied", "denied", "error", "none", "other",
     ]
 
     private static let agentTraceCaps: Set<String> = [
-        "frame_inspect", "tile_grid", "ax", "direct", "jev", "none",
+        "frame_inspect", "tile_grid", "ax", "timed_keys", "direct", "jev", "none",
     ]
 
     private static let agentTraceErrors: Set<String> = [

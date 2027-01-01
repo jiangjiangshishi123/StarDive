@@ -992,7 +992,7 @@ def test_round1_regressions_typed_continuations_secrets_roi_fallback_and_dialogu
         peer4c = _NativeVadPeer(vad_replies=[], manual_replies=["done 270\n"], vad_trigger_audio_bytes=3200)
         peer4d = _NativeVadPeer(vad_replies=[], manual_replies=["done 北京晴\n"], vad_trigger_audio_bytes=3200)
         peer4e = _NativeVadPeer(vad_replies=[], manual_replies=["ask 几点开始？\n"], vad_trigger_audio_bytes=3200)
-        peer4f = _NativeVadPeer(vad_replies=[], manual_replies=["done 已完成\n"], vad_trigger_audio_bytes=3200)
+        peer4f = _NativeVadPeer(vad_replies=[], manual_replies=["done 收到记事本请求\n"], vad_trigger_audio_bytes=3200)
         async with _native_live(monkeypatch, [peer4a, peer4b, peer4c, peer4d, peer4e, peer4f], client=client4) as (
             agent,
             _,
@@ -1086,7 +1086,7 @@ def test_self_quit_and_spoken_fallback_confirm_isolation_parity(monkeypatch):
     async def run():
         client = _client(monkeypatch)
         peer1 = _NativeVadPeer(vad_replies=[], manual_replies=["done 已删掉\n"], vad_trigger_audio_bytes=3200)
-        peer2 = _NativeVadPeer(vad_replies=[], manual_replies=["done 已打开\n"], vad_trigger_audio_bytes=3200)
+        peer2 = _NativeVadPeer(vad_replies=[], manual_replies=["done 收到\n"], vad_trigger_audio_bytes=3200)
         async with _native_live(monkeypatch, [peer1, peer2], client=client) as (agent, _, _mic, _dial):
             agent.s.capabilities.add("app.quit")
             agent.s.owner = True

@@ -64,7 +64,7 @@ def test_independent_voice_turn_resets_polluted_ws_after_server_retained_image_t
     async def run():
         client = _client(monkeypatch)
         peer1 = _DashScopeImageUsagePeer(
-            vad_replies=[{"transcript": "点中间按钮", "reply": "done 第一轮完成\n"}],
+            vad_replies=[{"transcript": "屏幕中间是什么", "reply": "done 第一轮完成\n"}],
             video_tokens_on_vad=620,
             video_tokens_on_manual=0,
             vad_trigger_audio_bytes=3200,
@@ -656,7 +656,7 @@ def test_zero_side_effect_preemption_runs_clean_independent_turn_with_safe_fragm
             vad_trigger_audio_bytes=3200,
         )
         peer_s2 = _DashScopeImageUsagePeer(
-            vad_replies=[{"transcript": "打开计算器", "reply": "done 已打开\n"}],
+            vad_replies=[{"transcript": "打开计算器", "reply": "done 当前桌面已有计算器\n"}],
             vad_trigger_audio_bytes=3200,
         )
         async with _native_live(monkeypatch, [peer_s1, peer_s2], client=client_s) as (agent, _, mic, dial):
@@ -665,7 +665,9 @@ def test_zero_side_effect_preemption_runs_clean_independent_turn_with_safe_fragm
                 lambda: agent.native_vad.active is not None and "MyS3cret!99" in agent.native_vad.active.transcript
             )
             await mic.feed(12, VOICE)
-            await _until(lambda: agent.turn is not None and agent.turn.done() and "已打开" in client_s.answers)
+            await _until(
+                lambda: agent.turn is not None and agent.turn.done() and "当前桌面已有计算器" in client_s.answers
+            )
 
             assert dial.call_count == 2
             assert agent.stats["barge_ins"] == 0
@@ -746,7 +748,7 @@ def test_independent_voice_turn_clears_stale_ltm_recall_query_and_step1_keeps_cl
 
         client = _client(monkeypatch)
         peer1 = _DashScopeImageUsagePeer(
-            vad_replies=[{"transcript": "帮我打开计算器", "reply": "done 好的\n"}],
+            vad_replies=[{"transcript": "帮我打开计算器", "reply": "done 270\n"}],
             manual_replies=["done 270\n", "done 已处理\n"],
             video_tokens_on_vad=620,
             vad_trigger_audio_bytes=3200,
@@ -1678,7 +1680,7 @@ def test_round2_codex_adversarial_regressions(monkeypatch):
             vad_trigger_audio_bytes=3200,
         )
         peer_res_b = _DashScopeImageUsagePeer(
-            vad_replies=[{"transcript": "嗯点上面那个", "reply": "done 已改点上面那个\n"}],
+            vad_replies=[{"transcript": "嗯点上面那个", "reply": "done 收到目标：上面那个\n"}],
             vad_trigger_audio_bytes=3200,
         )
         async with _native_live(monkeypatch, [peer_res_a, peer_res_b], client=client_res) as (
@@ -1704,7 +1706,7 @@ def test_round2_codex_adversarial_regressions(monkeypatch):
             # User resumes speaking BEFORE first probe finishes!
             await mic.feed(12, VOICE)
             res_gate.set()
-            await _until(lambda: "已改点上面那个" in client_res.answers and not agent._busy)
+            await _until(lambda: "收到目标：上面那个" in client_res.answers and not agent._busy)
             assert agent.stats["barge_absorbed"] == 0
             assert client_res.commands == ["click 320 200"]
 
@@ -2120,5 +2122,381 @@ def test_round4_codex_adversarial_regressions(monkeypatch):
                 await asyncio.sleep(0.005)
             await _until(lambda: _audio_append_count() > before_audio)
             assert cur.tx_task is None or not cur.tx_task.done() or any("已改" in ans for ans in client_cont.answers)
+
+    asyncio.run(run())
+
+
+def test_noisy_office_cold_probe_timeout_farfield_does_not_kill_active_turn(monkeypatch):
+    """Cold-load probe timeout (`text=None`) with far-field or low-energy noise must release HOLD,
+    increment `barge_absorbed`, and NEVER fail-open to cancel the active turn."""
+    from freefall.audio import local_speech
+    from test_qwen_native_vad import _tone
+
+    FARFIELD = _tone(600)  # RMS ~424 (< 35% of VOICE ~2121 and < 600 cold threshold)
+
+    async def run():
+        # Case 1: Injected probe returns None (simulated timeout) on far-field noise -> absorbed!
+        hold_step1 = asyncio.Event()
+        client1 = _client(monkeypatch)
+        peer1 = _NativeVadPeer(
+            vad_replies=[{"transcript": "帮我点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n", "done 两个都点完了\n"],
+            hold_manual_event=hold_step1,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, dial):
+            probe_calls = [0]
+
+            async def _timeout_probe(_pcm: bytes) -> str | None:
+                probe_calls[0] += 1
+                return None
+
+            agent.native_vad._busy_probe_transcriber = _timeout_probe
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer1.sent))
+            assert agent.native_vad._owner_speech_rms_p50 > 1500.0
+            assert client1.commands == ["click 320 200"]
+
+            # Far-field noise triggers non-blocking probe which returns None -> must NOT kill Turn 1!
+            await mic.feed(10, FARFIELD)
+            assert agent.holding_input() is False
+            await mic.feed(10, SILENCE)
+            await _until(lambda: probe_calls[0] >= 1 and agent.native_vad.barge_absorbed == 1)
+
+            assert agent.stats["barge_ins"] == 0
+            assert agent.stats["barge_absorbed"] == 1
+            assert dial.call_count == 1
+            hold_step1.set()
+            await _until(lambda: agent.turn is not None and agent.turn.done() and not agent._busy)
+            assert client1.commands == ["click 320 200", "click 576 360"]
+            assert client1.answers == ["两个都点完了"]
+
+        # Case 2: Cold bundled SenseVoice (`is_loaded == False`, `_busy_probe_transcriber is None`)
+        # times out on low-energy noise even before owner baseline is calibrated (text Turn 1) -> absorbed!
+        hold_step2 = asyncio.Event()
+        client2 = _client(monkeypatch)
+        peer2 = _NativeVadPeer(
+            manual_replies=["click 500 500\n", "done 文字任务完成\n"],
+            hold_manual_event=hold_step2,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer2], client=client2) as (agent, _, mic, dial):
+            monkeypatch.setattr(local_speech, "_model", None)
+            monkeypatch.setattr(local_speech, "is_bundled", lambda _spec: True)
+            monkeypatch.setattr(local_speech, "runtime_available", lambda _spec: True)
+
+            class _SlowColdLocal:
+                def __init__(self, _spec: str):
+                    pass
+
+                async def transcribe(self, _pcm: bytes, _rate: int) -> str:
+                    raise TimeoutError("cold_load_timeout")
+
+            monkeypatch.setattr(local_speech, "LocalTranscription", _SlowColdLocal)
+            assert agent.submit_text("帮我点一下中间")
+            await _until(lambda: any(e["type"] == "response.create" for e in peer2.sent))
+            assert agent.native_vad._owner_speech_rms_p50 == 0.0
+
+            await mic.feed(10, FARFIELD)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and not agent.holding_input())
+
+            assert agent.stats["barge_ins"] == 0
+            assert dial.call_count == 1
+            hold_step2.set()
+            await _until(lambda: agent.turn is not None and agent.turn.done() and not agent._busy)
+            assert client2.commands == ["click 320 200"]
+            assert any("文字任务完成" in json.dumps(e, ensure_ascii=False) for e in client2.all_events)
+
+    asyncio.run(run())
+
+
+def test_noisy_office_chatter_and_prolonged_absorb_survive_while_stop_and_steer_work(monkeypatch):
+    """Background office chatter (`follow_up` like '明天中午一起吃火锅吧') and prolonged `absorb`
+    (> 1.0s of '哈哈哈'/'嗯嗯嗯') must NEVER cancel the active turn, while explicit '停' and
+    mid-task steering ('不对，点上面那个', '不要点左边的，点右边的', '别发给张三，发给李四')
+    act immediately."""
+
+    async def run():
+        # Part 1: Office chatter (`follow_up`) + prolonged > 1.0s filler (`absorb`) both survive!
+        hold_step1 = asyncio.Event()
+        client1 = _client(monkeypatch)
+        peer1 = _NativeVadPeer(
+            vad_replies=[{"transcript": "帮我点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n", "done 抗噪完成\n"],
+            hold_manual_event=hold_step1,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, dial):
+            probe_reply = ["明天中午一起吃火锅吧"]
+            probe_calls = [0]
+
+            async def _office_probe(_pcm: bytes) -> str | None:
+                probe_calls[0] += 1
+                return probe_reply[0]
+
+            agent.native_vad._busy_probe_transcriber = _office_probe
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer1.sent))
+            assert client1.commands == ["click 320 200"]
+
+            # 1a: Office chatter classified as `follow_up` -> releases HOLD, absorbs, active turn survives!
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and not agent.holding_input())
+            assert agent.stats["barge_ins"] == 0
+            assert dial.call_count == 1
+
+            # 1b: Prolonged > 1.0s continuous laughter ("哈哈哈", 65 frames = 1.3s) ->
+            # Probe #1 absorbs at 420ms & releases HOLD; at most 1 follow-up re-probe at +720ms still
+            # absorbs and discards WITHOUT killing the active task!
+            probe_reply[0] = "哈哈哈"
+            calls_before = probe_calls[0]
+            await mic.feed(65, VOICE)
+            await mic.feed(12, SILENCE)
+            await _until(
+                lambda: agent.native_vad.barge_absorbed >= 2
+                and not agent.holding_input()
+                and agent.native_vad.current is None
+            )
+            assert agent.stats["barge_ins"] == 0
+            assert probe_calls[0] - calls_before <= 2
+            assert dial.call_count == 1
+
+            # Active turn finishes uninterrupted!
+            hold_step1.set()
+            await _until(lambda: agent.turn is not None and agent.turn.done() and not agent._busy)
+            assert client1.commands == ["click 320 200", "click 576 360"]
+            assert client1.answers == ["抗噪完成"]
+
+        # Part 2: Explicit "停" still aborts immediately with 0 extra clicks and 0 extra WS dials.
+        hold_stop = asyncio.Event()
+        client_stop = _client(monkeypatch)
+        peer_stop = _NativeVadPeer(
+            vad_replies=[{"transcript": "点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n"],
+            hold_manual_event=hold_stop,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer_stop], client=client_stop) as (agent, _, mic, dial):
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result="停")
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer_stop.sent))
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_aborts == 1 and not agent._busy)
+            assert client_stop.commands == ["click 320 200"]
+            assert client_stop.answers[-1] == "已停止"
+            assert dial.call_count == 1
+
+        # Part 3: Intentional mid-task steering phrases still classify as `steer` and hand off cleanly!
+        for phrase in ("不对，点上面那个", "不要点左边的，点右边的", "别发给张三，发给李四"):
+            hold_st = asyncio.Event()
+            client_st = _client(monkeypatch)
+            peer_st1 = _NativeVadPeer(
+                vad_replies=[{"transcript": "打开页面", "reply": "click 500 500\n"}],
+                manual_replies=["click 900 900\n"],
+                hold_manual_event=hold_st,
+                vad_trigger_audio_bytes=3200,
+            )
+            peer_st2 = _DashScopeImageUsagePeer(
+                vad_replies=[{"transcript": phrase, "reply": f"done 收到修正：{phrase}\n"}],
+                vad_trigger_audio_bytes=3200,
+            )
+            async with _native_live(monkeypatch, [peer_st1, peer_st2], client=client_st) as (agent, _, mic, _dial):
+                agent.native_vad._busy_probe_transcriber = lambda _pcm, p=phrase: asyncio.sleep(0, result=p)
+                await mic.feed(12, VOICE)
+                await _until(lambda: any(e["type"] == "response.create" for e in peer_st1.sent))
+                await mic.feed(10, VOICE)
+                await mic.feed(10, SILENCE)
+                await _until(lambda p=phrase: any(p in ans for ans in client_st.answers) and not agent._busy)
+                assert agent.stats["barge_ins"] == 1
+                assert agent.native_vad.barge_absorbed == 0
+                assert client_st.commands == ["click 320 200"]
+
+    asyncio.run(run())
+
+
+def test_preemptable_turn_waiting_response_ready_survives_ambient_noise_when_busy_probe_enabled(monkeypatch):
+    """When `_busy_probe_enabled()` is True, a `preemptable` Turn 1 parked in `response_ready.wait()`
+    must NOT bypass `busy_probe`: ambient chatter/filler is absorbed so Turn 1 completes uninterrupted,
+    while explicit '停' cancels Turn 1 and explicit steering ('不对，打开日历') cleanly preempts."""
+
+    async def run():
+        # Case 1: Ambient chatter ("明天吃什么") and filler ("嗯嗯嗯") do NOT cancel preemptable Turn 1.
+        client1 = _client(monkeypatch)
+        peer1 = _HeldResponsePeer(
+            vad_replies=[{"reply": "done 收到请求：计算器\n"}],
+            hold_transcript="帮我打开计算器",
+            emit_transcript_before_hold=True,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, dial):
+            probe_reply = ["嗯嗯嗯"]
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result=probe_reply[0])
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.native_vad.active is not None and peer1.speech_stopped_emitted.is_set())
+            turn1 = agent.native_vad.active
+            assert turn1 is not None
+            assert agent.native_vad._preemptable_zero_side_effect_turns() == [turn1]
+
+            # Filler while Turn 1 waits for response_ready -> absorbed!
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and agent.native_vad.current is None)
+            assert not turn1.cancel_event.is_set()
+
+            # Ambient office chatter while Turn 1 still waits -> absorbed!
+            probe_reply[0] = "明天中午一起吃什么"
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 2 and agent.native_vad.current is None)
+            assert not turn1.cancel_event.is_set()
+            assert dial.call_count == 1
+
+            # Release Turn 1 -> completes cleanly!
+            peer1.release_response.set()
+            await _until(lambda: "收到请求：计算器" in client1.answers and not agent._busy)
+            assert agent.stats["barge_ins"] == 0
+
+        # Case 2: Explicit "停" cancels preemptable Turn 1 and replies "已停止".
+        client2 = _client(monkeypatch)
+        peer2 = _HeldResponsePeer(
+            vad_replies=[{"reply": "done 不该输出\n"}],
+            hold_transcript="帮我打开计算器",
+            emit_transcript_before_hold=True,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer2], client=client2) as (agent, _, mic, dial):
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result="停")
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.native_vad.active is not None and peer2.speech_stopped_emitted.is_set())
+            turn2 = agent.native_vad.active
+            assert turn2 is not None
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_aborts == 1 and "已停止" in client2.answers)
+            assert turn2.cancel_event.is_set()
+            assert dial.call_count == 1
+
+        # Case 3: Explicit steering ("不对，打开日历") cleanly preempts Turn 1.
+        client3 = _client(monkeypatch)
+        peer3_a = _HeldResponsePeer(
+            vad_replies=[{"reply": "done 旧回复\n"}],
+            hold_transcript="帮我打开计算器",
+            emit_transcript_before_hold=True,
+            vad_trigger_audio_bytes=3200,
+        )
+        peer3_b = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "不对，打开日历", "reply": "done 收到修正：日历\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer3_a, peer3_b], client=client3) as (agent, _, mic, dial):
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result="不对，打开日历")
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.native_vad.active is not None and peer3_a.speech_stopped_emitted.is_set())
+            await mic.feed(10, VOICE)
+            await mic.feed(10, SILENCE)
+            await _until(lambda: "收到修正：日历" in client3.answers and not agent._busy)
+            assert dial.call_count == 2
+            assert agent.stats["barge_ins"] == 0
+
+    asyncio.run(run())
+
+
+def test_farfield_rms_skips_hold_and_absorbs_without_freezing_clicks_while_nearfield_steers(monkeypatch):
+    """Far-field speech (< 35% of calibrated owner RMS baseline) while busy must NEVER engage HOLD
+    (so active clicks execute immediately without freezing), silently absorbs non-abort speech (both
+    with and without busy probe enabled), catches far-field '停' when probe is enabled, and leaves
+    near-field steering working normally."""
+    from test_qwen_native_vad import _tone
+
+    FARFIELD = _tone(600)  # RMS ~424 (< 35% of VOICE ~2121)
+
+    async def run():
+        # Part 1: Without busy probe -> far-field skips HOLD, does NOT freeze click 900 900, absorbs!
+        hold_1 = asyncio.Event()
+        client1 = _client(monkeypatch)
+        peer1 = _NativeVadPeer(
+            vad_replies=[{"transcript": "点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n", "done 无冻结完成\n"],
+            hold_manual_event=hold_1,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer1.sent))
+            assert agent.native_vad._owner_speech_rms_p50 > 1500.0
+            assert client1.commands == ["click 320 200"]
+
+            # 6 frames (120ms) far-field onset: HOLD must NOT engage, and releasing Step 1 clicks immediately!
+            await mic.feed(6, FARFIELD)
+            assert agent.holding_input() is False
+            hold_1.set()
+            await _until(lambda: len(client1.commands) == 2 and not agent._busy)
+            assert client1.commands == ["click 320 200", "click 576 360"]
+            assert client1.answers == ["无冻结完成"]
+            assert agent.stats["barge_ins"] == 0
+            assert dial.call_count == 1
+
+        # Part 2: With busy probe enabled -> far-field steering is absorbed with ZERO HOLD;
+        # near-field steering ("不对，点上面那个") engages HOLD and hands off cleanly!
+        hold_2 = asyncio.Event()
+        client2 = _client(monkeypatch)
+        peer2_a = _NativeVadPeer(
+            vad_replies=[{"transcript": "点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n"],
+            hold_manual_event=hold_2,
+            vad_trigger_audio_bytes=3200,
+        )
+        peer2_b = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "不对，点上面那个", "reply": "done 近场改点成功\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer2_a, peer2_b], client=client2) as (agent, _, mic, dial):
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result="不对，点上面那个")
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer2_a.sent))
+            assert client2.commands == ["click 320 200"]
+
+            # Far-field colleague says "不对，点上面那个" -> NO HOLD and silently absorbed!
+            await mic.feed(10, FARFIELD)
+            assert agent.holding_input() is False
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and agent.native_vad.current is None)
+            assert agent.holding_input() is False
+            assert agent.stats["barge_ins"] == 0
+            assert dial.call_count == 1
+
+            # Near-field owner says "不对，点上面那个" -> HOLD engages, then STEER hands off cleanly!
+            await mic.feed(10, VOICE)
+            assert agent.holding_input() is True
+            await mic.feed(10, SILENCE)
+            await _until(lambda: "近场改点成功" in client2.answers and not agent._busy)
+            assert agent.stats["barge_ins"] == 1
+            assert dial.call_count == 2
+            assert client2.commands == ["click 320 200"]
+
+        # Part 3: Far-field explicit "停" when busy probe is enabled still aborts cleanly!
+        hold_3 = asyncio.Event()
+        client3 = _client(monkeypatch)
+        peer3 = _NativeVadPeer(
+            vad_replies=[{"transcript": "点两个按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n"],
+            hold_manual_event=hold_3,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer3], client=client3) as (agent, _, mic, dial):
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result="停")
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer3.sent))
+            await mic.feed(10, FARFIELD)
+            assert agent.holding_input() is False
+            await mic.feed(10, SILENCE)
+            await _until(lambda: agent.native_vad.barge_aborts == 1 and not agent._busy)
+            assert client3.answers[-1] == "已停止"
+            assert client3.commands == ["click 320 200"]
+            assert dial.call_count == 1
 
     asyncio.run(run())

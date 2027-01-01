@@ -1842,3 +1842,225 @@ def test_cap_quit_01_self_quit_contract_and_parity():
         assert token in doc, f"docs/design/client-contract.md missing {token}"
     guard_src = (ROOT / "scripts/ci/check_contract_guard.py").read_text(encoding="utf-8")
     assert '"src/freefall/server/app_quit.py"' in guard_src
+
+
+def _strip_swift_comments(source: str) -> str:
+    """Strip Swift `//` and `/* ... */` comments outside double-quoted string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = source[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_swift_bracket_block(source: str, decl_pattern: str) -> str:
+    """Return the substring strictly inside the balanced `[...]` literal after `decl_pattern`."""
+    m = re.search(decl_pattern, source)
+    assert m is not None, f"Swift declaration not found: {decl_pattern}"
+    start = source.find("[", m.end() - 1)
+    assert start != -1, f"opening '[' not found for {decl_pattern}"
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(source)):
+        ch = source[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return source[start + 1 : idx]
+    raise AssertionError(f"unterminated Swift bracket literal for {decl_pattern}")
+
+
+def _extract_swift_string_set(source: str, let_name: str) -> set[str]:
+    block = _extract_swift_bracket_block(source, rf"\blet\s+{re.escape(let_name)}\s*:\s*Set<String>\s*=\s*\[")
+    items = re.findall(r'"([^"]+)"', block)
+    assert items, f"no string literals found in Swift Set<String> {let_name}"
+    return set(items)
+
+
+def _extract_swift_enum_map(source: str, let_name: str) -> dict[str, set[str]]:
+    outer = _extract_swift_bracket_block(source, rf"\blet\s+{re.escape(let_name)}\s*:\s*\[String:\s*Set<String>\]\s*=\s*\[")
+    out: dict[str, set[str]] = {}
+    pos = 0
+    key_re = re.compile(r'"([^"]+)"\s*:\s*\[')
+    while True:
+        m = key_re.search(outer, pos)
+        if m is None:
+            break
+        key = m.group(1)
+        bracket_start = m.end() - 1
+        depth = 0
+        in_str = False
+        escaped = False
+        end_idx = -1
+        for idx in range(bracket_start, len(outer)):
+            ch = outer[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        assert end_idx != -1, f"unterminated Swift enum array for {let_name}[{key!r}]"
+        vals = set(re.findall(r'"([^"]+)"', outer[bracket_start + 1 : end_idx]))
+        assert vals, f"empty Swift enum set for {let_name}[{key!r}]"
+        assert key not in out, f"duplicate key {key!r} in {let_name}"
+        out[key] = vals
+        pos = end_idx + 1
+    assert out, f"no enum entries parsed from Swift map {let_name}"
+    return out
+
+
+def test_agent_trace_allowlists_match_swift_diagnostic_report():
+    """CAP-PRIM-04 / §3.4: Python agent_trace.py and Swift DiagnosticReport.swift allowlists must stay 1:1 identical."""
+    from freefall import agent_trace
+
+    swift_path = ROOT / "app/Sources/FreefallCore/DiagnosticReport.swift"
+    swift_src = _strip_swift_comments(swift_path.read_text(encoding="utf-8"))
+
+    swift_enums = _extract_swift_enum_map(swift_src, "agentTraceEnumValues")
+    swift_caps = _extract_swift_string_set(swift_src, "agentTraceCaps")
+    swift_verbs = _extract_swift_string_set(swift_src, "agentTraceVerbs")
+    swift_receipts = _extract_swift_string_set(swift_src, "agentTraceReceipts")
+    swift_errors = _extract_swift_string_set(swift_src, "agentTraceErrors")
+    swift_int_keys = _extract_swift_string_set(swift_src, "agentTraceIntKeys")
+    swift_extra_keys = set(
+        re.findall(
+            r'"([^"]+)"',
+            _extract_swift_bracket_block(
+                swift_src,
+                r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=[\s\S]*?\.union\(\s*\[",
+            ),
+        )
+    )
+    swift_all_keys = set(swift_enums.keys()) | swift_int_keys | swift_extra_keys
+
+    # Explicit 1:1 assertions for required diagnostic trace allowlists.
+    assert swift_enums["inspect_src"] == set(agent_trace.INSPECT_SOURCES), (
+        f"inspect_src drift: python_only={set(agent_trace.INSPECT_SOURCES) - swift_enums['inspect_src']}, "
+        f"swift_only={swift_enums['inspect_src'] - set(agent_trace.INSPECT_SOURCES)}"
+    )
+    assert {"pre_click_roi", "sticky_roi", "roi_coord_echo", "done_hires_verify", "watchdog"} <= swift_enums[
+        "inspect_src"
+    ]
+
+    assert swift_enums["cancel_why"] == set(agent_trace.CANCEL_REASONS), (
+        f"cancel_why drift: python_only={set(agent_trace.CANCEL_REASONS) - swift_enums['cancel_why']}, "
+        f"swift_only={swift_enums['cancel_why'] - set(agent_trace.CANCEL_REASONS)}"
+    )
+
+    assert swift_caps == set(agent_trace.CAPS), (
+        f"caps drift: python_only={set(agent_trace.CAPS) - swift_caps}, swift_only={swift_caps - set(agent_trace.CAPS)}"
+    )
+    assert "timed_keys" in swift_caps
+
+    assert swift_verbs == set(agent_trace.VERBS), (
+        f"verbs drift: python_only={set(agent_trace.VERBS) - swift_verbs}, "
+        f"swift_only={swift_verbs - set(agent_trace.VERBS)}"
+    )
+    assert {"combo", "timed_keys", "hold_key", "release_key", "hold", "release"} <= swift_verbs
+
+    assert swift_receipts == set(agent_trace.RECEIPTS), (
+        f"receipts drift: python_only={set(agent_trace.RECEIPTS) - swift_receipts}, "
+        f"swift_only={swift_receipts - set(agent_trace.RECEIPTS)}"
+    )
+    assert {
+        "done_needs_hires_verify",
+        "hollow_done_retry",
+        "user_utterance_echo_in_type",
+        "combo_dispatched",
+        "combo_aborted",
+        "combo_aborted_unknown",
+        "empty_combo",
+        "timed_keys_unsupported",
+        "mode_unavailable",
+        "combo_rejected",
+    } <= swift_receipts
+
+    assert {"barge_abs", "barge_abt", "barge_coa"} <= swift_int_keys
+    assert swift_int_keys == set(agent_trace._INT_KEYS), (
+        f"int keys drift: python_only={set(agent_trace._INT_KEYS) - swift_int_keys}, "
+        f"swift_only={swift_int_keys - set(agent_trace._INT_KEYS)}"
+    )
+
+    # Full closed-set parity across all remaining enum keys, error codes, and allowed top-level keys.
+    assert set(swift_enums.keys()) == set(agent_trace._ENUM_KEYS.keys()), (
+        f"enum key set drift: python_only={set(agent_trace._ENUM_KEYS) - set(swift_enums)}, "
+        f"swift_only={set(swift_enums) - set(agent_trace._ENUM_KEYS)}"
+    )
+    for key, py_values in agent_trace._ENUM_KEYS.items():
+        assert swift_enums[key] == set(py_values), (
+            f"enum {key!r} drift: python_only={set(py_values) - swift_enums[key]}, "
+            f"swift_only={swift_enums[key] - set(py_values)}"
+        )
+
+    assert swift_errors == set(agent_trace.ERROR_CODES), (
+        f"error codes drift: python_only={set(agent_trace.ERROR_CODES) - swift_errors}, "
+        f"swift_only={swift_errors - set(agent_trace.ERROR_CODES)}"
+    )
+    assert swift_all_keys == set(agent_trace.ALLOWED_KEYS), (
+        f"allowed key set drift: python_only={set(agent_trace.ALLOWED_KEYS) - swift_all_keys}, "
+        f"swift_only={swift_all_keys - set(agent_trace.ALLOWED_KEYS)}"
+    )

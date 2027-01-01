@@ -82,4 +82,24 @@ import Testing
         #expect(result.lines == [validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validEnd])
         #expect(result.left == tampered.count)
     }
+
+    @Test func allowedAgentTraceAcceptsSyncedComboTimedKeysAndBargeFields() {
+        let valid = [
+            "agent.trace ts=2026-12-29T01:02:03Z agent=stardive sid=a1b2c3d4 ev=session_start in=voice mode=drive caps=frame_inspect,tile_grid,ax,timed_keys",
+            "agent.trace ts=2026-12-29T01:02:04Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive tier=inspect inspect_src=pre_click_roi verbs=combo rcpt=combo_dispatched",
+            "agent.trace ts=2026-12-29T01:02:05Z agent=stardive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=step in=voice mode=drive tier=inspect inspect_src=sticky_roi verbs=timed_keys rcpt=hollow_done_retry",
+            "agent.trace ts=2026-12-29T01:02:06Z agent=stardive sid=a1b2c3d4 turn=1 step=3 idx=2 ev=step in=voice mode=drive tier=inspect inspect_src=done_hires_verify verbs=hold_key,release_key,hold,release rcpt=done_needs_hires_verify",
+            "agent.trace ts=2026-12-29T01:02:07Z agent=stardive sid=a1b2c3d4 turn=1 step=4 idx=3 ev=step in=voice mode=drive inspect_src=roi_coord_echo rcpt=user_utterance_echo_in_type,combo_aborted,combo_aborted_unknown",
+            "agent.trace ts=2026-12-29T01:02:07Z agent=stardive sid=a1b2c3d4 turn=1 step=5 idx=4 ev=step in=voice mode=drive rcpt=empty_combo,timed_keys_unsupported,mode_unavailable,combo_rejected",
+            "agent.trace ts=2026-12-29T01:02:08Z agent=stardive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive inspect_src=watchdog cancel_why=voice_barge_in barge_abs=2 barge_abt=1 barge_coa=0 outcome=cancelled",
+        ]
+        let invalid = [
+            "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=turn_end cancel_why=secret_reason",
+            "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=turn_end barge_abs=two",
+            "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=session_start caps=frame_inspect,unknown_cap",
+        ]
+        let result = DiagnosticReport.safeLines((valid + invalid).joined(separator: "\n"), secrets: [])
+        #expect(result.lines == valid)
+        #expect(result.left == invalid.count)
+    }
 }

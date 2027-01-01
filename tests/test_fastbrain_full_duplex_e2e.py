@@ -208,7 +208,7 @@ def test_busy_arbitration(monkeypatch, branch):
         peer = _Peer(
             [
                 _Turn("click 500 500"),
-                _Turn("done 完成", "改成右边" if branch == "steer" else None),
+                _Turn("done 收到改向", "改成右边" if branch == "steer" else None),
                 _Turn("done 保存", "顺便保存新版"),
                 _Turn("done 打开", "顺便打开文件"),
             ]
@@ -420,7 +420,7 @@ def test_capture_clock():
 def test_nack_rebinds_only_pending_speech_on_resume(monkeypatch):
     async def run():
         first = _Peer([_Turn("click 500 500")])
-        resumed = _Peer([_Turn("done 好", "继续"), _Turn("done 已保存", "顺便保存")])
+        resumed = _Peer([_Turn("done 好", "继续"), _Turn("done 收到保存请求", "顺便保存")])
         async with live(monkeypatch, [first, resumed], client=BusyClient()) as (a, client, mic, dial):
             a.submit_text("整理")
             await client.waiting.wait()

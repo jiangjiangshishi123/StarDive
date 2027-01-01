@@ -12,13 +12,14 @@ sensitivity and narrow-caret immunity) only when client tile grids are absent.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal
 
 from PIL import Image
 
-from .vision import (
+from freefall.stardive.vision import (
     TILE_GRID_COLS,
     TILE_GRID_RGB_BYTES,
     TILE_GRID_ROWS,
@@ -79,6 +80,7 @@ def check_tile_grid_roi_mutation(
     frame_width: int = 0,
     frame_height: int = 0,
     resampled: bool = False,
+    ambient_tiles: Iterable[tuple[int, int]] | None = None,
     peak_threshold: float = DEFAULT_GRID_PEAK_THRESHOLD,
     sum_threshold: float = DEFAULT_GRID_SUM_THRESHOLD,
     chroma_threshold: float = DEFAULT_GRID_CHROMA_THRESHOLD,
@@ -150,6 +152,14 @@ def check_tile_grid_roi_mutation(
     c0 = cx - 1 if cx > 0 else 0
     c1 = cx + 1 if cx < TILE_GRID_COLS - 1 else TILE_GRID_COLS - 1
 
+    ambient_set: frozenset[tuple[int, int]] | None = None
+    if ambient_tiles is not None:
+        # Ignore background/ambient motion on neighbor tiles while always checking the clicked center tile (cx, cy).
+        ignored = {(int(gx), int(gy)) for gx, gy in ambient_tiles}
+        ignored.discard((cx, cy))
+        if ignored:
+            ambient_set = frozenset(ignored)
+
     gb = memoryview(grid_before)
     ga = memoryview(grid_after)
 
@@ -163,6 +173,8 @@ def check_tile_grid_roi_mutation(
     for row in range(r0, r1 + 1):
         row_base = row * TILE_GRID_COLS
         for col in range(c0, c1 + 1):
+            if ambient_set is not None and (col, row) in ambient_set:
+                continue
             o = (row_base + col) * 3
             dr = gb[o] - ga[o]
             dg = gb[o + 1] - ga[o + 1]
@@ -252,6 +264,7 @@ def _check_pixel_roi_mutation(
     mode: ROIMode = "pre_click",
     radius_px: int = 32,
     mean_diff_threshold: float = 22.0,
+    ambient_tiles: Iterable[tuple[int, int]] | None = None,
 ) -> ROIGuardResult:
     """Localized 64x64 pixel fallback when client tile grids are absent.
 
@@ -264,8 +277,10 @@ def _check_pixel_roi_mutation(
         im2 = im2.resize(im1.size, Image.Resampling.BILINEAR)
 
     w, h = im1.size
-    cx = max(0, min(max(0, w - 1), round(max(0.0, min(1000.0, float(x_norm))) * w / 1000.0)))
-    cy = max(0, min(max(0, h - 1), round(max(0.0, min(1000.0, float(y_norm))) * h / 1000.0)))
+    nx = max(0.0, min(1000.0, float(x_norm)))
+    ny = max(0.0, min(1000.0, float(y_norm)))
+    cx = max(0, min(max(0, w - 1), round(nx * w / 1000.0)))
+    cy = max(0, min(max(0, h - 1), round(ny * h / 1000.0)))
     box = (
         max(0, cx - radius_px),
         max(0, cy - radius_px),
@@ -282,13 +297,32 @@ def _check_pixel_roi_mutation(
     if a == b:
         return ROIGuardResult(False, 0.0, False, True, "pixel_identical")
 
+    ambient_set: frozenset[tuple[int, int]] | None = None
+    col_gxs: tuple[int, ...] = ()
+    row_gys: tuple[int, ...] = ()
+    if ambient_tiles is not None and w > 0 and h > 0:
+        center_gx = min(TILE_GRID_COLS - 1, int((nx / 1000.0) * TILE_GRID_COLS))
+        center_gy = min(TILE_GRID_ROWS - 1, int((ny / 1000.0) * TILE_GRID_ROWS))
+        ignored = {(int(gx), int(gy)) for gx, gy in ambient_tiles}
+        ignored.discard((center_gx, center_gy))
+        if ignored:
+            ambient_set = frozenset(ignored)
+            col_gxs = tuple(min(TILE_GRID_COLS - 1, ((box[0] + px) * TILE_GRID_COLS) // w) for px in range(bw))
+            row_gys = tuple(min(TILE_GRID_ROWS - 1, ((box[1] + py) * TILE_GRID_ROWS) // h) for py in range(bh))
+
     total_abs = 0
+    counted_channels = 0
     changed_px = 0
     chroma_px = 0
     min_x = bw
     max_x = -1
 
     for idx in range(0, len(a), 3):
+        if ambient_set is not None:
+            pix = idx // 3
+            if (col_gxs[pix % bw], row_gys[pix // bw]) in ambient_set:
+                continue
+        counted_channels += 3
         dr = a[idx] - b[idx]
         dg = a[idx + 1] - b[idx + 1]
         db = a[idx + 2] - b[idx + 2]
@@ -320,7 +354,7 @@ def _check_pixel_roi_mutation(
             if p_chroma >= _PIXEL_CHROMA_THRESHOLD:
                 chroma_px += 1
 
-    mean_diff = total_abs / max(1, len(a))
+    mean_diff = total_abs / max(1, counted_channels)
 
     if mode == "post_click":
         mutated = mean_diff >= mean_diff_threshold or changed_px >= 24
@@ -355,6 +389,7 @@ def check_frame_roi_mutation(
     mode: ROIMode = "pre_click",
     radius_px: int = 32,
     mean_diff_threshold: float = 22.0,
+    ambient_tiles: Iterable[tuple[int, int]] | None = None,
 ) -> ROIGuardResult:
     """Fast-screen ROI mutation around `(x_norm, y_norm)`.
 
@@ -375,6 +410,7 @@ def check_frame_roi_mutation(
                 mode="post_click",
                 frame_width=fw,
                 frame_height=fh,
+                ambient_tiles=ambient_tiles,
                 post_click_threshold=max(2.0, min(mean_diff_threshold, DEFAULT_POST_CLICK_GRID_THRESHOLD)),
             )
         aw = int(getattr(frame_after, "width", 0) or 0)
@@ -398,6 +434,7 @@ def check_frame_roi_mutation(
             frame_width=fw,
             frame_height=fh,
             resampled=resampled,
+            ambient_tiles=ambient_tiles,
             peak_threshold=DEFAULT_GRID_PEAK_THRESHOLD * scale,
             sum_threshold=DEFAULT_GRID_SUM_THRESHOLD * scale,
             chroma_threshold=DEFAULT_GRID_CHROMA_THRESHOLD * scale,
@@ -412,4 +449,5 @@ def check_frame_roi_mutation(
         mode=mode,
         radius_px=radius_px,
         mean_diff_threshold=mean_diff_threshold,
+        ambient_tiles=ambient_tiles,
     )

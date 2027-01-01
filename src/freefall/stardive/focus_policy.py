@@ -527,8 +527,8 @@ _HOLLOW_PROMISE_DONE_RE = re.compile(
 )
 
 _HOLLOW_DELIVERABLE_DONE_RE = re.compile(
-    r"(?:(?:已经|已)(?:成功)?(?:为您|为你|帮您|帮你)(?:制定|规划|设计|拟定|编写|撰写|起草|生成|整理|汇总|搜集|收集)(?:了|好|完成|完毕)?|"
-    r"\b(?:i\s+have\s+(?:already\s+)?(?:planned|created|drafted|prepared|compiled|generated)\s+(?:your|the)\s+"
+    r"(?:(?:已经|已)(?:成功)?(?:为您|为你|帮您|帮你)?(?:制定|规划|设计|拟定|编写|撰写|起草|生成|整理|汇总|搜集|收集)(?:了|好|完成|完毕)?|"
+    r"\b(?:i(?:\s+have|'ve)\s+(?:already\s+)?(?:planned|created|drafted|prepared|compiled|generated)\s+(?:your|the|a)\s+"
     r"(?:itinerary|plan|schedule|guide|report|summary|proposal))\b)",
     re.I,
 )
@@ -536,6 +536,33 @@ _DONE_NEGATIVE_OR_REFUSAL_RE = re.compile(
     r"(?:无法|不能|失败|找不到|未找到|没有找到|取消|拒绝|暂不支持|不支持|需要您|请您|请问|\b(?:cannot|can't|unable|failed|not\s+found)\b)",
     re.I,
 )
+_DONE_REFUSAL_OR_BLOCKER_RE = re.compile(
+    r"(?:无法|不能|未能|尚未|未执行|未找到|没有找到|没有打开|没有执行|找不到|不存在|"
+    r"暂不支持|不支持|手动操作|需要手动|请先|请自行|"
+    r"\b(?:couldn'?t|could\s+not|cannot|can'?t|unable\s+to|haven'?t|have\s+not|not\s+found|manual(?:ly)?)\b)",
+    re.I,
+)
+_HOLLOW_ACTION_ZH_VERB = (
+    r"(?:打开|启动|切[换到回成为]|切\s*(?:2d|3d|[\u4e00-\u9fff]{0,4}(?:视图|模式|图层|标签|窗口|页面))|"
+    r"放大|缩小|缩放|点击?|输入|填入|搜索|查找|"
+    r"导航|定位|前往|进入|跳转|滚动|拖[动拽]|发送|提交|保存|关闭|关掉|"
+    r"退出|退掉|删除|新建|调整|开启|设为|执行)"
+)
+_HOLLOW_ACTION_DONE_RE = re.compile(
+    rf"(?:(?:已经|已|成功)(?:为您|为你|帮您|帮你|替您|替你)?(?:将|把)?[^，,。！？!?\n]{{0,20}}{_HOLLOW_ACTION_ZH_VERB}|"
+    rf"(?:^|[，,。！!\s])(?:好的[，,。！!\s]*)?(?:我)?(?:刚刚|刚才)?(?:为您|为你|帮您|帮你|替您|替你)(?:将|把)?[^，,。！？!?\n]{{0,16}}{_HOLLOW_ACTION_ZH_VERB}|"
+    rf"(?:^|[，,。！!\s])(?:好的[，,。！!\s]*)?(?:我)?(?:刚刚|刚才)?(?:(?:将|把)[^，,。！？!?\n]{{1,12}})?{_HOLLOW_ACTION_ZH_VERB}(?:了|好|完成|完毕|成功)|"
+    r"\b(?:opened|launched|switched|zoomed|clicked|typed|navigated|scrolled|sent|closed)\b)",
+    re.I,
+)
+
+
+def looks_like_done_refusal_or_blocker(text: str | None) -> bool:
+    """Return True when a `done` reply honestly explains a refusal, blocker, or manual prerequisite."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_DONE_REFUSAL_OR_BLOCKER_RE.search(cleaned))
 
 
 def looks_like_hollow_promise_done(text: str | None) -> bool:
@@ -549,13 +576,46 @@ def looks_like_hollow_promise_done(text: str | None) -> bool:
 
 
 def looks_like_hollow_deliverable_done(text: str | None) -> bool:
-    """Return True when a short single-paragraph `done` reply claims a deliverable was created without providing it."""
+    """Return True when a short `done` reply claims a deliverable was created without providing it."""
     cleaned = (text or "").strip()
-    if not cleaned or len(cleaned) >= 80 or "\n" in cleaned:
+    if not cleaned or len(cleaned) >= 160 or cleaned.count("\n") > 1:
         return False
-    if _DONE_NEGATIVE_OR_REFUSAL_RE.search(cleaned):
+    if _DONE_NEGATIVE_OR_REFUSAL_RE.search(cleaned) or looks_like_done_refusal_or_blocker(cleaned):
         return False
     return bool(_HOLLOW_DELIVERABLE_DONE_RE.search(cleaned))
+
+
+_BARE_COMPLETION_CLAIM_RE = re.compile(
+    r"^(?:(?:好的|好|行|嗯|收到|没问题|ok|okay)[，,。！!~\s]*)*"
+    r"(?:(?:已经|已|全部|都)?(?:完成|完毕|好了|搞定|处理完|处理好|办好|做好|弄好|点完|发完|改好|填好|写好)了?|"
+    r"(?:第[一二三四五六七八九十\d]+轮)?完成(?:了)?|"
+    r"好的|没问题|"
+    r"(?:all\s+)?(?:done|finished|completed|set)|ok(?:ay)?)"
+    r"[。！!.~～\s]*$",
+    re.I,
+)
+
+
+def looks_like_hollow_action_done(text: str | None) -> bool:
+    """Return True when a short `done` reply claims desktop/UI actions completed even though 0 actions executed."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 180 or "\n\n" in cleaned or cleaned.count("\n") > 1:
+        return False
+    if cleaned.endswith(("?", "？")):
+        return False
+    if _DONE_NEGATIVE_OR_REFUSAL_RE.search(cleaned) or looks_like_done_refusal_or_blocker(cleaned):
+        return False
+    return bool(_HOLLOW_ACTION_DONE_RE.search(cleaned))
+
+
+def looks_like_bare_completion_claim(text: str | None) -> bool:
+    """Return True when a short reply merely claims completion (`已完成`/`好了`/`好的`/`done`) without substance."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 28 or "\n" in cleaned:
+        return False
+    if _DONE_NEGATIVE_OR_REFUSAL_RE.search(cleaned) or looks_like_done_refusal_or_blocker(cleaned):
+        return False
+    return bool(_BARE_COMPLETION_CLAIM_RE.fullmatch(cleaned))
 
 
 # ---------------------------------------------------------------------------
