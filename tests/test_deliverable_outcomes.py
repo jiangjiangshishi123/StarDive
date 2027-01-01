@@ -97,7 +97,7 @@ def _start(coord, rpc, workdir, goal=GOAL):
     ],
 )
 def test_incomplete_turn_does_not_publish_leftovers(coord, tmp_path, last, status):
-    rpc = _Rpc([_item(type="agentMessage", text=PROGRESS), _item(**DECLARATION), last])
+    rpc = _Rpc([_item(type="agentMessage", text=PROGRESS), _item(**DECLARATION), last, None])
     _, task, call = _start(coord, rpc, tmp_path)
     result = asyncio.run(call)
     saved = coord.store.get_task(task.task_id)
@@ -401,8 +401,13 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
             await _until(lambda: agent.turn is not None and agent.turn.done())
             assert rpc.requests.count("turn/start") == (0 if question else 1)
             assert not any(event["type"] == "response.create" for event in peer.sent)
-            if status in ("failed", "unknown"):
-                agent._trace.assert_any_call("turn_end", status=status)
+            expected = {
+                "completed": "done",
+                "awaiting_input": "asked",
+                "denied": "blocked",
+                "interrupted": "cancelled",
+            }.get(status, status)
+            agent._trace.assert_any_call("turn_end", status=expected)
             agent._try_slow_brain_qa.assert_not_awaited()
             assert not client.commands
             if question:
@@ -410,8 +415,15 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
                 assert any(
                     m["type"] == "live.transcript" and m["data"].get("kind") == "question" for m in client.all_events
                 )
-            (reply,) = client.answers
-            assert "未采用" not in reply
+            messages = [e["data"] for e in client.all_events if e["type"] == "live.transcript"]
+            if not question:
+                progress = messages.pop(0)
+                assert progress["final"] is False and "正在整理内容与排版" in progress["text"]
+            (response,) = messages
+            assert response["final"] is (question or status == "completed")
+            assert not any(e["type"] in ("error", "say") for e in client.all_events)
+            reply = response["text"]
+            assert not any("未采用" in answer for answer in client.answers)
             assert ("deck.pptx" in reply) == (status == "completed")
             if late:
                 agent.context.queue_turn.assert_called_once()
@@ -622,7 +634,7 @@ def test_incomplete_or_mismatched_rpc_ids_do_not_attest_delivery(coord, tmp_path
     terminal = _end(status="completed")
     if stage == "before_finish":
         terminal["params"]["turn"].pop("id")
-    rpc = IncompleteRpc([_item(**DECLARATION), terminal])
+    rpc = IncompleteRpc([_item(**DECLARATION), terminal, None])
     _, _, call = _start(coord, rpc, tmp_path)
     result = asyncio.run(call)
     assert not result.artifacts and result.evidence_state == EvidenceState.UNKNOWN
@@ -816,6 +828,268 @@ def test_live_text_requires_every_output_and_requested_count(monkeypatch, tmp_pa
             assert [m["type"] for m in replies] == (["say"] if complete else ["error"])
             if not complete:
                 assert replies[0]["data"]["terminal"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+OUTLINE = (
+    "# 季度汇报大纲\n"
+    "- 第1页 回顾本季度的产品发布，列出三项主要里程碑与责任团队。\n"
+    "- 第2页 比较计划和实际完成的工作，说明影响进度的两个原因。\n"
+    "- 第3页 给出下季度工作安排、主要风险和需要协调的事项。"
+)
+
+
+@pytest.mark.parametrize(
+    "phase,text,terminal,expected",
+    [
+        ("final_answer", OUTLINE, _end(status="completed"), "incomplete"),
+        ("commentary", OUTLINE, _end(status="completed"), "unknown"),
+        ("final_answer", OUTLINE, _end(), "unknown"),
+        ("final_answer", OUTLINE, _end(status="completed", id="old"), "unknown"),
+        ("final_answer", OUTLINE, _end(status="completed", error={}), "failed"),
+        ("final_answer", OUTLINE, _end(status="denied"), "denied"),
+        ("final_answer", OUTLINE, _end(status="timeout"), "timeout"),
+        ("final_answer", OUTLINE, _end(status="interrupted"), "interrupted"),
+        ("final_answer", "缺少 python-pptx 依赖，无法生成 PPT 文件。", _end(status="completed"), "unknown"),
+    ],
+)
+def test_outline_needs_a_clean_terminal_and_never_signals_delivery(
+    monkeypatch, tmp_path, phase, text, terminal, expected
+):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        agent.s.record_fastbrain_task = AsyncMock()
+        agent._codex_visible_output_dir = tmp_path / "visible"
+        rpc = _Rpc(
+            [
+                {"method": "item/started", "params": {"item": {"type": "reasoning"}}},
+                {"method": "item/agentMessage/delta", "params": {"delta": "未采用的回答"}},
+                _item(type="agentMessage", phase=phase, text=text),
+                terminal,
+                _item(**DECLARATION),
+                _end(status="completed"),
+            ],
+            files=(),
+        )
+        engine._client_factory = lambda wd: rpc
+        try:
+            await agent.run_text_once(GOAL)
+            assert rpc.requests.count("turn/start") == 1 and not agent.adapter.turn_texts
+            agent._try_slow_brain_qa.assert_not_awaited()
+            agent.s.record_fastbrain_task.assert_not_awaited()
+            assert not agent.context.dialogue_history and not agent._codex_visible_output_dir.exists()
+            assert not any(m["type"] in ("say", "computer.commands") for m in ws.messages)
+            events = [m for m in ws.messages if m["type"] in ("live.transcript", "error")]
+            assert [m["type"] for m in events] == ["live.transcript"] * 3 + ["error"]
+            assert all(m["data"]["final"] is False for m in events[:-1])
+            error = events[-1]["data"]
+            assert error["terminal"] and "未采用" not in str(events) and "python-pptx" not in str(events)
+            assert (OUTLINE in error["message"]) == (expected == "incomplete")
+            if expected == "incomplete":
+                assert "未能直接生成文件" in error["message"]
+                assert agent.context.primary_goal.status == "incomplete"
+            store = agent.s.coordinator.store
+            (task,) = store.list_tasks()
+            run = store.get_engine_run(task.run_id)
+            assert run.status == task.status == expected
+            assert task.evidence_state != EvidenceState.VERIFIED
+            assert run.transcript[-1]["artifacts"] == []
+            assert not store.list_artifacts() and not store.list_events(kinds=("assistant_reply",))
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_voice_outline_is_partial_and_does_not_suppress_the_next_turn(monkeypatch, tmp_path, late):
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+    from test_qwen_native_vad import SILENCE, VOICE, _native_live, _NativeVadPeer, _until
+
+    async def run():
+        if late:
+            original = NativeVoiceTurn.iter_deltas
+
+            async def late_transcript(turn, **kwargs):
+                async for delta in original(turn, **kwargs):
+                    yield delta
+                if not turn.transcript:
+                    turn.transcript = GOAL
+
+            monkeypatch.setattr(NativeVoiceTurn, "iter_deltas", late_transcript)
+        followup = {"transcript": "第四季度从几月开始？", "reply": "done 第四季度从十月开始。\n"}
+        peers = [
+            _NativeVadPeer(
+                vad_replies=[{"transcript": "" if late else GOAL, "reply": "done 未采用的回答\n"}, followup]
+            ),
+            _NativeVadPeer(vad_replies=[followup]),
+        ]
+        async with _native_live(monkeypatch, peers) as (agent, client, mic, _dial):
+            agent._sync_agent_os_store()
+            rpc = _Rpc(
+                [_item(type="agentMessage", phase="final_answer", text=OUTLINE), _end(status="completed")], files=()
+            )
+            _attach(agent, tmp_path, CodexSlowBrainEngine(agent.s.coordinator, client_factory=lambda wd: rpc))
+            agent._trace = Mock(wraps=agent._trace)
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            agent._trace.assert_any_call("turn_end", status="incomplete")
+            assert not agent.context.dialogue_history and not client.commands
+            assert not any(m["type"] in ("error", "say") for m in client.all_events)
+            progress, partial = [m["data"] for m in client.all_events if m["type"] == "live.transcript"]
+            assert progress["final"] is partial["final"] is False
+            assert OUTLINE in partial["text"] and "未能直接生成文件" in partial["text"]
+            assert not any("未采用" in a for a in client.answers)
+            assert not agent.s.coordinator.store.list_artifacts()
+            agent._try_slow_brain_qa.assert_not_awaited()
+            # The fake VAD needs a fresh onset for a second utterance on a warm socket.
+            peers[0]._vad_triggered = False
+            peers[0]._buf_bytes = 0
+            await mic.feed(12, SILENCE)
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn.done())
+            assert client.answers[2:] == ["第四季度从十月开始。"]
+            assert [r.assistant_text for r in agent.context.dialogue_history] == client.answers[2:]
+            assert rpc.requests.count("turn/start") == 1
+            assert not any(e["type"] == "response.create" for p in peers for e in p.sent)
+
+    asyncio.run(run())
+
+
+def test_bare_request_asks_once_and_uses_followup_topic(monkeypatch, tmp_path):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        rpc = _Rpc([_item(**DECLARATION), _end(status="completed")])
+        engine._client_factory = lambda wd: rpc
+        try:
+            await agent.run_text_once("做个PPT")
+            assert not rpc.requests and agent._awaiting_ask_reply
+            assert agent.context.primary_goal.status == "asked"
+            (question,) = [m["data"] for m in ws.messages if m["type"] == "say"]
+            assert question["kind"] == "question" and "主题" in question["text"]
+            await agent.run_text_once("主题是季度进展")
+            assert rpc.requests.count("turn/start") == 1
+            (saved,) = agent.s.coordinator.store.list_tasks()
+            assert saved.goal == "做个PPT，主题是季度进展" and saved.status == "completed"
+            assert not agent._pending_codex_ask_query and not agent.adapter.turn_texts
+            agent._try_slow_brain_qa.assert_not_awaited()
+            assert [m["type"] for m in ws.messages if m["type"] in ("say", "live.transcript")] == [
+                "say",
+                "live.transcript",
+                "say",
+            ]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_a_previous_deck_is_not_redelivered_or_copied_again(monkeypatch, tmp_path):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        visible = agent._codex_visible_output_dir = tmp_path / "visible"
+        first = _Rpc([_item(**DECLARATION), _end(status="completed")])
+        second = _Rpc([_item(**DECLARATION), _end(status="completed")], files=())
+        clients = iter([first, second])
+        engine._client_factory = lambda wd: next(clients)
+        try:
+            await agent.run_text_once(GOAL)
+            (artifact,) = agent.s.coordinator.store.list_artifacts()
+            original = (visible / "deck.pptx").read_bytes()
+            assert original == Path(artifact.location).read_bytes()
+            ws.messages.clear()
+            await agent.run_text_once(GOAL)
+            assert first.cwd == second.cwd and second.requests.count("turn/start") == 1
+            assert not any(m["type"] in ("say", "computer.commands") for m in ws.messages)
+            (error,) = [m["data"] for m in ws.messages if m["type"] == "error"]
+            assert error["terminal"] and "deck.pptx" not in error["message"]
+            assert agent.s.coordinator.store.list_artifacts() == [artifact]
+            assert list(visible.iterdir()) == [visible / "deck.pptx"]
+            assert (visible / "deck.pptx").read_bytes() == original
+            assert not agent.adapter.turn_texts
+            agent._try_slow_brain_qa.assert_not_awaited()
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("block", ["none", "superseded", "stop", "readonly", "changed_scope"])
+def test_progress_is_scoped_to_only_the_live_file_attempt(monkeypatch, tmp_path, block):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        store = agent.s.coordinator.store
+        callbacks = []
+        visible = agent._codex_visible_output_dir = tmp_path / "visible"
+
+        async def start(task, view, *, workdir, progress_callback, **kwargs):
+            callbacks.append(progress_callback)
+            await progress_callback({"summary": "正在写入成稿文件…"})
+            await progress_callback({"summary": "其他任务", "task_id": "other"})
+            await progress_callback({"summary": "其他轮次", "run_id": "other"})
+            if block == "superseded":
+                store.upsert_task(replace(task, run_id="new", status="running"))
+            elif block == "stop":
+                agent._interrupt_for_voice(stop=True)
+            elif block == "readonly":
+                agent.s.readonly_mode = True
+            elif block == "changed_scope":
+                agent.s._frame_generation += 1
+            if block != "none":
+                await progress_callback({"summary": "失效进度"})
+            return EngineTaskResult(
+                task.task_id, task.run_id, "thread", "completed", OUTLINE, evidence_state=EvidenceState.VERIFIED
+            )
+
+        engine.start_task = AsyncMock(side_effect=start)
+        try:
+            if block == "stop":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.create_task(agent.run_text_once(GOAL))
+            else:
+                await agent.run_text_once(GOAL)
+            engine.start_task.assert_awaited_once()
+            await callbacks[0]({"summary": "迟到进度"})
+            messages = [m["data"] for m in ws.messages if m["type"] == "live.transcript"]
+            assert len(messages) == 2 and all(d["final"] is False for d in messages)
+            assert "正在整理内容与排版" in messages[0]["text"] and messages[1]["text"] == "正在写入成稿文件…"
+            assert not agent.adapter.turn_texts and not agent._in_background_slow_brain
+            assert not visible.exists() and not store.list_artifacts()
+            assert not any(m["type"] in ("say", "computer.commands") for m in ws.messages)
+            errors = [m["data"]["message"] for m in ws.messages if m["type"] == "error"]
+            assert any(OUTLINE in message for message in errors) == (block == "none")
+            if block == "superseded":
+                (saved,) = store.list_tasks()
+                assert saved.run_id == "new" and saved.status == "running"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_visible_copy_skips_existing_names_including_dangling_links(monkeypatch, tmp_path):
+    async def run():
+        agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        visible = agent._codex_visible_output_dir = tmp_path / "visible"
+        visible.mkdir()
+        (visible / "deck.pptx").write_bytes(b"previous")
+        elsewhere = tmp_path / "not-a-destination"
+        try:
+            try:
+                (visible / "deck_2.pptx").symlink_to(elsewhere)
+            except OSError:
+                pytest.skip("symlinks unavailable")
+            rpc = _Rpc([_item(**DECLARATION), _end(status="completed")])
+            engine._client_factory = lambda wd: rpc
+            await agent.run_text_once(GOAL)
+            assert not elsewhere.exists() and (visible / "deck_2.pptx").is_symlink()
+            assert (visible / "deck.pptx").read_bytes() == b"previous"
+            assert (visible / "deck_3.pptx").read_bytes() == (rpc.cwd / "deck.pptx").read_bytes()
+            (reply,) = [m["data"]["text"] for m in ws.messages if m["type"] == "say"]
+            assert "deck_3.pptx" in reply
         finally:
             await agent.close()
 

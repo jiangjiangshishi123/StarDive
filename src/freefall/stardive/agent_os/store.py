@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
@@ -89,6 +90,7 @@ class AgentOSStore:
         encryption_key: bytes | None = None,
         markdown_dir: str | Path | None = None,
     ) -> None:
+        self._in_delivery = False
         self._owns_cold_store = cold_store is None
         self.cold_store = cold_store or ColdMemoryStore(
             db_path,
@@ -110,6 +112,25 @@ class AgentOSStore:
     def close(self) -> None:
         if self._owns_cold_store:
             self.cold_store.close()
+
+    @contextlib.contextmanager
+    def delivery_transaction(self) -> Iterator[int]:
+        """Publish all versions, receipts and the terminal run in one synchronous write."""
+        with self._lock:
+            if self.db.in_transaction:
+                raise RuntimeError("cannot nest a delivery transaction")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._in_delivery = True
+                try:
+                    yield self.latest_seq()
+                finally:
+                    self._in_delivery = False
+
+    def _delivery_write(self):
+        # Called under the shared RLock. A nested SQLite context would commit
+        # the outer transaction as soon as the first artifact is inserted.
+        return contextlib.nullcontext() if self._in_delivery else self.db
 
     def _seal(self, text: str) -> str:
         return self.cold_store._seal_text(text)
@@ -439,7 +460,7 @@ class AgentOSStore:
         eid = (event_id or f"ev-{uuid.uuid4().hex}").strip()
         sanitized_payload = self._sanitize_payload(payload)
         now = time.time()
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -571,7 +592,7 @@ class AgentOSStore:
         min_revision: int | None = None,
     ) -> TaskRecord | None:
         now = time.time()
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -745,7 +766,7 @@ class AgentOSStore:
         caps = tuple(dict.fromkeys(str(c).strip().lower() for c in capabilities if str(c).strip()))
         if not caps and artifact_type.lower() in ("pptx", "ppt", "slides", "pdf", "docx"):
             caps = ("pages",)
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             row = self.db.execute(
@@ -779,8 +800,9 @@ class AgentOSStore:
                     now,
                 ),
             )
+            defer_view = self._in_delivery
         rec = self.get_artifact(aid, version=next_ver)
-        if matter_id:
+        if matter_id and not defer_view:
             self.sync_matter_markdown(matter_id)
         return rec
 
@@ -872,15 +894,12 @@ class AgentOSStore:
             items = [self._row_to_artifact(r) for r in rows]
         if not latest_only:
             return items[:limit]
-        seen: set[str] = set()
-        deduped: list[ArtifactRecord] = []
+        latest: dict[str, ArtifactRecord] = {}
         for item in items:
-            if item.artifact_id not in seen:
-                seen.add(item.artifact_id)
-                deduped.append(item)
-                if len(deduped) >= limit:
-                    break
-        return deduped
+            # Wall time can jump backwards between versions of the same artifact.
+            if item.artifact_id not in latest or item.version > latest[item.artifact_id].version:
+                latest[item.artifact_id] = item
+        return list(latest.values())[:limit]
 
     # ------------------------------------------------------------------
     # Structured memory rules
@@ -1072,7 +1091,7 @@ class AgentOSStore:
     ) -> EngineRunRecord | None:
         now = time.time()
         safe_transcript = self._sanitize_payload(run.transcript)
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()

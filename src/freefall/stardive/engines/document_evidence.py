@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import posixpath
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
@@ -25,6 +25,40 @@ def _xml(archive: ZipFile, name: str) -> ET.Element:
     if "<!DOCTYPE" in data or "<!ENTITY" in data:
         raise ValueError("unsupported XML declaration")
     return ET.fromstring(data)
+
+
+def _member(directory: str, target: str) -> str:
+    # Resolve package-relative references (including ../charts/...) without extracting any entries.
+    if not target or target.startswith("//") or "\\" in target:
+        raise ValueError("unsupported package target")
+    name = posixpath.normpath(posixpath.join(directory, target)).removeprefix("/")
+    if name == ".." or name.startswith("../"):
+        raise ValueError("target outside the package")
+    return name
+
+
+def _slide_has_content(package: ZipFile, name: str, slide: ET.Element) -> bool:
+    tree = slide.find("{*}cSld/{*}spTree")
+    if tree is None:
+        return False
+    # A shape can live inside nested groups, and tables/charts need no text box.
+    if tree.find(".//{*}sp") is not None or tree.find(".//{*}pic") is not None:
+        return True
+    if tree.find(".//{*}graphicFrame/{*}graphic/{*}graphicData/{*}tbl/{*}tr/{*}tc") is not None:
+        return True
+    chart = tree.find(".//{*}graphicFrame/{*}graphic/{*}graphicData/{*}chart")
+    if chart is None:
+        return False
+    rid = chart.attrib[f"{{{_REL}}}id"]
+    directory, part = posixpath.split(name)
+    for link in _xml(package, f"{directory}/_rels/{part}.rels"):
+        if link.get("Id") == rid and link.get("Type") == f"{_REL}/chart" and link.get("TargetMode") != "External":
+            target = _member(directory, link.attrib["Target"])
+            return (
+                target.startswith("ppt/charts/")
+                and _xml(package, target).find("{*}chart/{*}plotArea/*/{*}ser") is not None
+            )
+    return False
 
 
 def _office(path: Path, main: str, root: str, kind: str) -> bool:
@@ -76,7 +110,7 @@ def _office(path: Path, main: str, root: str, kind: str) -> bool:
             first = ""
             for item in doc.iterfind(f".//{{*}}{ref}"):
                 target = targets[item.attrib[f"{{{_REL}}}id"]]
-                name = target[1:] if target.startswith("/") else f"{folder}/{target}"
+                name = _member(folder, target)
                 if not name.startswith(f"{folder}/{part}s/") or not package.getinfo(name).file_size:
                     return False
                 first = first or name
@@ -84,26 +118,59 @@ def _office(path: Path, main: str, root: str, kind: str) -> bool:
                 return False
             body = _xml(package, first)
             if part == "slide":
-                return body.find("{*}cSld/{*}spTree/{*}sp") is not None or body.find(".//{*}pic") is not None
+                return _slide_has_content(package, first, body)
             return body.find("{*}sheetData/{*}row/{*}c") is not None
 
 
 def _pdf(path: Path) -> bool:
-    with path.open("rb") as stream:
-        head = stream.read(65536)
-        size = stream.seek(0, 2)
-        stream.seek(max(0, size - 65536))
-        tail = stream.read()
-        index = re.search(rb"startxref\s+(\d{1,16})\s+%%EOF\s*\Z", tail)
-        if not head.startswith(b"%PDF-") or not index or int(index[1]) >= size:
-            return False
-        stream.seek(int(index[1]))
-        xref = stream.read(4096)
-        return bool(
-            (xref.startswith(b"xref") or re.search(rb"/Type\s*/XRef\b", xref))
-            and re.search(rb"/Root\s+\d+\s+\d+\s+R\b", tail)
-            and re.search(rb"/Type\s*/Page\b", head + tail)
-        )
+    # Page objects may be in a compressed object stream or far from either end.
+    # Keep the parser off the voice startup path. Limits are local to this check.
+    from pypdf import PdfReader, apply_configuration
+    from pypdf.errors import DependencyError, PyPdfError
+    from pypdf.generic import DictionaryObject
+
+    try:
+        with (
+            path.open("rb") as stream,
+            apply_configuration(
+                maximum_declared_stream_length=32 << 20,
+                zlib_maximum_output_length=16 << 20,
+                stream_decoding_work_maximum_length=32 << 20,
+                stream_parsing_work_maximum_count=200_000,
+                page_tree_maximum_entries=8192,
+                page_tree_maximum_page_entries=100_000,
+                page_tree_maximum_depth=64,
+                jbig2dec_binary=None,
+            ),
+        ):
+            size = stream.seek(0, 2)
+            if size > 64 << 20:
+                return False
+            stream.seek(max(0, size - 65536))
+            if not stream.read().rstrip().endswith(b"%%EOF"):
+                return False
+            stream.seek(0)
+            with PdfReader(
+                stream,
+                strict=True,
+                root_object_recovery_limit=0,
+                xref_stream_maximum_entries=100_000,
+                xref_rebuild_maximum_entries=100_000,
+            ) as pdf:
+                if pdf.is_encrypted or pdf.root_object.get("/Type") != "/Catalog":
+                    return False
+                pages = pdf.root_object["/Pages"]
+                if not isinstance(pages, DictionaryObject):
+                    return False
+                count = len(pdf.pages)
+                return (
+                    pages.get("/Type") == "/Pages"
+                    and count > 0
+                    and count == pages.get("/Count")
+                    and all(page.get("/Type") == "/Page" for page in pdf.pages)
+                )
+    except (DependencyError, PyPdfError, TypeError, AttributeError, IndexError, OverflowError):
+        return False
 
 
 def document_structure_matches(path: Path) -> bool:

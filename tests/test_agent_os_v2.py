@@ -81,6 +81,7 @@ class _FakeCodexClient:
                         {
                             "method": "item/completed",
                             "params": {
+                                "turnId": "turn_1",
                                 "item": {
                                     "type": "artifactDelivered",
                                     "artifact_id": "A1",
@@ -88,14 +89,17 @@ class _FakeCodexClient:
                                     "title": "年度总结",
                                     "path": str(self.delivered_file),
                                     "summary": "共 8 页，包含营收增长与明年路线图。",
-                                }
+                                },
                             },
                         }
                     )
                 q.put_nowait(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "agentMessage", "text": "已完成年度总结 PPT。"}},
+                        "params": {
+                            "turnId": "turn_1",
+                            "item": {"type": "agentMessage", "text": "已完成年度总结 PPT。"},
+                        },
                     }
                 )
                 q.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "completed"}}})
@@ -924,19 +928,25 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
                         {
                             "id": 99,
                             "method": "item/commandExecution/requestApproval",
-                            "params": {"command": ["rm", "-rf", "/"]},
+                            "params": {"turnId": "turn_real", "command": ["rm", "-rf", "/"]},
                         }
                     )
                 await self._q.put(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "fileChange", "changes": [{"path": "summary_report.md"}]}},
+                        "params": {
+                            "turnId": "turn_real",
+                            "item": {"type": "fileChange", "changes": [{"path": "summary_report.md"}]},
+                        },
                     }
                 )
                 await self._q.put(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "agentMessage", "text": "已生成年度汇报草稿"}},
+                        "params": {
+                            "turnId": "turn_real",
+                            "item": {"type": "agentMessage", "text": "已生成年度汇报草稿"},
+                        },
                     }
                 )
                 await self._q.put(
@@ -1131,3 +1141,583 @@ def test_case18_codex_probe_handles_missing_and_signed_out(monkeypatch, tmp_path
     assert r_ok.callable is True
     assert r_ok.detail == "chatgpt"
     store.close()
+
+
+def test_case19_codex_ux_instructions_progress_stages_timeout_and_incomplete_detector(tmp_path: Path):
+    from freefall.stardive.agent_os.context_view import CODEX_USER_FACING_INSTRUCTIONS
+    from freefall.stardive.engines.codex import is_incomplete_codex_deliverable_request
+
+    # 1. CODEX_USER_FACING_INSTRUCTIONS covers plain Chinese, anti-jargon, meaningful filenames, honest fallback.
+    assert "演示文稿" in CODEX_USER_FACING_INSTRUCTIONS
+    assert "python-pptx" in CODEX_USER_FACING_INSTRUCTIONS  # explicitly forbidden list
+    assert "output.pptx" in CODEX_USER_FACING_INSTRUCTIONS
+    assert "文字大纲" in CODEX_USER_FACING_INSTRUCTIONS
+
+    # 2. Incomplete bare deliverable detector distinguishes bare requests vs concrete topics/existing docs.
+    for bare in (
+        "做个PPT",
+        "帮我做个PPT",
+        "帮我做一个PPT。",
+        "做个PPT，主题是",
+        "做个PPT，主题是。",
+        "做个PPT，关于",
+        "请帮我制作一份演示文稿",
+        "帮我做个表格",
+        "写一份报告文件",
+        "帮我做一份 PPT",
+        "写个脚本",
+    ):
+        assert is_incomplete_codex_deliverable_request(bare) is True, f"expected incomplete: {bare!r}"
+
+    for complete_or_other in (
+        "做个PPT，主题是新年贺词",
+        "帮我做一份年度总结 PPT",
+        "帮我做一份新能源汽车PPT报告",
+        "把第三页改简洁点",
+        "帮我把当前页面做成PPT",
+        "根据屏幕内容做个PPT",
+        "打开微信",
+        "总结一下本周进展",
+        "写一份方案",
+        "",
+    ):
+        assert is_incomplete_codex_deliverable_request(complete_or_other) is False, (
+            f"expected not incomplete: {complete_or_other!r}"
+        )
+
+    # 3. Default turn_timeout_s is 180.0 (configurable), developerInstructions != brief_text duplication,
+    #    and item/started + item/agentMessage/delta emit throttled, sanitized human-friendly stage progress.
+    store = AgentOSStore(db_path=tmp_path / "os.sqlite")
+    coord = ConversationCoordinator(store)
+    views = ContextViewBuilder(coord)
+    matter = store.upsert_matter(matter_id="M-ux", title="新年贺词")
+    assert matter is not None
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+
+    class _StageProgressCodexClient:
+        def __init__(self) -> None:
+            self.requests: list[tuple[str, dict[str, Any]]] = []
+            self._q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def start(self) -> None:
+            return
+
+        def subscribe(self, thread_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+            return self._q
+
+        async def request(self, method: str, params: dict[str, Any], *, timeout: float = 90.0) -> dict[str, Any]:
+            self.requests.append((method, dict(params)))
+            if method == "thread/start":
+                return {"thread": {"id": "thr_ux"}}
+            if method == "turn/start":
+                # Emit duplicate reasoning starts (2nd should throttle), then stage transitions,
+                # plus rapid agentMessage deltas (only 1st should emit within 1.5s throttle).
+                await self._q.put({"method": "item/started", "params": {"item": {"type": "reasoning"}}})
+                await self._q.put({"method": "item/started", "params": {"item": {"type": "reasoning"}}})
+                await self._q.put(
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "item": {
+                                "type": "commandExecution",
+                                "command": ["python3", "/Users/secret/make_pptx.py", "--token=SECRET_999"],
+                            }
+                        },
+                    }
+                )
+                await self._q.put(
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "turnId": "turn_ux",
+                            "item": {"type": "fileChange", "path": "/Users/secret/新年贺词.pptx"},
+                        },
+                    }
+                )
+                from deliverable_files import document_bytes
+
+                (workdir / "新年贺词.pptx").write_bytes(document_bytes(".pptx"))
+                await self._q.put(
+                    {
+                        "method": "item/completed",
+                        "params": {"turnId": "turn_ux", "item": {"type": "fileChange", "path": "新年贺词.pptx"}},
+                    }
+                )
+                for chunk in ("已", "完成", "共", "5页", "演示文稿"):
+                    await self._q.put({"method": "item/agentMessage/delta", "params": {"delta": chunk}})
+                await self._q.put(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": "turn_ux",
+                            "item": {
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": "已完成 5 页新年贺词演示文稿。",
+                            },
+                        },
+                    }
+                )
+                await self._q.put(
+                    {"method": "turn/completed", "params": {"turn": {"id": "turn_ux", "status": "completed"}}}
+                )
+                return {"turn": {"id": "turn_ux"}}
+            return {}
+
+        async def reply(self, msg: dict[str, Any], result: dict[str, Any] | None = None, *, error=None) -> None:
+            return
+
+        async def close(self) -> None:
+            return
+
+    fake = _StageProgressCodexClient()
+    engine = CodexSlowBrainEngine(coord, client_factory=lambda _wd: fake)
+    assert engine.turn_timeout_s == 180.0
+    assert CodexSlowBrainEngine(coord, client_factory=lambda _wd: fake, turn_timeout_s=45.0).turn_timeout_s == 45.0
+
+    task = TaskRecord(
+        task_id="T-ux",
+        matter_id=matter.matter_id,
+        goal="做个PPT，主题是新年贺词",
+        status="queued",
+        run_id="run-ux",
+    )
+    sb_view = views.build_slow_brain_view(
+        task=task,
+        raw_utterance="做个PPT，主题是新年贺词",
+        intent_hint="制作新年贺词演示文稿",
+    )
+    progress_events: list[dict[str, Any]] = []
+
+    async def _on_progress(ev: dict[str, Any]) -> None:
+        progress_events.append(dict(ev))
+
+    res = asyncio.run(engine.start_task(task, sb_view, workdir=workdir, progress_callback=_on_progress))
+    assert res.status == "completed"
+    assert res.final_text == "已完成 5 页新年贺词演示文稿。"
+    assert [Path(a.location).name for a in res.artifacts] == ["新年贺词.pptx"]
+
+    # Verify developerInstructions uses CODEX_USER_FACING_INSTRUCTIONS and turn/start sends brief_text once.
+    thread_start_params = next(p for m, p in fake.requests if m == "thread/start")
+    turn_start_params = next(p for m, p in fake.requests if m == "turn/start")
+    assert thread_start_params["developerInstructions"] == CODEX_USER_FACING_INSTRUCTIONS
+    assert sb_view.brief_text not in thread_start_params["developerInstructions"]
+    assert turn_start_params["input"] == [{"type": "text", "text": sb_view.brief_text}]
+
+    # Verify throttled, jargon-free, PII-free stage progress sequence.
+    stage_summaries = [(ev["stage"], ev["summary"]) for ev in progress_events if "summary" in ev]
+    assert stage_summaries == [
+        ("reasoning", "正在构思内容与结构…"),
+        ("commandExecution", "正在制作并校验文档…"),
+        ("fileChange", "正在写入成稿文件…"),
+        ("agentMessage", "正在整理完成说明…"),
+    ]
+    serialized_progress = str(progress_events)
+    assert "SECRET_999" not in serialized_progress
+    assert "make_pptx.py" not in serialized_progress
+    assert "/Users/secret" not in serialized_progress
+
+    # High-frequency agentMessage deltas do not bloat mirrored transcript.
+    mirrored = store.get_engine_run("run-ux")
+    assert mirrored is not None
+    assert all(ev.get("method") != "item/agentMessage/delta" for ev in mirrored.transcript)
+    store.close()
+
+
+def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback_and_takeover(monkeypatch, tmp_path: Path):
+    """0.99.5 Group 4 end-to-end UX integration in QwenDirectLiveAgent:
+    1. Merges safe `preempted_fragment` ("做个PPT" + "主题是新年贺词") & aborts concurrent native_vad turn.
+    2. Bare "做个PPT" asks politely (`kind="question"`, status `"asked"`) without starting Codex,
+       and a follow-up turn ("主题是新年贺词") resumes cleanly into Codex.
+    3. Streams immediate start progress + stage progress summaries via `live.transcript(final=False)`.
+    4. Strips `A1@1`/hidden-path jargon, safely mirrors real workspace files (skipping symlinks &
+       auto-suffixing `_2` on collision) to the visible output folder, and attempts `open` in drive mode.
+    5. A dependency error or outline after handoff ends the attempt without claiming file delivery.
+       Explicit interruption remains terminal.
+    6. Input mouse bump (`takeover(scope="input")`) never kills running Codex; explicit cancel /
+       `_interrupt_for_voice(stop=True)` triggers 2-step `interrupt_task`; failed probe caches expire after 30s.
+    """
+    import brain_host
+    import json
+    import time
+    from io import BytesIO
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    from PIL import Image
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+    from freefall.server.session import Session
+    from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+    from freefall.stardive.engines.base import EngineProbeResult, EngineTaskResult
+    from freefall.types import Frame
+
+    def _frame() -> Frame:
+        buf = BytesIO()
+        Image.new("RGB", (1024, 640), (30, 36, 44)).save(buf, format="JPEG", quality=80)
+        return Frame(seq=1, t=1.0, jpeg=buf.getvalue(), width=1024, height=640, meta={"display": 1, "scale": 2})
+
+    class _CapturingWS:
+        def __init__(self) -> None:
+            self.events: list[dict[str, Any]] = []
+            self.open_cmds: list[str] = []
+            self.session: Session | None = None
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self.events.append(msg)
+            if msg.get("type") == "computer.commands" and self.session is not None:
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    line = str(item.get("line", ""))
+                    if line.startswith("open "):
+                        self.open_cmds.append(line)
+                    self.session.resolve(item["cmd_id"], {"ok": True, "opened": ["Finder", "com.apple.finder"]})
+
+        def partials(self) -> list[str]:
+            return [
+                str((e.get("data") or {}).get("text", ""))
+                for e in self.events
+                if e.get("type") == "live.transcript"
+                and (e.get("data") or {}).get("role") == "agent"
+                and (e.get("data") or {}).get("final") is False
+            ]
+
+        def final_replies(self) -> list[dict[str, Any]]:
+            return [
+                dict(e.get("data") or {})
+                for e in self.events
+                if e.get("type") in ("say", "live.transcript")
+                and (e.get("type") == "say" or (e.get("data") or {}).get("final") is True)
+            ]
+
+    class _NoopAdapter(ModelSessionAdapter):
+        arch = "realtime_ws"
+        model = "qwen3.8-omni-flash-realtime"
+        name = "stub:codex-ux"
+
+        async def stream_turn(self, **_kw):
+            self.last_telemetry = TurnTelemetry(model=self.model, arch=self.arch, audio_mode="text")
+            if False:
+                yield ""
+
+    class _StubNV:
+        def __init__(self) -> None:
+            self.active = None
+            self.current = None
+            self.takeover = False
+            self.cleanup: tuple = ()
+            self.barge_aborts = 0
+            self.aborts: list[tuple[NativeVoiceTurn, str]] = []
+
+        async def abort_turn(self, turn: NativeVoiceTurn, reason: str, *, preserve_goal: bool = True) -> None:
+            self.aborts.append((turn, reason))
+            turn.cancel_event.set()
+            turn.stop_tx()
+
+        def arm_idle_disconnect(self) -> None:
+            return None
+
+        def reset(self, **_kw) -> None:
+            return None
+
+        def reset_gate(self) -> None:
+            return None
+
+        def reset_candidate(self, _reason: str = "") -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _ScriptedCodexEngine:
+        _client_factory = object()
+
+        def __init__(self, coord: ConversationCoordinator, script: list[Any]) -> None:
+            self.coord = coord
+            self.script = list(script)
+            self.calls: list[str] = []
+            self.interrupts: list[TaskRecord] = []
+            self.probe_calls = 0
+            self.probe_callable = True
+
+        async def probe(self) -> EngineProbeResult:
+            self.probe_calls += 1
+            return EngineProbeResult(engine_kind="codex", installed=True, callable=self.probe_callable)
+
+        async def start_task(self, task: TaskRecord, view, *, workdir: Path, progress_callback=None) -> EngineTaskResult:
+            self.calls.append(task.goal)
+            workdir.mkdir(parents=True, exist_ok=True)
+            spec = self.script.pop(0)
+            if callable(spec):
+                return await spec(task, view, workdir, progress_callback)
+            return spec
+
+        async def resume_task(
+            self, task: TaskRecord, view, *, workdir: Path, followup_prompt: str, progress_callback=None
+        ) -> EngineTaskResult:
+            return await self.start_task(task, view, workdir=workdir, progress_callback=progress_callback)
+
+        async def interrupt_task(self, task: TaskRecord) -> bool:
+            self.interrupts.append(task)
+            return True
+
+    async def _run():
+        cfg = Config(stt="none")
+        cfg.data_dir = str(tmp_path / "data")
+        ws = _CapturingWS()
+        s = Session(cfg, ws)
+        ws.session = s
+        s.local = False
+        s.platform = "macos"
+        s.mode = "drive"
+        s.modes = {"drive", "background"}
+        s.owner = True
+        s.consent = True
+        f0 = _frame()
+        s.ring.push(f0)
+
+        ag = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+        nv = _StubNV()
+        ag.native_vad = nv  # type: ignore[assignment]
+        ag.duplex = None
+        ag._resolve_slow_brain = lambda: None  # type: ignore[method-assign]
+        visible_dir = tmp_path / "StarDive 产出"
+        ag._codex_visible_output_dir = visible_dir
+        s.ensure_agent_os(cold_store=ag.context.store)
+        coord = s.coordinator
+        assert coord is not None
+
+        gate_started = asyncio.Event()
+        gate_release = asyncio.Event()
+
+        versions: list[bytes] = []
+
+        async def _make_deck(task, view, workdir, progress_cb):
+            class _DeckClient(_FakeCodexClient):
+                async def request(self, method, params, *, timeout):
+                    if method != "turn/start":
+                        return await super().request(method, params, timeout=timeout)
+                    from deliverable_files import document_bytes
+
+                    pptx = workdir / "新年贺词.pptx"
+                    title = f"Version {len(versions) + 1}".encode()
+                    with ZipFile(BytesIO(document_bytes(".pptx"))) as original, ZipFile(pptx, "w") as deck:
+                        for name in original.namelist():
+                            deck.writestr(name, original.read(name).replace(b"Report", title))
+                    versions.append(pptx.read_bytes())
+                    queue = self.queues[params["threadId"]]
+                    queue.put_nowait(
+                        {
+                            "method": "item/completed",
+                            "params": {"turnId": "turn_1", "item": {"type": "fileChange", "path": pptx.name}},
+                        }
+                    )
+                    queue.put_nowait(
+                        {"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "completed"}}}
+                    )
+                    return {"turn": {"id": "turn_1"}}
+
+            # Exercise the actual run mirror, document checks and file ownership.
+            host = CodexSlowBrainEngine(coord, client_factory=lambda _: _DeckClient())
+            return await host.start_task(task, view, workdir=workdir, progress_callback=progress_cb)
+
+        async def _success_with_progress(task: TaskRecord, view, workdir: Path, progress_cb):
+            if progress_cb is not None:
+                await progress_cb({"stage": "reasoning", "summary": "正在构思内容与结构…"})
+                await progress_cb({"stage": "fileChange", "summary": "正在写入成稿文件…"})
+            gate_started.set()
+            await gate_release.wait()
+            outside = tmp_path / "secret.txt"
+            outside.write_text("TOP_SECRET", encoding="utf-8")
+            sym = workdir / "leak.txt"
+            sym.symlink_to(outside)
+            assert await ag._mirror_artifacts_to_visible_dir([SimpleNamespace(location=str(sym))], workdir) == (
+                None,
+                [],
+                "",
+            )
+            return await _make_deck(task, view, workdir, progress_cb)
+
+        async def _failed_missing_dep(task: TaskRecord, _view, _workdir: Path, _cb):
+            return EngineTaskResult(
+                task_id=task.task_id,
+                run_id=task.run_id,
+                thread_id="thr_3",
+                status="completed",
+                evidence_state=EvidenceState.VERIFIED,
+                final_text="缺少 python-pptx 依赖，无法生成 PPT 文件。",
+                artifacts=(),
+            )
+
+        async def _usable_outline_fallback(task: TaskRecord, _view, _workdir: Path, _cb):
+            outline = (
+                "# 新年贺词演示文稿大纲\n"
+                "- 第1页 封面：辞旧迎新，共启新程\n"
+                "- 第2页 年度回顾：团队核心交付与关键里程碑总结\n"
+                "- 第3页 感恩致谢：感谢客户与合作伙伴一路同行\n"
+                "- 第4页 新年展望：聚焦产品体验与效率提升\n"
+                "- 第5页 结语祝福：祝愿大家新春快乐、万事顺意"
+            )
+            return EngineTaskResult(
+                task_id=task.task_id,
+                run_id=task.run_id,
+                thread_id="thr_4",
+                status="completed",
+                evidence_state=EvidenceState.VERIFIED,
+                final_text=outline,
+                artifacts=(),
+            )
+
+        async def _interrupted_run(task: TaskRecord, _view, _workdir: Path, _cb):
+            return EngineTaskResult(
+                task_id=task.task_id,
+                run_id=task.run_id,
+                thread_id="thr_5",
+                status="interrupted",
+                evidence_state=EvidenceState.NOT_EXECUTED,
+                final_text="",
+                artifacts=(),
+            )
+
+        engine = _ScriptedCodexEngine(
+            coord,
+            [_success_with_progress, _make_deck, _failed_missing_dep, _usable_outline_fallback, _interrupted_run],
+        )
+        s.slow_brain_engine = engine
+
+        try:
+            # 1. Bare "做个PPT" -> polite ask WITHOUT launching Codex, then follow-up topic resumes cleanly!
+            reply_ask, st_ask = await ag._try_codex_slow_brain(
+                "做个PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert st_ask == "asked"
+            assert reply_ask == "好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。"
+            assert engine.calls == []
+            assert any(r.get("kind") == "question" for r in ws.final_replies())
+
+            # 2. Voice turn with `preempted_fragment` ("做个PPT" + "主题是新年贺词"):
+            #    - merges fragment, aborts concurrent native_vad turn, pushes live progress,
+            #    - survives mouse bump `takeover("input")` mid-run, mirrors file (no symlink), opens folder, strips A1@1!
+            ag._pending_codex_ask_query = ""
+            nt_frag = NativeVoiceTurn(
+                authority=ag._capture_authority(),
+                key=(1, "20"),
+                onset_ts=2.0,
+                barge_in=False,
+                onset_rms=1900.0,
+                transcript="主题是新年贺词",
+                raw_frame=f0,
+            )
+            nt_frag.preempted_fragment = "帮我做个PPT"
+            run_task = asyncio.create_task(ag._run_utterance(bytes(640), native_vad_turn=nt_frag))
+            await asyncio.wait_for(gate_started.wait(), timeout=2.0)
+
+            # Mid-run mouse bump (`takeover("input")`) MUST NOT cancel background Codex!
+            assert ag._in_background_slow_brain is True
+            ag.record_takeover("input")
+            assert ag.cancel_tools() == []
+            assert not run_task.done()
+
+            gate_release.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+            assert engine.calls == ["帮我做个PPT 主题是新年贺词"]
+            assert nv.aborts == [(nt_frag, "codex_slow_brain")]
+            partials = ws.partials()
+            assert any("正在整理内容与排版" in p for p in partials), partials
+            assert "正在构思内容与结构…" in partials and "正在写入成稿文件…" in partials
+            finals = [str(r.get("text", "")) for r in ws.final_replies()]
+            delivered_reply = next(t for t in finals if "新年贺词.pptx" in t)
+            assert "A1@1" not in delivered_reply and "已核实产出物" not in delivered_reply
+            assert str(tmp_path / "data" / "workspaces") not in delivered_reply
+            assert "StarDive 产出" in delivered_reply
+            assert (visible_dir / "新年贺词.pptx").read_bytes() == versions[0]
+            assert not (visible_dir / "leak.txt").exists()
+            assert any(str(visible_dir) in oc for oc in ws.open_cmds), ws.open_cmds
+
+            # 3. Second delivery with same filename creates `新年贺词_2.pptx` without clobbering v1!
+            r2, st2 = await ag._try_codex_slow_brain(
+                "帮我重新做一份新年贺词PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert st2 == "done" and r2 is not None and "新年贺词_2.pptx" in r2
+            assert (visible_dir / "新年贺词.pptx").read_bytes() == versions[0]
+            assert (visible_dir / "新年贺词_2.pptx").read_bytes() == versions[1]
+
+            assert versions[0] != versions[1]
+            opened = list(ws.open_cmds)
+            registered = coord.store.list_artifacts()
+
+            # 4. The engine already accepted this request. Do not delegate it again.
+            r3, st3 = await ag._try_codex_slow_brain(
+                "帮我做一个季度复盘PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert st3 == "unknown" and r3 and "未能核实" in r3
+
+            # 5. 0-artifact valid multi-line outline returns plain Chinese outline note + outline.
+            r4, st4 = await ag._try_codex_slow_brain(
+                "帮我做一个新年贺词PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert st4 == "incomplete" and r4 is not None
+            assert r4.startswith("暂未能直接生成文件，先为你整理好了完整内容大纲：")
+            assert "第1页 封面" in r4
+
+            # 6. Interrupted Codex returns ("", "cancelled") quietly.
+            r5, st5 = await ag._try_codex_slow_brain(
+                "帮我做一个销售报表Excel",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert (r5, st5) == ("", "cancelled")
+            assert ws.open_cmds == opened
+            assert coord.store.list_artifacts() == registered
+            assert sorted(p.name for p in visible_dir.iterdir()) == ["新年贺词.pptx", "新年贺词_2.pptx"]
+
+            # 7. Voice `_interrupt_for_voice(stop=True)` triggers 2-step `interrupt_task(active_sb)`.
+            active_dummy = TaskRecord(task_id="T-stop-v", matter_id=None, goal="做PPT", status="running")
+            s._active_slow_brain_task = active_dummy
+            ag._interrupt_for_voice(stop=True)
+            await asyncio.sleep(0.02)
+            assert engine.interrupts == [active_dummy]
+            s._active_slow_brain_task = None
+
+            # 8. Failed probe cache expires after 30s TTL so newly logged-in Codex becomes callable.
+            ag._cancel_event.clear()
+            engine.probe_callable = False
+            s._codex_probe_result = None
+            s._codex_probe_at = 0.0
+            p_before = engine.probe_calls
+            r_unready, st_unready = await ag._try_codex_slow_brain(
+                "帮我做个产品介绍PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert (r_unready, st_unready) == (None, "none")
+            assert engine.probe_calls == p_before + 1
+            # Simulate 31s elapsed + user signed in -> probe re-runs!
+            engine.probe_callable = True
+            s._codex_probe_at = time.monotonic() - 31.0
+            engine.script.append(_usable_outline_fallback)
+            r_ready, st_ready = await ag._try_codex_slow_brain(
+                "帮我做个产品介绍PPT",
+                authority=ag._capture_authority(),
+                text_input=True,
+            )
+            assert engine.probe_calls == p_before + 2
+            assert st_ready == "incomplete" and r_ready and "第1页 封面" in r_ready
+        finally:
+            await ag.close()
+
+    asyncio.run(_run())

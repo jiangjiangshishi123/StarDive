@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Sequence
 
@@ -21,6 +22,13 @@ PREFIX = "agent.trace"
 MAX_LINE_LEN = 400
 DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
+DEFAULT_REPORT_CHAR_BUDGET = 16_000
+_CLIENT_EARLY_ERROR_MAX_CHARS = 1_000
+_EARLIER_INFO_OMITTED_MARKER = "…(earlier info lines omitted)…"
+_ROTATED_LOG_RE = re.compile(r"\.\d+\.log$", re.IGNORECASE)
+_CLIENT_HIGH_PRIORITY_RE = re.compile(
+    r"\[(?:ERROR|WARNING)\]|(?:^|\s)(?:ERROR|WARNING)(?:\b|:)|(?:^|\s)(?:error|warning):|\bTraceback\b|^[A-Za-z_][\w.]*(?:Error|Exception|Warning)\b"
+)
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
 EVENTS = frozenset(
@@ -760,3 +768,354 @@ def filter_diagnostic_log_lines(
         left += len(kept) - limit
         kept = kept[-limit:]
     return kept, left
+
+
+@dataclass(frozen=True)
+class _PreparedSection:
+    index: int
+    name: str
+    lines: list[str]
+    left: int
+    pool: str  # "brain" | "client"
+    is_rotated: bool
+    full_header: str
+    full_cost: int
+
+
+@dataclass(frozen=True)
+class _RenderedSection:
+    header: str
+    lines: list[str]
+    trimmed: bool
+    cost: int
+
+
+def _is_rotated_log_name(name: str) -> bool:
+    return bool(_ROTATED_LOG_RE.search(name))
+
+
+def _log_pool(name: str) -> str:
+    lower = name.lower()
+    return "client" if ("client" in lower or "bridge" in lower) else "brain"
+
+
+def _is_high_priority_client_line(line: str) -> bool:
+    return bool(_CLIENT_HIGH_PRIORITY_RE.search(line))
+
+
+def _section_cost(header: str, lines: Sequence[str]) -> int:
+    return 2 + len(header) + sum(1 + len(line) for line in lines)
+
+
+def _continuous_tail_start(lines: Sequence[str], body_budget: int) -> int:
+    used = 0
+    start_idx = len(lines)
+    for idx in range(len(lines) - 1, -1, -1):
+        line_cost = 1 + len(lines[idx])
+        if used + line_cost > body_budget:
+            break
+        used += line_cost
+        start_idx = idx
+    return start_idx
+
+
+def _trim_client_lines(lines: Sequence[str], body_budget: int) -> tuple[list[str], int] | None:
+    total = len(lines)
+    full_tail_start = _continuous_tail_start(lines, body_budget)
+    if full_tail_start >= total:
+        return None
+
+    has_early_high_priority = any(_is_high_priority_client_line(lines[i]) for i in range(full_tail_start))
+    if not has_early_high_priority:
+        return list(lines[full_tail_start:total]), total - full_tail_start
+
+    ellipsis_cost = 1 + len(_EARLIER_INFO_OMITTED_MARKER)
+    early_budget_cap = min(body_budget // 4, _CLIENT_EARLY_ERROR_MAX_CHARS)
+    tail_budget_base = body_budget - early_budget_cap
+    tail_start0 = _continuous_tail_start(lines, tail_budget_base)
+    if tail_start0 >= total:
+        return list(lines[full_tail_start:total]), total - full_tail_start
+
+    early_indices: list[int] = []
+    early_used = 0
+    next_kept_idx = tail_start0
+    for i in range(tail_start0 - 1, -1, -1):
+        if not _is_high_priority_client_line(lines[i]):
+            continue
+        gap_cost = ellipsis_cost if (i + 1 < next_kept_idx) else 0
+        marginal = 1 + len(lines[i]) + gap_cost
+        if early_used + marginal > early_budget_cap:
+            break
+        early_indices.append(i)
+        early_used += marginal
+        next_kept_idx = i
+
+    if not early_indices:
+        return list(lines[full_tail_start:total]), total - full_tail_start
+
+    early_set = set(early_indices)
+
+    def merged_cost(tail_start: int) -> int:
+        indices = sorted(i for i in early_indices if i < tail_start)
+        cost = 0
+        prev: int | None = None
+        for idx in indices:
+            if prev is not None and idx > prev + 1:
+                cost += ellipsis_cost
+            cost += 1 + len(lines[idx])
+            prev = idx
+        for idx in range(tail_start, total):
+            if prev is not None and idx > prev + 1:
+                cost += ellipsis_cost
+            cost += 1 + len(lines[idx])
+            prev = idx
+        return cost
+
+    tail_start = tail_start0
+    for idx in range(tail_start0 - 1, -1, -1):
+        if idx in early_set:
+            tail_start = idx
+            continue
+        if merged_cost(idx) > body_budget:
+            break
+        tail_start = idx
+
+    kept_indices = sorted(i for i in early_indices if i < tail_start)
+    kept_indices.extend(range(tail_start, total))
+
+    output_lines: list[str] = []
+    prev: int | None = None
+    for idx in kept_indices:
+        if prev is not None and idx > prev + 1:
+            output_lines.append(_EARLIER_INFO_OMITTED_MARKER)
+        output_lines.append(lines[idx])
+        prev = idx
+    return output_lines, len(kept_indices)
+
+
+def _trim_section(section: _PreparedSection, *, pool: str, budget: int) -> _RenderedSection | None:
+    if budget <= 0:
+        return None
+    if section.full_cost <= budget:
+        return _RenderedSection(
+            header=section.full_header,
+            lines=section.lines,
+            trimmed=False,
+            cost=section.full_cost,
+        )
+    if not section.lines:
+        return None
+
+    total_lines = len(section.lines)
+    worst_header = f"--- {section.name}: {total_lines} lines kept, {section.left + total_lines} left out (newest tail) ---"
+    body_budget = budget - (2 + len(worst_header))
+    if body_budget <= 0:
+        return None
+
+    if pool == "brain":
+        start_idx = _continuous_tail_start(section.lines, body_budget)
+        if start_idx >= total_lines:
+            return None
+        selected_lines = section.lines[start_idx:total_lines]
+        kept_count = total_lines - start_idx
+    else:
+        client_result = _trim_client_lines(section.lines, body_budget)
+        if client_result is None:
+            return None
+        selected_lines, kept_count = client_result
+
+    new_left = section.left + (total_lines - kept_count)
+    header = f"--- {section.name}: {kept_count} lines kept, {new_left} left out (newest tail) ---"
+    cost = _section_cost(header, selected_lines)
+    return _RenderedSection(header=header, lines=selected_lines, trimmed=True, cost=cost)
+
+
+def _allocate_fair(
+    indices: Sequence[int],
+    sections: Sequence[_PreparedSection],
+    *,
+    pool: str,
+    budget: int,
+    rendered: dict[int, _RenderedSection],
+) -> int:
+    if not indices or budget <= 0:
+        return 0
+    ordered = sorted(indices, key=lambda idx: (sections[idx].full_cost, idx))
+    remaining = budget
+    left_count = len(ordered)
+    used = 0
+    for idx in ordered:
+        share = remaining // left_count
+        res = _trim_section(sections[idx], pool=pool, budget=share)
+        if res is not None:
+            rendered[idx] = res
+            remaining -= res.cost
+            used += res.cost
+        left_count -= 1
+    return used
+
+
+def format_diagnostic_log_sections(
+    logs: Sequence[tuple[str, str]],
+    *,
+    header_chars: int = 0,
+    max_chars: int = DEFAULT_REPORT_CHAR_BUDGET,
+    secrets: Sequence[str] = (),
+    home: str = "",
+    limit: int = DEFAULT_LOG_LIMIT,
+    line_limit: int = DEFAULT_LINE_LIMIT,
+) -> list[str]:
+    """Format allowlisted diagnostic log sections within a total report character budget.
+
+    Mirrors macOS ``DiagnosticReport``:
+    - Small logs keep the exact legacy format untouched.
+    - Over budget, allocates 75% to Brain logs and 25% to Client/Bridge logs,
+      prioritizes active logs, routes Brain surplus to rotated Brain logs (for
+      crash tracebacks right after restart), skips exhausted rotated logs, and
+      keeps each section in chronological order (newest tail).
+    """
+    if not logs:
+        return []
+    total_log_budget = max(0, max_chars - header_chars)
+
+    sections: list[_PreparedSection] = []
+    full_total_cost = 0
+    for idx, (name, text) in enumerate(logs):
+        kept, left = filter_diagnostic_log_lines(
+            text,
+            secrets=secrets,
+            home=home,
+            limit=limit,
+            line_limit=line_limit,
+        )
+        full_header = f"--- {name}: {len(kept)} lines kept, {left} left out ---"
+        cost = _section_cost(full_header, kept)
+        full_total_cost += cost
+        sections.append(
+            _PreparedSection(
+                index=idx,
+                name=name,
+                lines=kept,
+                left=left,
+                pool=_log_pool(name),
+                is_rotated=_is_rotated_log_name(name),
+                full_header=full_header,
+                full_cost=cost,
+            )
+        )
+
+    if full_total_cost <= total_log_budget:
+        out: list[str] = []
+        for section in sections:
+            out.append("")
+            out.append(section.full_header)
+            out.extend(section.lines)
+        return out
+
+    if total_log_budget <= 0:
+        return []
+
+    active_client_indices = [s.index for s in sections if s.pool == "client" and not s.is_rotated]
+    active_brain_indices = [s.index for s in sections if s.pool == "brain" and not s.is_rotated]
+    rotated_brain_indices = [s.index for s in sections if s.pool == "brain" and s.is_rotated]
+    rotated_client_indices = [s.index for s in sections if s.pool == "client" and s.is_rotated]
+
+    rotated_names = [s.name for s in sections if s.is_rotated]
+    if rotated_names:
+        worst_footer = f"--- omitted older logs (size cap): {', '.join(rotated_names)} ---"
+        worst_cost = 2 + len(worst_footer)
+        footer_reserve = worst_cost if total_log_budget >= worst_cost * 4 else 0
+    else:
+        footer_reserve = 0
+
+    work_budget = total_log_budget - footer_reserve
+    client_initial = work_budget // 4
+    brain_initial = work_budget - client_initial
+
+    rendered: dict[int, _RenderedSection] = {}
+
+    # Stage 1: Active Client (up to 25%); surplus flows to Active Brain.
+    active_client_used = _allocate_fair(
+        active_client_indices, sections, pool="client", budget=client_initial, rendered=rendered
+    )
+    active_client_has_truncated = any(
+        (idx not in rendered) or rendered[idx].trimmed for idx in active_client_indices
+    )
+    client_surplus = client_initial - active_client_used
+
+    # Stage 2: Active Brain (75% + Client surplus).
+    stage2_budget = brain_initial + client_surplus
+    active_brain_used = _allocate_fair(
+        active_brain_indices, sections, pool="brain", budget=stage2_budget, rendered=rendered
+    )
+    all_active_brain_complete = all(
+        (idx in rendered) and not rendered[idx].trimmed for idx in active_brain_indices
+    )
+    brain_remaining = stage2_budget - active_brain_used
+
+    # Stage 3: If Active Brain fit completely, keep Brain surplus in the Brain pool
+    # for rotated Brain logs (preserving crash tracebacks right after restart).
+    all_rotated_brain_complete = all_active_brain_complete
+    if all_active_brain_complete and brain_remaining > 0:
+        for idx in rotated_brain_indices:
+            if not sections[idx].lines:
+                continue
+            res = _trim_section(sections[idx], pool="brain", budget=brain_remaining)
+            if res is None:
+                all_rotated_brain_complete = False
+                break
+            rendered[idx] = res
+            brain_remaining -= res.cost
+            if res.trimmed:
+                all_rotated_brain_complete = False
+                break
+
+    # Stage 4a: Return any remaining Brain surplus to truncated Active Client logs.
+    remaining = brain_remaining
+    if remaining > 0 and active_client_has_truncated:
+        expanded_client_budget = active_client_used + remaining
+        for idx in active_client_indices:
+            rendered.pop(idx, None)
+        active_client_used = _allocate_fair(
+            active_client_indices, sections, pool="client", budget=expanded_client_budget, rendered=rendered
+        )
+        active_client_has_truncated = any(
+            (idx not in rendered) or rendered[idx].trimmed for idx in active_client_indices
+        )
+        remaining = expanded_client_budget - active_client_used
+
+    # Stage 4b: If both Active pools and Rotated Brain fit completely, give remaining
+    # budget to Rotated Client logs (newest first).
+    if all_active_brain_complete and all_rotated_brain_complete and not active_client_has_truncated and remaining > 0:
+        for idx in rotated_client_indices:
+            if not sections[idx].lines:
+                continue
+            res = _trim_section(sections[idx], pool="client", budget=remaining)
+            if res is None:
+                break
+            rendered[idx] = res
+            remaining -= res.cost
+            if res.trimmed:
+                break
+
+    # Emit rendered sections in original input order so active brain log stays first.
+    out: list[str] = []
+    total_used = 0
+    omitted_names: list[str] = []
+    for section in sections:
+        res = rendered.get(section.index)
+        if res is not None:
+            out.append("")
+            out.append(res.header)
+            out.extend(res.lines)
+            total_used += res.cost
+        else:
+            omitted_names.append(section.name)
+
+    if omitted_names:
+        footer = f"--- omitted older logs (size cap): {', '.join(omitted_names)} ---"
+        if 2 + len(footer) <= total_log_budget - total_used:
+            out.append("")
+            out.append(footer)
+
+    return out
