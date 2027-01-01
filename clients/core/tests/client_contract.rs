@@ -1293,7 +1293,7 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
 
 #[test]
 fn local_live_timing_diagnostics_are_never_wire_events() {
-    use freefall_client_core::protocol::{brain::Incoming, BrainEvent};
+    use freefall_client_core::protocol::{BrainEvent, brain::Incoming};
 
     // Windows reports use the Python bridge's shared allowlist. Neither
     // direction of the native transport can consume a local diagnostic.
