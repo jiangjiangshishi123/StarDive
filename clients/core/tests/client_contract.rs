@@ -1862,6 +1862,33 @@ fn windows_open_app_emits_opened_bundle_and_forces_client_state_sync() {
 }
 
 #[test]
+fn live_temporary_ink_respects_annotation_epoch_and_clears_only_the_overlay() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("live_ink_cases.json");
+    let events = fixture["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    let BrainEvent::InkDraw(label) = BrainEvent::parse(&events[0].to_string()).unwrap() else {
+        panic!("expected a temporary ink label");
+    };
+    assert_eq!(label.shape, "text");
+    assert_eq!(label.coord_space.as_deref(), Some("norm_1000"));
+    assert_eq!(label.frame_seq, Some(1));
+    assert_eq!(label.params["text"], "这里");
+    let gate = FinalReviewGate::new();
+    assert!(gate.evaluate_annotation(label.frame_ts, None, label.epoch).is_allowed());
+    gate.record_interrupt(2.0, true);
+    assert!(!gate.evaluate_annotation(label.frame_ts, None, label.epoch).is_allowed());
+    let BrainEvent::InkDraw(clear) = BrainEvent::parse(&events[1].to_string()).unwrap() else {
+        panic!("expected an ink clear");
+    };
+    assert_eq!(
+        serde_json::to_value(clear).unwrap(),
+        json!({"shape":"clear","params":{}})
+    );
+}
+
+#[test]
 fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
     use freefall_protocol::{BrainEvent, brain::ClientEvent};
 

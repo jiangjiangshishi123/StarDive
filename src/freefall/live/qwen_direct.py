@@ -228,6 +228,18 @@ _VFS_HINT_MAX_CHARS = 2400
 _VFS_READ_HINT_CONTENT_CHARS = 2000
 
 
+def _speech_overlay_event(ev: StreamActionEvent) -> bool:
+    """Only the parser's temporary text label and argument-free ink clear."""
+    if ev.verb not in ("draw_label", "clear"):
+        return False
+    if ev.kind == "begin":
+        return ev.command is None
+    if ev.kind == "delta":
+        return ev.verb == "draw_label" and ev.command is None
+    cmd = ev.command
+    return ev.kind == "ready" and cmd is not None and cmd.verb == ev.verb and parse_dsl_line(cmd.raw) == cmd
+
+
 def _format_vfs_hint(verb: str, result: dict[str, Any]) -> str:
     if not result.get("ok"):
         err = sanitize_vfs_untrusted_text(str(result.get("error", "unknown")), limit=120)
@@ -5600,6 +5612,12 @@ class QwenDirectLiveAgent:
             return None
         return float(client_ts) if 0 <= client_ts <= sys.float_info.max else None
 
+    def _ink_foreground(self) -> tuple[str | None, str | None]:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            return None, None
+        return state.get("frontmost_bundle"), state.get("frontmost_app")
+
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
     ) -> bool:
@@ -5687,6 +5705,7 @@ class QwenDirectLiveAgent:
         crop_box: tuple[int, int, int, int] | None = None,
         crop_region: tuple[float, float, float, float] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        defer_label: bool = False,
     ) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
@@ -5700,6 +5719,10 @@ class QwenDirectLiveAgent:
             if self._ink_payload is None or ev.verb not in ("draw_ink", "draw_label", "callout"):
                 return
             self._ink_payload += ev.delta
+            if defer_label:
+                # The preview parser accepts unclosed quotes. A label that
+                # overlapped speech must wait for the complete command.
+                return
             prefix = self._ink_payload
             if ev.verb == "draw_ink":
                 # A number at the end of a delta can still gain digits.
@@ -6302,6 +6325,7 @@ class QwenDirectLiveAgent:
             owned_ws_ids.add(id(native_vad_turn.session_ws))
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
+        speech_label_active = False
         zero_action_plain_reply = False
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
@@ -7857,6 +7881,9 @@ class QwenDirectLiveAgent:
                             return True
                     return False
 
+                ink_foreground = self._ink_foreground()
+                deferred_label_id: int | None = None
+
                 async def consume(
                     events,
                     *,
@@ -7888,7 +7915,9 @@ class QwenDirectLiveAgent:
                     step_has_verify_budget=step_has_verify_budget,
                     step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     _is_realtime_ws=is_realtime_ws,
+                    ink_foreground=ink_foreground,
                 ):
+                    nonlocal speech_label_active, deferred_label_id
                     nonlocal \
                         control, \
                         blocked_reason, \
@@ -7942,7 +7971,13 @@ class QwenDirectLiveAgent:
                             return
                         if ev.kind == "ready" and ev.command is not None and step_clock_marks["ready"] is None:
                             step_clock_marks["ready"] = time.monotonic()
-                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS:
+                        speech_ink = self.holding_input() and _speech_overlay_event(ev)
+                        if speech_ink and ev.verb == "draw_label":
+                            deferred_label_id = ev.action_id
+                        # A filler verdict can arrive between two fragments. Keep
+                        # the line bound to this view even after the hold ends.
+                        defer_label = ev.verb == "draw_label" and ev.action_id == deferred_label_id
+                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS and not speech_ink:
                             await self.wait_for_speech()
                         if _step_frame_discarded():
                             blocked_reason = "frame_held"
@@ -8022,7 +8057,7 @@ class QwenDirectLiveAgent:
                             replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
-                            if ev.verb not in _SPEECH_SAFE_VERBS and self.holding_input():
+                            if ev.verb not in _SPEECH_SAFE_VERBS and self.holding_input() and not speech_ink:
                                 await self.wait_for_speech()
                                 if control != "continue" or self._cancel_event.is_set() or _step_frame_discarded():
                                     return
@@ -8033,8 +8068,21 @@ class QwenDirectLiveAgent:
                                 crop_box=step_crop_box,
                                 crop_region=step_crop_region,
                                 crop_src_dim=step_crop_src_dim,
+                                defer_label=defer_label,
                             )
                             continue
+                        if defer_label:
+                            latest = self.s.ring.newest() or self._latest_frame
+                            if (
+                                latest is None
+                                or latest.meta.get("discarded")
+                                or not same_surface_geometry(raw_frame, latest)
+                                or self._ink_foreground() != ink_foreground
+                                or (self._opened and not self._target_valid())
+                            ):
+                                blocked_reason = "scope_changed"
+                                control = "cancelled"
+                                return
                         if (
                             step_crop_region is not None
                             and _is_roi_fullscreen_coord_echo(
@@ -8940,6 +8988,10 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
+                                if defer_label:
+                                    # A later correction can interrupt a following
+                                    # held input after this complete label was sent.
+                                    speech_label_active = True
                                 rcpt, control = await self._dispatch_dsl(
                                     cmd,
                                     raw_frame,
@@ -8971,6 +9023,8 @@ class QwenDirectLiveAgent:
                                     ),
                                     prior_recipient_selected=turn_recipient_selected,
                                 )
+                                if cmd.verb == "clear" and rcpt == "ok":
+                                    speech_label_active = False
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
                             own_floating_window_retries += 1
                             roi_origin_global_point = None
@@ -9660,6 +9714,9 @@ class QwenDirectLiveAgent:
                     if blocked_reason is None and (
                         self.adapter.last_telemetry.error or self.adapter.last_telemetry.cancelled
                     ):
+                        if speech_label_active:
+                            speech_label_active = False
+                            await self.s.emit("ink.draw", shape="clear", params={})
                         for cev in parser.cancel("model_error"):
                             if self.replay:
                                 self.replay.parsed(cev)
@@ -10906,7 +10963,7 @@ class QwenDirectLiveAgent:
                 # another turn is already queued to run immediately next.
                 if not self._closed and not self.s.stopping and not self_quit_emitted and not self._has_queued_task():
                     await self.s.label("Listening")
-                if self._cancel_event.is_set() and self._streaming_ink_active:
+                if self._cancel_event.is_set() and (self._streaming_ink_active or speech_label_active):
                     await self.s.emit("ink.draw", shape="clear", params={})
             finally:
                 self.context._turn_sensitive = False

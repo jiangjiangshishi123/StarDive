@@ -1558,6 +1558,19 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
 
 
+def test_live_temporary_ink_uses_only_existing_overlay_events():
+    fixture = _load_json("live_ink_cases.json")
+    validator = Draft202012Validator(SPEC)
+    label, clear = fixture["events"]
+    for event in (label, clear):
+        assert event["type"] == "ink.draw"
+        validator.validate(event)
+    assert label["data"]["shape"] == "text"
+    assert label["data"]["coord_space"] == "norm_1000"
+    assert label["data"]["ttl_ms"] > 0
+    assert clear["data"] == {"shape": "clear", "params": {}}
+
+
 def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
     """CAP-UX-06 / R-PROD-20: neither platform unilaterally enables animated action-execution pointer VFX."""
     matrix = json.loads((CONTRACT_DIR / "parity_matrix.json").read_text(encoding="utf-8"))
