@@ -3135,7 +3135,10 @@ class Session:
             self.coordinator,
             safety_gate=SafetyGate(risk_profile=resolve_risk_profile(self.cfg)),
         )
-        log(f"agent_os ready safety_profile={resolve_risk_profile(self.cfg)}")
+        from freefall.providers.chatgpt import find_codex
+
+        codex_installed = bool(find_codex())
+        log(f"stardive agent_os ready safety_profile={resolve_risk_profile(self.cfg)} codex_installed={int(codex_installed)}")
         if start_scheduler:
             try:
                 loop = asyncio.get_running_loop()

@@ -47,4 +47,24 @@ import Testing
         #expect(ChatGPTPlan.signInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .unknown)?
             .contains(tr("未能确认 ChatGPT 登录状态", "did not report a ChatGPT sign-in")) == true)
     }
+
+    @Test func slowBrainConnectionAcceptsChatGPTAndAPIKey() {
+        #expect(ChatGPTPlan.SignIn.chatgpt.slowBrainConnected)
+        #expect(ChatGPTPlan.SignIn.apiKey.slowBrainConnected)
+        #expect(!ChatGPTPlan.SignIn.signedOut.slowBrainConnected)
+        #expect(!ChatGPTPlan.SignIn.missing.slowBrainConnected)
+        #expect(!ChatGPTPlan.SignIn.unknown.slowBrainConnected)
+        #expect(ChatGPTPlan.SignIn.signedOut.canConnectSlowBrain)
+        #expect(ChatGPTPlan.SignIn.unknown.canConnectSlowBrain)
+        #expect(!ChatGPTPlan.SignIn.chatgpt.canConnectSlowBrain)
+        #expect(!ChatGPTPlan.SignIn.apiKey.canConnectSlowBrain)
+        #expect(!ChatGPTPlan.SignIn.missing.canConnectSlowBrain)
+
+        #expect(ChatGPTPlan.slowBrainSignInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .chatgpt) == nil)
+        #expect(ChatGPTPlan.slowBrainSignInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .apiKey) == nil)
+        #expect(ChatGPTPlan.slowBrainSignInFailure(exitCode: 15, timedOut: false, cancelled: true, after: .signedOut)
+            == tr("已取消连接。", "Connection cancelled."))
+        #expect(ChatGPTPlan.slowBrainSignInFailure(exitCode: 1, timedOut: false, cancelled: false, after: .signedOut)
+            == tr("Codex 登录未完成（退出码 1），请重试。", "Codex could not finish signing in (exit 1). Try again."))
+    }
 }

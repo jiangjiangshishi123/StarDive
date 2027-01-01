@@ -482,6 +482,28 @@
       }
     },
     {
+      "id": "CAP-UX-08",
+      "area": "ux",
+      "rule": "R-PROD-22",
+      "summary": "Settings slow-brain Codex CLI status and one-click connect (`codex login` without credential reading or altering official Raixis-only fast-brain planner selection).",
+      "brain": {
+        "code": ["src/freefall/stardive/engines/codex.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_agent_os_v2.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/ChatGPTPlan.swift", "app/Sources/FreefallApp/ChatGPTPlanOption.swift", "app/Sources/FreefallApp/SettingsView.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ChatGPTSignInTests.swift", "app/Tests/FreefallAppTests/OfficialEditionAppTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/settings.cjs"],
+        "reason": "Windows desktop Settings does not yet render the dedicated Codex slow-brain status & connect row alongside Raixis account settings; tracked for symmetric Windows UI follow-up.",
+        "tracking": "windows-codex-slow-brain-settings-ui"
+      }
+    },
+    {
       "id": "CAP-VISION-01",
       "area": "protocol",
       "rule": "R-TIME-11",

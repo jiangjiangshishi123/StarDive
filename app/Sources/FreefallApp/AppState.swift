@@ -1543,6 +1543,8 @@ final class AppState: ObservableObject {
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
+    /// Slow-brain Codex CLI connection state (available in both official and open-source builds; category only).
+    @Published var codexSlowBrainSignIn: ChatGPTPlan.SignIn = .unchecked
     /// Raixis account status (`stardive whoami --json` / `login --json` / `logout --json`).
     @Published var raixisStatus: RaixisAccount.Status = .unchecked {
         willSet {
@@ -1636,9 +1638,16 @@ final class AppState: ObservableObject {
     lazy var checkCodexSignIn: (@escaping () -> Void) -> Void = { [unowned self] done in
         self.checkChatGPTPlan(then: done)
     }
+    /// `codex login status` into `codexSlowBrainSignIn`; replaced in tests (no process runs).
+    lazy var checkCodexSlowBrainStatus: (@escaping () -> Void) -> Void = { [unowned self] done in
+        self.checkCodexSlowBrain(then: done)
+    }
     /// "Sign in with ChatGPT": where `codex login` stands.
     @Published var chatgptSigningIn: ChatGPTPlan.SignInProgress = .idle
     var cancelChatGPTSignIn: (() -> Void)?
+    /// Slow-brain "Connect Codex": where `codex login` stands (does not alter fast-brain provider).
+    @Published var codexSlowBrainSigningIn: ChatGPTPlan.SignInProgress = .idle
+    var cancelCodexSlowBrainSignIn: (() -> Void)?
     /// Runs `codex login`; replaced in tests (no process, no browser). Calls
     /// `page` with a sign-in link it printed and `done(exit code, timed out)`
     /// on the main queue; returns a cancel action.

@@ -589,9 +589,14 @@ struct SettingsView: View {
 
     @ViewBuilder var models: some View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
-            VStack(alignment: .leading, spacing: 8) {
-                PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
-                RaixisSignInCard(state: state)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 8) {
+                    PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
+                    RaixisSignInCard(state: state)
+                }
+                PreferenceGroup(tr("慢脑引擎（Codex）", "Slow brain (Codex)"), icon: "cpu") {
+                    CodexSlowBrainRow(state: state)
+                }
             }
         } else {
             PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
@@ -722,6 +727,9 @@ struct SettingsView: View {
                 }
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
+                }
+                PreferenceGroup(tr("慢脑引擎（Codex）", "Slow brain (Codex)"), icon: "cpu") {
+                    CodexSlowBrainRow(state: state)
                 }
         }
     }

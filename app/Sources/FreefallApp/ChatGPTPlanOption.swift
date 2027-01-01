@@ -93,8 +93,73 @@ extension AppState {
             }
             DispatchQueue.main.async {
                 self?.chatgptSignIn = result
+                self?.codexSlowBrainSignIn = result
                 done?()
             }
+        }
+    }
+
+    /// Check local Codex CLI availability and sign-in state for the slow-brain engine
+    /// in both official and open-source builds. Runs only `codex login status` (no credentials read)
+    /// and never alters the primary fast-brain provider.
+    func checkCodexSlowBrain(then done: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result: ChatGPTPlan.SignIn
+            if let launch = Self.codexLaunch() {
+                result = Self.loginStatus(launch.codex, env: launch.env, home: launch.home)
+            } else {
+                result = .missing
+            }
+            DispatchQueue.main.async {
+                self?.codexSlowBrainSignIn = result
+                if self?.edition.supportsChatGPTPlan == true {
+                    self?.chatgptSignIn = result
+                }
+                done?()
+            }
+        }
+    }
+
+    /// Run `codex login` so the slow-brain engine can use the user's local Codex CLI.
+    /// Does not modify the primary fast-brain provider (official builds stay Raixis-only).
+    func connectCodexSlowBrain() {
+        if case .waiting = codexSlowBrainSigningIn { return }
+        guard let launch = findCodex() else {
+            codexSlowBrainSignIn = .missing
+            codexSlowBrainSigningIn = .failed(tr("未检测到本机 Codex CLI，请先安装后再连接。", "The Codex CLI is not installed on this Mac. Install it, then connect here."))
+            return
+        }
+        codexSlowBrainSigningIn = .waiting(page: nil)
+        var cancelled = false
+        var loginEnded = false
+        var abandoned = false
+        let cancel = runCodexLogin(launch, { [weak self] page in
+            guard let self, case .waiting = self.codexSlowBrainSigningIn else { return }
+            self.codexSlowBrainSigningIn = .waiting(page: page)
+        }, { [weak self] exitCode, timedOut in
+            loginEnded = true
+            guard let self, !abandoned else { return }
+            self.checkCodexSlowBrainStatus { [weak self] in
+                guard let self, !abandoned else { return }
+                self.cancelCodexSlowBrainSignIn = nil
+                let after = self.codexSlowBrainSignIn
+                if let why = ChatGPTPlan.slowBrainSignInFailure(exitCode: exitCode, timedOut: timedOut, cancelled: cancelled, after: after) {
+                    self.codexSlowBrainSigningIn = .failed(why)
+                    return
+                }
+                self.codexSlowBrainSigningIn = .idle
+                if self.brainIsRunning() {
+                    self.restartBrainForNewSignIn()
+                }
+            }
+        })
+        guard case .waiting = codexSlowBrainSigningIn else { return }
+        cancelCodexSlowBrainSignIn = { [weak self] in
+            cancelled = true
+            guard loginEnded else { cancel(); return }
+            abandoned = true
+            self?.cancelCodexSlowBrainSignIn = nil
+            self?.codexSlowBrainSigningIn = .failed(tr("已取消连接。", "Connection cancelled."))
         }
     }
 
@@ -323,6 +388,94 @@ extension ChatGPTPlan.SignIn {
         case .apiKey: return "Codex 当前使用 API 密钥。请用 ChatGPT 账号登录以使用订阅。"
         case .signedOut: return "Codex 尚未登录。请用 ChatGPT 账号登录以使用订阅。"
         case .unknown: return "无法确认 Codex 的登录状态。"
+        }
+    }
+
+    var slowBrainSummary: String {
+        switch self {
+        case .unchecked: return tr("正在检查本机 Codex…", "Checking local Codex CLI…")
+        case .missing: return tr("未检测到本机 Codex CLI。安装后点击「重新检查」即可连接。", "Codex CLI not found. Install it, then click Check again.")
+        case .chatgpt: return tr("已通过本机 Codex（ChatGPT 账号）连接，写方案、做表格/PPT、改代码等重任务会自动启用。", "Connected via local Codex (ChatGPT account) for documents, spreadsheets, slides, and code.")
+        case .apiKey: return tr("已通过本机 Codex（API 密钥）连接，重任务会自动启用。", "Connected via local Codex (API key) for heavy deliverable tasks.")
+        case .signedOut: return tr("已检测到本机 Codex，但尚未登录。点「连接 Codex」即可启用慢脑。", "Codex CLI found but not signed in. Click Connect Codex to enable the slow brain.")
+        case .unknown: return tr("已检测到本机 Codex，但无法确认登录状态。可重新检查或点「连接 Codex」。", "Codex CLI found; sign-in status could not be confirmed.")
+        }
+    }
+
+    var slowBrainTagText: String {
+        switch self {
+        case .chatgpt, .apiKey: return tr("已连接", "Connected")
+        case .signedOut: return tr("未登录", "Signed out")
+        case .missing: return tr("未安装", "Not installed")
+        case .unchecked: return tr("检查中", "Checking")
+        case .unknown: return tr("未确认", "Unconfirmed")
+        }
+    }
+}
+
+struct CodexSlowBrainRow: View {
+    @ObservedObject var state: AppState
+    @Environment(\.onboardingStatic) var preview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PreferenceHint(tr("检测到本机已登录 Codex 时，复杂文档、PPT、表格与代码任务会自动交给 Codex 慢脑处理。StarDive 仅调用本机 CLI，不读取登录凭据。",
+                              "When local Codex is connected, heavy document, slide, spreadsheet, and coding tasks are handed to Codex automatically. StarDive only runs the CLI and never reads your credentials."))
+            SeedCard(padding: 12, fill: P.elevated) {
+                HStack(spacing: 12) {
+                    StatusTag(
+                        text: state.codexSlowBrainSignIn.slowBrainTagText,
+                        color: state.codexSlowBrainSignIn.slowBrainConnected ? P.success : P.ink2,
+                        symbol: state.codexSlowBrainSignIn.slowBrainConnected ? "checkmark" : nil,
+                        pillFill: state.codexSlowBrainSignIn.slowBrainConnected ? P.positive : P.quiet
+                    )
+                    PreferenceHint(state.codexSlowBrainSignIn.slowBrainSummary)
+                    Spacer()
+                    Button(tr("重新检查", "Check again")) { state.checkCodexSlowBrainStatus {} }
+                        .buttonStyle(SeedActionLink())
+                        .fixedSize()
+                }
+            }
+            switch state.codexSlowBrainSigningIn {
+            case .waiting(let page):
+                SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.25)) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(tr("请在 Codex 打开的浏览器页面完成登录。", "Finish signing in on the page Codex opened in your browser."))
+                                .font(T.callout).foregroundStyle(P.ink)
+                            Spacer()
+                            Button(tr("取消", "Cancel")) { state.cancelCodexSlowBrainSignIn?() }.buttonStyle(SeedSecondaryButton())
+                        }
+                        if let page {
+                            Button(tr("打开登录页", "No page opened? Open the sign-in page")) { NSWorkspace.shared.open(page) }
+                                .buttonStyle(SeedActionLink())
+                                .help(page.absoluteString)
+                        }
+                    }
+                }
+            case .failed(let why):
+                SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                    HStack(spacing: 12) {
+                        Text(why).font(T.callout).foregroundStyle(P.danger).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if state.codexSlowBrainSignIn != .missing {
+                            Button(tr("重试", "Try again")) { state.connectCodexSlowBrain() }.buttonStyle(SeedSecondaryButton())
+                        }
+                    }
+                }
+            case .idle:
+                if state.codexSlowBrainSignIn.canConnectSlowBrain {
+                    Button(tr("连接 Codex", "Connect Codex")) { state.connectCodexSlowBrain() }
+                        .buttonStyle(SeedSecondaryButton())
+                        .help(tr("运行 codex login 完成登录，连接本机 Codex 慢脑。登录信息由 Codex 保管。", "Run codex login to connect the local Codex slow brain. Codex keeps your sign-in."))
+                }
+            }
+        }
+        .onAppear {
+            if !preview && state.codexSlowBrainSignIn == .unchecked {
+                state.checkCodexSlowBrainStatus {}
+            }
         }
     }
 }

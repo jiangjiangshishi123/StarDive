@@ -36,6 +36,12 @@ public enum ChatGPTPlan {
         /// "Sign in with ChatGPT" is offered: Codex is installed and not
         /// signed in with ChatGPT.
         public var canSignIn: Bool { [.signedOut, .apiKey, .unknown].contains(self) }
+
+        /// Codex slow-brain engine works with either ChatGPT subscription or API-key login.
+        public var slowBrainConnected: Bool { self == .chatgpt || self == .apiKey }
+
+        /// Offer one-click `codex login` when Codex CLI is installed and not yet connected.
+        public var canConnectSlowBrain: Bool { self == .signedOut || self == .unknown }
     }
 
     // MARK: - Sign in from the app
@@ -76,6 +82,16 @@ public enum ChatGPTPlan {
         if after == .apiKey { return tr("Codex 当前仍使用 API 密钥，请在页面选择「Sign in with ChatGPT」。", "Codex is still signed in with an API key. Pick \"Sign in with ChatGPT\" on the page.") }
         if let exitCode, exitCode != 0 { return tr("Codex 登录未完成（退出码 \(exitCode)），请重试。", "Codex could not finish signing in (exit \(exitCode)). Try again.") }
         return tr("未能确认 ChatGPT 登录状态，请重试。", "Codex did not report a ChatGPT sign-in. Try again.")
+    }
+
+    /// What to say when connecting Codex for the slow-brain engine ended without
+    /// a usable sign-in (ChatGPT or API key). Nil when connected.
+    public static func slowBrainSignInFailure(exitCode: Int32?, timedOut: Bool, cancelled: Bool, after: SignIn) -> String? {
+        if after.slowBrainConnected { return nil }
+        if cancelled { return tr("已取消连接。", "Connection cancelled.") }
+        if timedOut { return tr("登录超过 3 分钟未完成，已停止，请重试。", "Sign-in took longer than 3 minutes, so it stopped. Try again.") }
+        if let exitCode, exitCode != 0 { return tr("Codex 登录未完成（退出码 \(exitCode)），请重试。", "Codex could not finish signing in (exit \(exitCode)). Try again.") }
+        return tr("未能确认 Codex 登录状态，请重试。", "Codex did not report a signed-in state. Try again.")
     }
 
     /// The usual install folders, searched before PATH so an earlier PATH

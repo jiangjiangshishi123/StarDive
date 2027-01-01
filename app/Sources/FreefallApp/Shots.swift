@@ -135,6 +135,7 @@ enum Shots {
         let s = AppState.shared
         s.keyIsSaved = { _ in true }  // the sample has a working model: no Keychain read, no offer
         s.chatgptSignIn = .missing  // and the Codex CLI is never run for a shot
+        s.codexSlowBrainSignIn = .missing
         s.raixisStatus = .signedOut  // and `stardive whoami` is never run for a shot
         s.status = .connected
         s.label = .waiting

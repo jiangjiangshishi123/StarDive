@@ -17,6 +17,7 @@ from freefall.providers.chatgpt import (
     ProcessTransport,
     available_features,
     find_codex,
+    login_status,
     mcp_server_names,
 )
 from freefall.safety.gate import SafetyGate
@@ -76,6 +77,8 @@ def build_codex_slow_brain_argv(
     Fails closed if MCP server enumeration cannot be verified (matching providers/chatgpt.py).
     """
     codex = codex_bin or find_codex()
+    if not codex:
+        raise RuntimeError("codex CLI not found")
     feats = available_features(codex)
     flags = [tok for feat in _DISABLED_CODEX_FEATURES if feat in feats for tok in ("--disable", feat)]
     mcp_names = mcp_server_names(codex, flags=flags)
@@ -103,10 +106,14 @@ def build_codex_slow_brain_argv(
 _IGNORED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", ".codex", "__pycache__", ".venv", "node_modules"})
 
 _CODEX_DELIVERABLE_RE = re.compile(
-    r"(?:(?:做|写|生成|制作|整理|导出|输出|修改|重构|开发|编写).{0,24}?"
+    r"(?:(?:做|写|生成|制作|整理|输出|修改|重构|开发|编写).{0,24}?"
     r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|脚本|代码|程序|网页|html|markdown|报告文件))|"
     r"(?:(?:用|交给|让)\s*codex\b)|"
     r"(?:把第\s*[0-9一二三四五六七八九十百]+\s*页.{0,12}?(?:改|调整|精简|重写|删|加))",
+    re.I,
+)
+_CODEX_GUI_EXPORT_RE = re.compile(
+    r"^(?:请)?(?:帮我)?把.{1,20}?(?:导出|另存|保存)(?:成|为)\s*(?:pdf|word|docx|excel|xlsx|csv|表格|图片|png|jpg)\b",
     re.I,
 )
 _CODEX_UI_ONLY_RE = re.compile(
@@ -118,10 +125,13 @@ _CODEX_UI_ONLY_RE = re.compile(
 def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = False) -> bool:
     """Return True when a request should delegate to the Codex slow-brain deliverable engine.
 
-    Pure desktop navigation clicks remain on the fast brain, and pure-text Q&A remains on longform.
+    Pure desktop navigation clicks and GUI in-app exports (e.g. "帮我把订单表导出成PDF" when no
+    workspace file artifact is tracked) remain on the fast brain, and pure-text Q&A remains on longform.
     """
     cleaned = (text or "").strip()
     if not cleaned or _CODEX_UI_ONLY_RE.match(cleaned):
+        return False
+    if not has_matter_file_artifact and _CODEX_GUI_EXPORT_RE.match(cleaned) and "codex" not in cleaned.lower():
         return False
     if _CODEX_DELIVERABLE_RE.search(cleaned):
         return True
@@ -213,6 +223,13 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         # task_id -> (client, thread_id, turn_id, run_id)
 
     async def probe(self) -> EngineProbeResult:
+        if self._client_factory is not None:
+            return EngineProbeResult(
+                engine_kind=self.engine_kind,
+                installed=True,
+                callable=True,
+                detail="injected",
+            )
         try:
             codex = find_codex()
         except Exception as exc:
@@ -222,8 +239,23 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 callable=False,
                 detail=str(exc),
             )
+        if not codex:
+            return EngineProbeResult(
+                engine_kind=self.engine_kind,
+                installed=False,
+                callable=False,
+                detail="codex_not_found",
+            )
+        auth = await asyncio.to_thread(login_status, codex)
+        if auth == "signed-out":
+            return EngineProbeResult(
+                engine_kind=self.engine_kind,
+                installed=True,
+                callable=False,
+                detail="signed-out",
+            )
         try:
-            _ = build_codex_slow_brain_argv(codex_bin=codex)
+            _ = await asyncio.to_thread(build_codex_slow_brain_argv, codex_bin=codex)
         except Exception as exc:
             return EngineProbeResult(
                 engine_kind=self.engine_kind,
@@ -235,7 +267,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             engine_kind=self.engine_kind,
             installed=True,
             callable=True,
-            detail=codex,
+            detail=auth,
         )
 
     async def _open_client(self, workdir: Path) -> CodexRpcClient:

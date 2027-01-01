@@ -119,6 +119,35 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
 }
 
 @MainActor
+@Test func officialBuildConnectsCodexSlowBrainWithoutChangingRaixisFastBrain() {
+    let official = makeEditionState(edition: .official)
+    official.codexSlowBrainSignIn = .signedOut
+    var loginLaunched = false
+    var restartedBrain = false
+    official.findCodex = { CodexLaunch(codex: "/opt/homebrew/bin/codex", env: [:], home: "/tmp") }
+    official.runCodexLogin = { _, page, done in
+        loginLaunched = true
+        page(URL(string: "https://auth.openai.com/oauth/authorize")!)
+        done(0, false)
+        return {}
+    }
+    official.checkCodexSlowBrainStatus = { [weak official] done in
+        official?.codexSlowBrainSignIn = .chatgpt
+        done()
+    }
+    official.restartBrainForNewSignIn = { restartedBrain = true }
+
+    official.connectCodexSlowBrain()
+
+    #expect(loginLaunched)
+    #expect(official.codexSlowBrainSignIn == .chatgpt)
+    #expect(official.codexSlowBrainSigningIn == .idle)
+    #expect(official.provider == RaixisAccount.providerName)
+    #expect(!official.useChatGPTPlan)
+    #expect(!restartedBrain, "brain was not running so restart should not fire")
+}
+
+@MainActor
 @Test func sourceBuildMigratesLegacySavedRaixisProviderWithoutSignInPrompt() {
     let suite = "com.starixs.StarDive.edition-switch.\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suite)!

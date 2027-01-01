@@ -24,6 +24,7 @@ enum CatalogRender {
         state.recordReadiness = { _ in }
         state.keyIsSaved = { _ in false }
         state.chatgptSignIn = .missing
+        state.codexSlowBrainSignIn = .missing
         state.agentAccounts = OnboardingRender.accounts([])
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

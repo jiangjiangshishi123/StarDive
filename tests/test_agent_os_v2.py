@@ -1075,3 +1075,44 @@ def test_case17_scheduler_stops_cleanly_on_closed_shared_store(tmp_path: Path):
         await s.close()
 
     asyncio.run(_run())
+
+
+def test_case18_codex_probe_handles_missing_and_signed_out(monkeypatch, tmp_path: Path):
+    import freefall.stardive.engines.codex as codex_mod
+    from freefall.stardive.context import ColdMemoryStore
+    from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+    cold = ColdMemoryStore(":memory:", encrypt=False)
+    store = AgentOSStore(cold)
+    coord = ConversationCoordinator(store, conversation_id="conv-probe")
+    engine = CodexSlowBrainEngine(coord)
+
+    # GUI in-app exports without a workspace artifact stay on fast brain; deliverable creation routes to Codex
+    assert is_codex_slow_brain_intent("帮我把订单表导出成PDF", has_matter_file_artifact=False) is False
+    assert is_codex_slow_brain_intent("帮我做一份新能源汽车PPT报告", has_matter_file_artifact=False) is True
+    assert is_codex_slow_brain_intent("用 Codex 把订单表导出成PDF", has_matter_file_artifact=False) is True
+    assert is_codex_slow_brain_intent("帮我把订单表导出成PDF", has_matter_file_artifact=True) is True
+
+    # Missing CLI reports installed=False, callable=False
+    monkeypatch.setattr(codex_mod, "find_codex", lambda: None)
+    r_missing = asyncio.run(engine.probe())
+    assert r_missing.installed is False
+    assert r_missing.callable is False
+    assert r_missing.detail == "codex_not_found"
+
+    # Installed but signed out reports installed=True, callable=False
+    monkeypatch.setattr(codex_mod, "find_codex", lambda: "/opt/homebrew/bin/codex")
+    monkeypatch.setattr(codex_mod, "login_status", lambda _bin: "signed-out")
+    r_out = asyncio.run(engine.probe())
+    assert r_out.installed is True
+    assert r_out.callable is False
+    assert r_out.detail == "signed-out"
+
+    # Installed + signed in + MCP lockdown verified reports installed=True, callable=True
+    monkeypatch.setattr(codex_mod, "login_status", lambda _bin: "chatgpt")
+    monkeypatch.setattr(codex_mod, "build_codex_slow_brain_argv", lambda codex_bin=None: [codex_bin, "app-server"])
+    r_ok = asyncio.run(engine.probe())
+    assert r_ok.installed is True
+    assert r_ok.callable is True
+    assert r_ok.detail == "chatgpt"
+    store.close()
