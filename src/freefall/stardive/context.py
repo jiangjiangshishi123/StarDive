@@ -1384,6 +1384,7 @@ class ColdMemoryStore:
         self.max_memory_blob_bytes = max_memory_blob_bytes
         self.max_memory_items = max_memory_items
         self._lock = threading.RLock()
+        self.closed = False
         self._read_uri = None if self.path == ":memory:" else Path(path).absolute().as_uri() + "?mode=ro"
         self._frame_refs: OrderedDict[tuple, str] | None = OrderedDict() if reuse_frames else None
         self._writes_since_gc = 0
@@ -1640,9 +1641,34 @@ class ColdMemoryStore:
         eff_ttl = self.ttl_seconds if ttl is None else ttl
         return bool(eff_ttl > 0 and updated_at and (now - float(updated_at)) > eff_ttl)
 
+    @contextmanager
+    def immediate_access(self) -> Iterator[None]:
+        """Fail immediately when an archive or another SQLite writer owns the connection."""
+        if not self._lock.acquire(blocking=False):
+            raise sqlite3.OperationalError("conversation store busy")
+        try:
+            if self.closed:
+                raise sqlite3.ProgrammingError("conversation store closed")
+            if self.path == ":memory:":
+                yield
+                return
+            # The archive worker keeps its normal timeout. This override only
+            # applies to the synchronous caller holding the connection lock.
+            timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.db.execute("PRAGMA busy_timeout=0")
+            try:
+                yield
+            finally:
+                if not self.closed:
+                    self.db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+        finally:
+            self._lock.release()
+
     def close(self) -> None:
         with self._lock:
-            self.db.close()
+            if not self.closed:
+                self.db.close()
+                self.closed = True
 
     def purge(self, *, prefix: str = "", archive_ids: Sequence[int] = ()) -> None:
         """Delete tasks, VFS files, history items, and blobs for this session (or entire store if unprefixed)."""

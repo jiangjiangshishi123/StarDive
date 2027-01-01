@@ -7,10 +7,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -96,16 +98,54 @@ class AgentOSStore:
             encryption_key=encryption_key,
         )
         self.markdown_dir = Path(markdown_dir).expanduser() if markdown_dir is not None else None
+        self._reader = threading.local()
+        self._file = os.stat(self.cold_store.path, follow_symlinks=False) if self.cold_store._read_uri else None
         self._init_schema()
         self._complete_pending_purge_if_needed()
 
     @property
     def db(self):
-        return self.cold_store.db
+        return getattr(self._reader, "db", self.cold_store.db)
 
     @property
     def _lock(self):
+        if hasattr(self._reader, "db"):
+            return nullcontext()  # The short-lived read connection belongs to this thread.
         return self.cold_store._lock
+
+    @contextmanager
+    def committed_read(self):
+        """Read one committed WAL snapshot without waiting for a busy archive writer.
+
+        Only the calling thread sees this read-only handle. Reuse the same scope
+        and decryption code without schema setup, imports or a second coordinator.
+        """
+        cold = self.cold_store
+
+        def check_file():
+            if (
+                cold.closed
+                or self._file is None
+                or not os.path.samestat(self._file, os.stat(cold.path, follow_symlinks=False))
+            ):
+                raise sqlite3.OperationalError("conversation store unavailable")
+
+        check_file()
+        with closing(sqlite3.connect(cold._read_uri, uri=True, timeout=0)) as db:
+            check_file()
+            version = db.execute("PRAGMA data_version").fetchone()
+            db.execute("BEGIN")
+            if db.execute("SELECT value FROM os_meta WHERE key='pending_purge_epoch'").fetchone() != ("0",):
+                raise sqlite3.OperationalError("memory clear pending")
+            self._reader.db = db
+            try:
+                yield
+            finally:
+                del self._reader.db
+            db.rollback()
+            check_file()
+            if db.execute("PRAGMA data_version").fetchone() != version:
+                raise sqlite3.OperationalError("conversation changed during read")
 
     def close(self) -> None:
         if self._owns_cold_store:
@@ -223,8 +263,11 @@ class AgentOSStore:
                     ON os_engine_runs(engine_kind, thread_id);
                 """
             )
-            self.db.execute("INSERT OR IGNORE INTO os_meta (key, value) VALUES ('privacy_epoch', '1')")
-            self.db.execute("INSERT OR IGNORE INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0')")
+            # INSERT OR IGNORE still requests a write lock on a fully initialized
+            # database, which can stall a stream restart behind its own archive.
+            for key, default in (("privacy_epoch", "1"), ("pending_purge_epoch", "0")):
+                if self.db.execute("SELECT 1 FROM os_meta WHERE key = ?", (key,)).fetchone() is None:
+                    self.db.execute("INSERT OR IGNORE INTO os_meta (key, value) VALUES (?, ?)", (key, default))
 
     def privacy_epoch(self) -> int:
         with self._lock:
@@ -1258,11 +1301,15 @@ class AgentOSStore:
             return []
         rules_file = mdir / "rules.md"
         if not rules_file.exists():
+            if hasattr(self._reader, "db") and matter.md_hash:
+                raise sqlite3.OperationalError("matter rules unavailable")
             return []
         raw = rules_file.read_text(encoding="utf-8")
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         if digest == matter.md_hash:
             return []
+        if hasattr(self._reader, "db"):
+            raise sqlite3.OperationalError("matter rule edit pending")
 
         parsed_ids: set[str] = set()
         updated: list[MemoryRule] = []
@@ -1367,10 +1414,14 @@ class AgentOSStore:
                 "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
                 "ON CONFLICT(key) DO UPDATE SET value = '0'"
             )
-        if self.markdown_dir is not None:
-            matters_root = self.markdown_dir / "matters"
-            if matters_root.exists():
-                shutil.rmtree(matters_root, ignore_errors=True)
+        self.clear_exports()
         if purge_cold_store:
             self.cold_store.purge_scope("", vacuum=False)
         return new_epoch
+
+    def clear_exports(self) -> None:
+        """Remove only the readable views belonging to this store."""
+        if self.markdown_dir is not None:
+            matters_root = self.markdown_dir / "matters"
+            if matters_root.exists():
+                shutil.rmtree(matters_root)

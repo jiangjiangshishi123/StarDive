@@ -2992,21 +2992,59 @@ class Session:
             self.voice_context.reset_history()
             self._conversation_tasks.clear()
             self._history.clear()
+            # Do not leave memory enabled if a synchronous clear fails.
+            self.memory = ""
+            self._client_memory_enabled = False
             revoked_disk = False
+            detached_closed = False
+            queued_purge = None
+            purge_failure = None
             for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
                 if agent is None or not hasattr(agent, "revoke_memory"):
                     continue
                 if not purge and hasattr(agent, "suspend_memory"):
                     agent.suspend_memory()
                     continue
-                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
+                context = getattr(agent, "context", None)
+                store = getattr(context, "store", None)
+                try:
+                    agent.revoke_memory()
+                except Exception as exc:
+                    # Still revoke the other agents before surfacing the first failure.
+                    purge_failure = purge_failure or exc
+                    continue
+                if (
+                    getattr(agent, "_managed_disk_db", False)
+                    and not getattr(agent, "_writer_closing_store", False)
+                    and not getattr(store, "closed", False)
+                ):
                     revoked_disk = True
-                agent.revoke_memory()
+                    if (
+                        self.coordinator is not None
+                        and self.coordinator.store.cold_store is store
+                        and getattr(context, "_purge_on_exit_prefix", None) == ""
+                    ):
+                        queued_purge = store
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
+            if purge_failure is not None:
+                raise purge_failure
             if purge and self.coordinator is not None:
-                self.coordinator.purge_all_memory(purge_cold_store=False)
-            if purge and not revoked_disk:
+                coord = self.coordinator
+                shared = coord.store.cold_store
+                if shared is queued_purge:
+                    # The managed writer's full purge already erases os_* and
+                    # advances the epoch after any in-flight history commit.
+                    # Never wait on that same writer from the event loop.
+                    self.detach_agent_os_store(shared)
+                    coord.invalidate_memory()
+                    coord.store.clear_exports()
+                elif not coord.purge_if_open():
+                    self.detach_agent_os_store(shared)
+                    detached_closed = True
+                    if shared.path != ":memory:":
+                        log("memory.clear detached closed conversation store, disk erasure not confirmed")
+            if purge and not revoked_disk and not detached_closed:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             # Only rotate voice_session_id when previously stored entries were removed or
@@ -3339,7 +3377,7 @@ class Session:
 
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
-        from ..live.qwen_direct import QwenDirectLiveAgent
+        from ..live.qwen_direct import TURN_STORE_ERROR, QwenDirectLiveAgent
         from ..stardive.adapters.qwen_realtime import hosted_error
 
         cleaned = text.strip()
@@ -3375,14 +3413,20 @@ class Session:
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
+        generation = agent.context.revoke_generation
 
         async def _run():
+            if self._qwen_text_agent is not agent or agent.context.revoke_generation != generation:
+                return
             try:
                 await agent.run_text_once(cleaned, pointer=pointer)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
+                if agent.turn_store_failed:
+                    msg = TURN_STORE_ERROR
+                else:
+                    msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)
