@@ -3357,6 +3357,8 @@ class Session:
         # Compare captures and the NACK only in the client clock domain. Neither
         # a delayed JPEG nor its later arrival on the server proves a new view.
         prior, captured = before.meta.get("captured"), after.meta.get("captured")
+        if prior is None or captured is None:
+            return False
         interrupt = run.interrupted_at if run.interrupted_at is not None else prior
         return (
             all(type(t) in (int, float) and math.isfinite(t) for t in (prior, captured, interrupt))
