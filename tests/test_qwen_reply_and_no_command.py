@@ -369,3 +369,147 @@ def test_readonly_and_post_action_plain_reply_still_completes_as_done(monkeypatc
             await a_act.close()
 
     asyncio.run(run())
+
+
+def test_zero_action_hollow_done_and_plain_reply_guard_retries_blocks_hallucination_and_protects_dialogue_memory(
+    monkeypatch, capsys
+):
+    """0-action hollow `done` / `plain_reply` claims retry once (with native output discard),
+    block stubborn fabrications without polluting dialogue memory, allow honest refusals,
+    and record pointer/combo actions in multi-turn action summaries."""
+
+    async def run():
+        # 1. 0-action hollow action-claim `done` retries once -> recovers with real click + records action summary.
+        ws_rec = _RecordingWS()
+        s_rec = _new_session(monkeypatch, ws_rec, mode="drive")
+        ad_rec = _OfflineRealtimeAdapter(
+            [
+                ("done 已为您打开浏览器并切到3D卫星视图，然后放大了三下。\n", ""),
+                ("click 500 500\n", ""),
+                ("done 已切换到3D卫星视图。\n", ""),
+            ]
+        )
+        ag_rec = s_rec.live = QwenDirectLiveAgent(s_rec, adapter=ad_rec, max_steps=6)
+        ag_rec.duplex = None
+        try:
+            await ag_rec._run_utterance(None, "去日本富士山，切3D卫星视图并放大三下", text_input=True)
+            assert len(ad_rec.calls) == 3
+            assert "cmds=0" in ad_rec.calls[1]
+            assert ag_rec.stats["commands_dispatched"] == 1
+            assert ws_rec.agent_replies() == ["已切换到3D卫星视图。"]
+            hist = list(ag_rec.context._dialogue_history)
+            assert len(hist) == 1
+            assert any("点击界面" in act for act in hist[0].actions)
+            assert all(not act.startswith("click ") for act in hist[0].actions)
+        finally:
+            await ag_rec.close()
+
+        # 2. Stubborn 0-action `done` fabrication on retry -> honest fallback, incomplete goal, ZERO dialogue memory.
+        ws_blk = _RecordingWS()
+        s_blk = _new_session(monkeypatch, ws_blk, mode="drive")
+        ad_blk = _OfflineRealtimeAdapter(
+            [
+                ("done 已为您打开浏览器并切到3D卫星视图。\n", ""),
+                ("done 已经切到3D卫星视图并放大三下。\n", ""),
+            ]
+        )
+        ag_blk = s_blk.live = QwenDirectLiveAgent(s_blk, adapter=ad_blk, max_steps=6)
+        ag_blk.duplex = None
+        try:
+            await ag_blk._run_utterance(None, "去富士山切3D视图", text_input=True)
+            assert len(ad_blk.calls) == 2
+            assert ag_blk.stats["commands_dispatched"] == 0
+            assert ws_blk.agent_replies() == [
+                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。"
+            ]
+            assert not [t for t in ws_blk.task_updates() if t.get("state") == "done"]
+            assert ag_blk.context.primary_goal is not None
+            assert ag_blk.context.primary_goal.status == "incomplete"
+            assert list(ag_blk.context._dialogue_history) == []
+        finally:
+            await ag_blk.close()
+
+        # 3. Stubborn 0-action `plain_reply` with desktop action intent -> retried then blocked cleanly.
+        ws_pl = _RecordingWS()
+        s_pl = _new_session(monkeypatch, ws_pl, mode="drive")
+        ad_pl = _OfflineRealtimeAdapter(
+            [
+                ("已经帮你点击右下角图标了。", ""),
+                ("好的，点完了。", ""),
+            ]
+        )
+        ag_pl = s_pl.live = QwenDirectLiveAgent(s_pl, adapter=ad_pl, max_steps=6)
+        ag_pl.duplex = None
+        try:
+            await ag_pl._run_utterance(None, "帮我点击右下角图标", text_input=True)
+            assert len(ad_pl.calls) == 2
+            assert "cmds=0" in ad_pl.calls[1]
+            assert ws_pl.agent_replies() == [
+                "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。"
+            ]
+            assert list(ag_pl.context._dialogue_history) == []
+        finally:
+            await ag_pl.close()
+
+        # 4. Honest refusal / blocker on 0-action `done` passes immediately without retry.
+        ws_ref = _RecordingWS()
+        s_ref = _new_session(monkeypatch, ws_ref, mode="drive")
+        ad_ref = _OfflineRealtimeAdapter([("done 无法点击目标按钮，请先手动登录。\n", "")])
+        ag_ref = s_ref.live = QwenDirectLiveAgent(s_ref, adapter=ad_ref, max_steps=6)
+        ag_ref.duplex = None
+        try:
+            await ag_ref._run_utterance(None, "帮我点击右下角按钮", text_input=True)
+            assert len(ad_ref.calls) == 1
+            assert ws_ref.agent_replies() == ["无法点击目标按钮，请先手动登录。"]
+        finally:
+            await ag_ref.close()
+
+        # 5. Combo action summary records `combo(N steps)` in multi-turn dialogue history.
+        class _ComboWS(_RecordingWS):
+            def __init__(self) -> None:
+                super().__init__()
+                self._clicks = 0
+
+            async def send(self, raw) -> None:
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                if msg.get("type") == "computer.commands" and self.session is not None:
+                    for item in (msg.get("data") or {}).get("cmds") or []:
+                        self._clicks += 1
+                        now = self.session.clock.now()
+                        self.session.resolve(item["cmd_id"], {"ok": True, "at": now})
+                        if self._clicks >= 3:
+                            prev = self.session.ring.newest()
+                            seq = self.session.ring.seq + 1
+                            self.session.ring.push(
+                                Frame(
+                                    seq=seq,
+                                    t=max(now, prev.t if prev is not None else 0.0) + 0.05,
+                                    jpeg=_jpeg(color=(120, 180, 190)),
+                                    width=1280,
+                                    height=800,
+                                    meta={"display": 1, "scale": 1, "meta_received": True},
+                                )
+                            )
+
+        ws_cmb = _ComboWS()
+        s_cmb = _new_session(monkeypatch, ws_cmb, mode="drive")
+        ad_cmb = _OfflineRealtimeAdapter(
+            [
+                ("combo\nclick 380 860\nclick 460 860\nclick 620 740\nend\n", ""),
+                ("done 已连点三张牌。\n", ""),
+            ]
+        )
+        ag_cmb = s_cmb.live = QwenDirectLiveAgent(s_cmb, adapter=ad_cmb, max_steps=6, enable_roi_guard=False)
+        ag_cmb.duplex = None
+        try:
+            await ag_cmb._run_utterance(None, "点击三张牌", text_input=True)
+            hist_cmb = list(ag_cmb.context._dialogue_history)
+            assert len(hist_cmb) == 1
+            assert any("combo(3 steps)" in act for act in hist_cmb[0].actions), hist_cmb[0].actions
+        finally:
+            await ag_cmb.close()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    assert "rcpt=hollow_done_retry" in err and "outcome=incomplete" in err

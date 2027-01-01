@@ -1893,3 +1893,66 @@ def test_frame_held_reject_cooldown_suppresses_repeated_spam_and_recovers_prompt
             assert len(client.answers) == answers_before + 2
 
     asyncio.run(run())
+
+
+def test_local_speech_is_loaded_nonblocking_and_filler_transcript_expansion(monkeypatch):
+    from types import SimpleNamespace
+
+    from freefall.stardive.audio import is_filler_transcript
+
+    # 1. `local_speech.is_loaded` reflects `_model` without blocking on `_lock`.
+    monkeypatch.setattr(local_speech, "_model", None)
+    assert local_speech.is_loaded() is False
+    assert local_speech.is_loaded(local_speech.BUNDLED_DEFAULT) is False
+
+    fake_bundled = SimpleNamespace(spec=local_speech.BUNDLED_DEFAULT)
+    monkeypatch.setattr(local_speech, "_model", fake_bundled)
+    with local_speech._lock:
+        assert local_speech.is_loaded() is True
+        assert local_speech.is_loaded(local_speech.BUNDLED_DEFAULT) is True
+        assert local_speech.is_loaded("qwen3-asr:1.7b") is False
+
+    fake_other = SimpleNamespace(spec="qwen3-asr:1.7b")
+    monkeypatch.setattr(local_speech, "_model", fake_other)
+    assert local_speech.is_loaded() is False
+    assert local_speech.is_loaded("qwen3-asr:1.7b") is True
+
+    # 2. Expanded filler transcripts catch repeated fillers/laughs/coughs while preserving real commands.
+    for filler in ("", "，。", "嗯", "嗯，", "嗯嗯嗯", "哈哈", "哈哈哈", "哎呀", "咳咳", "哦哦", "对对", "对，对"):
+        assert is_filler_transcript(filler) is True, f"expected filler: {filler!r}"
+    for real_cmd in ("停", "好", "不", "发", "确认", "对", "不要", "取消", "请停一下", "不对，点上面那个"):
+        assert is_filler_transcript(real_cmd) is False, f"expected non-filler: {real_cmd!r}"
+
+
+def test_busy_probe_enabled_checks_runtime_available_and_preload_busy_probe(monkeypatch):
+    async def run():
+        peer = _NativeVadPeer()
+        async with _native_live(monkeypatch, [peer]) as (agent, _client, _mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            preloaded: list[str] = []
+            monkeypatch.setattr(local_speech, "_model", None)
+            monkeypatch.setattr(local_speech, "preload", lambda spec, **kw: preloaded.append(spec))
+            monkeypatch.setattr(local_speech, "is_bundled", lambda spec: True)
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: False)
+
+            # Bundled files present, but runtime unavailable -> busy probe disabled & no preload.
+            assert nv._busy_probe_enabled() is False
+            nv.preload_busy_probe()
+            assert preloaded == []
+
+            # Both bundled + runtime available -> enabled and preload warms BUNDLED_DEFAULT once.
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: True)
+            assert nv._busy_probe_enabled() is True
+            nv.preload_busy_probe()
+            assert preloaded == [local_speech.BUNDLED_DEFAULT]
+
+            # Injected test transcriber always enables busy probe even if runtime_available is False,
+            # and preload_busy_probe skips loading the real local model.
+            monkeypatch.setattr(local_speech, "runtime_available", lambda spec: False)
+            nv._busy_probe_transcriber = AsyncMock(return_value="嗯")
+            assert nv._busy_probe_enabled() is True
+            nv.preload_busy_probe()
+            assert preloaded == [local_speech.BUNDLED_DEFAULT]
+
+    asyncio.run(run())

@@ -56,7 +56,23 @@ INPUT_KINDS = frozenset({"voice", "text", "wake", "routine", "other"})
 MODES = VALID_MODES | {"other"}
 CAPTURES = frozenset({"screen", "app", "other"})
 TIERS = frozenset({"cruise", "inspect", "recalled", "other"})
-INSPECT_SOURCES = frozenset({"none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn", "other"})
+INSPECT_SOURCES = frozenset(
+    {
+        "none",
+        "model",
+        "wait_loop",
+        "scroll_loop",
+        "click_loop",
+        "prev_turn",
+        "pre_click_roi",
+        "sticky_roi",
+        "roi_coord_echo",
+        "done_hires_verify",
+        "watchdog",
+        "other",
+    }
+)
+CANCEL_REASONS = frozenset({"voice_barge_in", "user_takeover", "superseded", "cancel_tools", "frame_held", "other"})
 HIRES_STATUSES = frozenset({"none", "ok", "same_res", "timeout", "no_cap", "blocked", "cancelled", "other"})
 CONTROLS = frozenset(
     {"continue", "observe", "inspect", "recall", "done", "asked", "failed", "blocked", "cancelled", "other"}
@@ -82,7 +98,7 @@ OUTCOMES = frozenset(
     }
 )
 TOOLS = frozenset({"cua_run_code", "act", "draw", "task", "inspect", "find", "say", "check", "submit_task", "other"})
-CAPS = frozenset({"frame_inspect", "tile_grid", "ax", "direct", "jev", "none"})
+CAPS = frozenset({"frame_inspect", "tile_grid", "ax", "timed_keys", "direct", "jev", "none"})
 VERBS = frozenset(
     {
         "click",
@@ -95,6 +111,12 @@ VERBS = frozenset(
         "type",
         "key",
         "press",
+        "combo",
+        "timed_keys",
+        "hold_key",
+        "release_key",
+        "hold",
+        "release",
         "open",
         "wait",
         "inspect",
@@ -157,6 +179,13 @@ RECEIPTS = frozenset(
         "local_ax_guard_cancelled",
         "local_ax_guard_timeout",
         "confirm_target_changed",
+        "combo_dispatched",
+        "combo_aborted",
+        "combo_aborted_unknown",
+        "empty_combo",
+        "timed_keys_unsupported",
+        "mode_unavailable",
+        "combo_rejected",
         "rejected",
         "blocked_readonly",
         "open_not_found",
@@ -255,6 +284,7 @@ _KEY_ORDER: tuple[str, ...] = (
     "speaker_similarity",
     "effect",
     "outcome",
+    "cancel_why",
     "steps",
     "turns",
     "cruise",
@@ -266,6 +296,9 @@ _KEY_ORDER: tuple[str, ...] = (
     "cmds",
     "roi_blk",
     "barge",
+    "barge_abs",
+    "barge_abt",
+    "barge_coa",
     "ws_roll",
     "compactions",
     "fseq",
@@ -308,6 +341,9 @@ _INT_KEYS = frozenset(
         "cmds",
         "roi_blk",
         "barge",
+        "barge_abs",
+        "barge_abt",
+        "barge_coa",
         "ws_roll",
         "compactions",
         "fseq",
@@ -343,6 +379,7 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "capture": CAPTURES,
     "tier": TIERS,
     "inspect_src": INSPECT_SOURCES,
+    "cancel_why": CANCEL_REASONS,
     "hires": HIRES_STATUSES,
     "ctrl": CONTROLS,
     "effect": EFFECTS,
@@ -450,6 +487,13 @@ def normalize_receipt(raw: object) -> str:
         s = s.partition("(")[0].strip()
     if s.startswith("error:"):
         return "error"
+    if (
+        s == "truncated_combo"
+        or s.startswith("invalid_combo")
+        or (s.startswith("combo_") and s.endswith("_exceeded"))
+        or s in ("invalid_timed_keys", "timed_keys_concurrency_exceeded", "timed_keys_duration_out_of_range")
+    ):
+        return "combo_rejected"
     s = _RECEIPT_ALIASES.get(s, s)
     return s if s in RECEIPTS else "other"
 

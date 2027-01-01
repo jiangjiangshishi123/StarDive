@@ -189,6 +189,11 @@ class PixelDiffTracker:
                 else:
                     self._ambient_candidates[idx] = (now, hits, max_px)
 
+    def active_ambient_coords(self, now: float) -> frozenset[tuple[int, int]]:
+        with self._lock:
+            self._prune(now)
+            return frozenset((idx % TILE_GRID_COLS, idx // TILE_GRID_COLS) for idx in self._ambient)
+
     @staticmethod
     def may_decode_jpeg(frames: Sequence[Any], raw_frame: Any | None) -> bool:
         """Return True only when classify_change may need full-res JPEG decode."""
