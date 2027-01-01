@@ -750,3 +750,118 @@ def test_busy_history_does_not_redirect_a_file_request_to_another_model(tmp_path
             await agent.s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["before_start", "during_inspect", "during_request", "during_retirement"])
+def test_stale_long_answer_never_crosses_a_new_store_generation(monkeypatch, stage):
+    async def run():
+        agent, adapter, ws = _agent(monkeypatch)
+        s = agent.s
+        s.live = agent
+        s.owner = False
+        original = agent.context.generation
+        coord = s.coordinator
+        provider = AsyncMock(return_value="只属于旧回合的回复")
+
+        def rotate_history():
+            s.set_memory("", enabled=False, clear=True)
+            s.set_memory("新设置")
+            # A subsequent turn can clear the cancellation latch. Its memory
+            # generation must still fence the previous turn's delayed work.
+            agent._cancel_event.clear()
+            assert agent.context.generation != original
+
+        async def inspect_frame(*args, **kwargs):
+            rotate_history()
+            return None
+
+        async def answer(**kwargs):
+            text = await provider()
+            if stage == "during_request":
+                rotate_history()
+                await kwargs["on_partial"](text)
+            return text
+
+        async def retire(reason):
+            rotate_history()
+
+        monkeypatch.setattr(agent, "_resolve_slow_brain", lambda: object())
+        monkeypatch.setattr("freefall.live.qwen_direct.is_slow_brain_qa_intent", lambda _: True)
+        monkeypatch.setattr("freefall.live.qwen_direct.run_slow_brain_answer", answer)
+        if stage == "during_inspect":
+            s.capabilities.add("frame.inspect")
+            monkeypatch.setattr("freefall.live.qwen_direct.needs_hires_screen_for_qa", lambda _: True)
+            monkeypatch.setattr(agent, "_request_inspect_frame", inspect_frame)
+        if stage == "during_retirement":
+            monkeypatch.setattr(agent, "_retire_prestreamed_audio", retire)
+
+        try:
+            if stage == "before_start":
+                rotate_history()
+            with pytest.raises(asyncio.CancelledError):
+                await agent._try_slow_brain_qa(
+                    "生成合成段落",
+                    authority=agent._capture_authority(),
+                    text_input=False,
+                    prestreamed_audio=stage == "during_retirement",
+                    generation=original,
+                )
+            assert provider.await_count == int(stage in ("during_request", "during_retirement"))
+            assert not coord.store.list_events(kinds=("assistant_reply",))
+            assert not any(m["type"] in ("computer.commands", "live.transcript") for m in ws.messages)
+            assert not adapter.turn_texts
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoke_after_first", [False, True])
+def test_long_answer_insert_cannot_move_to_a_new_history_generation(monkeypatch, revoke_after_first):
+    async def run():
+        agent, _, ws = _agent(monkeypatch)
+        s = agent.s
+        s.live = agent
+        s.owner = False
+        s.platform = "windows"
+        s.state = {"frontmost_app": "Mail", "ax_focus": {"role": "AXTextArea", "title": "正文"}}
+        pieces = []
+        reply = "合成正文" * 300
+        provider = AsyncMock(return_value=reply)
+
+        async def insert(cmd, *args, **kwargs):
+            assert cmd.verb == "type"
+            pieces.append(cmd.args["text"])
+            if revoke_after_first and len(pieces) == 1:
+                s.set_memory("", enabled=False, clear=True)
+                s.set_memory("新设置")
+                agent._cancel_event.clear()
+            return "field_value_verified", "continue"
+
+        monkeypatch.setattr(agent, "_resolve_slow_brain", lambda: object())
+        monkeypatch.setattr(agent, "_dispatch_dsl", insert)
+        monkeypatch.setattr("freefall.live.qwen_direct.is_slow_brain_qa_intent", lambda _: True)
+        monkeypatch.setattr("freefall.live.qwen_direct.should_auto_insert_slow_reply", lambda *a, **kw: True)
+        monkeypatch.setattr("freefall.live.qwen_direct.run_slow_brain_answer", provider)
+        try:
+            task = agent._try_slow_brain_qa(
+                "帮我写入正文",
+                authority=agent._capture_authority(),
+                text_input=True,
+                generation=agent.context.generation,
+            )
+            if revoke_after_first:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert len(pieces) == 1 and reply.startswith(pieces[0]) and pieces[0] != reply
+                assert not s.coordinator.store.list_events(kinds=("assistant_reply",))
+            else:
+                result, status = await task
+                assert status == "done" and result and reply in result
+                assert len(pieces) == 2 and "".join(pieces) == reply
+            provider.assert_awaited_once()
+            assert not any(m["type"] == "computer.commands" for m in ws.messages)
+        finally:
+            await s.close()
+
+    asyncio.run(run())

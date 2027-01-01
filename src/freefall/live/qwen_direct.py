@@ -2264,6 +2264,16 @@ class QwenDirectLiveAgent:
         """
         if not is_slow_brain_qa_intent(query):
             return None, "none"
+        start_generation = self.context.generation if generation is None else generation
+
+        def require_current_history() -> None:
+            # A later turn can clear the shared cancellation latch. Never pass
+            # its context to an old request, or let a stale reply fall through
+            # to a second route as if the first provider had declined it.
+            if self.context.generation != start_generation:
+                raise asyncio.CancelledError("conversation memory revoked")
+
+        require_current_history()
         provider = self._resolve_slow_brain()
         if provider is None:
             return None, "none"
@@ -2285,6 +2295,7 @@ class QwenDirectLiveAgent:
         if self._turn_block_reason(authority):
             return None, "none"
 
+        require_current_history()
         dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
         with self._turn_store_operation():
             self._sync_agent_os_store()
@@ -2321,6 +2332,7 @@ class QwenDirectLiveAgent:
         async def _emit_partial(cumulative: str) -> None:
             if text_input or self._turn_block_reason(authority):
                 return
+            require_current_history()
             await self.s.emit("live.transcript", role="agent", text=cumulative, final=False)
 
         self._slow_brain_saw_input_takeover = False
@@ -2344,15 +2356,14 @@ class QwenDirectLiveAgent:
         saw_input_takeover = self._slow_brain_saw_input_takeover
         self._slow_brain_saw_input_takeover = False
 
-        if not reply or self._turn_block_reason(authority):
+        if self._turn_block_reason(authority):
+            return None, "none"
+        require_current_history()
+        if not reply:
             return None, "none"
         if coord is not None and longform_view is not None:
-            if (
-                self.s.coordinator is not coord
-                or coord.current_matter_id != longform_view.matter_id
-                or (generation is not None and self.context.generation != generation)
-            ):
-                return None, "none"
+            if self.s.coordinator is not coord or coord.current_matter_id != longform_view.matter_id:
+                raise asyncio.CancelledError("conversation changed")
             with self._turn_store_operation(write=True):
                 recorded = coord.record_assistant_reply(
                     text=reply,
@@ -2371,6 +2382,7 @@ class QwenDirectLiveAgent:
             await self._retire_prestreamed_audio("slow_brain_qa")
         if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
             await self.adapter.retire_pending_items(self.context)
+        require_current_history()
         self.stats["slow_brain_turns"] += 1
 
         # Option 2: when in a chat/editor context (and not read-only or taken over), insert the
@@ -2412,6 +2424,7 @@ class QwenDirectLiveAgent:
                 chunks = [insert_text[i : i + chunk_limit] for i in range(0, len(insert_text), max(1, chunk_limit))]
                 all_inserted = True
                 for chunk in chunks:
+                    require_current_history()
                     latest_frame = self.s.ring.newest() or frame
                     if latest_frame is None or self.s.frame_hold(latest_frame) is not None:
                         all_inserted = False
@@ -2427,6 +2440,7 @@ class QwenDirectLiveAgent:
                         text_input=text_input,
                         generation=generation,
                     )
+                    require_current_history()
                     if ctrl == "confirm_handoff":
                         return reply, "confirm_handoff"
                     chunk_inserted = rcpt == "field_value_verified" or (
