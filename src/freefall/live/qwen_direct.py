@@ -3157,6 +3157,9 @@ class QwenDirectLiveAgent:
     async def close(self) -> None:
         self._cancel_ltm_distillation()
         self._paused_voice_ask_goal = ""
+        detach = getattr(self.s, "detach_agent_os_store", None)
+        if callable(detach):
+            detach(self.context.store)
         try:
             await self._release_held_keys()
             await self.stop_stream()

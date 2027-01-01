@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -471,13 +472,25 @@ class AgentOSConsolidationScheduler:
         if not force and (not self._is_enabled() or not self._is_idle()):
             return 0
         updated = 0
-        for matter in self.consolidator.store.list_matters(status="active"):
-            latest = self.consolidator.store.latest_seq(matter_id=matter.matter_id)
+        try:
+            matters = self.consolidator.store.list_matters(status="active")
+        except sqlite3.ProgrammingError:
+            self.stop()
+            return 0
+        for matter in matters:
+            try:
+                latest = self.consolidator.store.latest_seq(matter_id=matter.matter_id)
+            except sqlite3.ProgrammingError:
+                self.stop()
+                return updated
             if latest <= matter.summary_covered_seq:
                 continue
             try:
                 if await self.consolidator.consolidate_matter(matter.matter_id):
                     updated += 1
+            except sqlite3.ProgrammingError:
+                self.stop()
+                return updated
             except Exception as exc:
                 _log.debug("agent_os_consolidate_matter_err matter=%s err=%s", matter.matter_id, type(exc).__name__)
         return updated
@@ -494,9 +507,14 @@ class AgentOSConsolidationScheduler:
                     now_m = time.monotonic()
                     daily_due = (now_m - self._last_daily_at) >= self.daily_interval_s
                     await self.run_once(force=False)
+                    if not self.running:
+                        return
                     if daily_due:
                         self._last_daily_at = now_m
             except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _log.debug("agent_os_consolidator_stopped err=%s", type(exc).__name__)
                 return
 
         self._task = eff_loop.create_task(_runner(), name="agent-os-consolidator")

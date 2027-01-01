@@ -1042,3 +1042,36 @@ def test_case16_session_agent_os_wiring_scheduler_and_takeover_resume(tmp_path: 
         assert s._resume_watchdog is None
 
     asyncio.run(_run())
+
+
+def test_case17_scheduler_stops_cleanly_on_closed_shared_store(tmp_path: Path):
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from freefall.stardive.context import ColdMemoryStore
+
+    cfg = Config()
+    cfg.data_dir = str(tmp_path)
+    s = Session(cfg)
+
+    async def _run():
+        shared = ColdMemoryStore(":memory:", encrypt=False)
+        s.ensure_agent_os(cold_store=shared, start_scheduler=True)
+        sched = s.consolidator_scheduler
+        assert sched is not None and sched.running
+
+        # Even if the underlying shared SQLite store closes out from under the scheduler,
+        # run_once must stop cleanly with zero ProgrammingError traceback.
+        shared.close()
+        assert await sched.run_once(force=True) == 0
+        assert not sched.running
+
+        # detach_agent_os_store also cleanly clears shared references before agent teardown.
+        shared2 = ColdMemoryStore(":memory:", encrypt=False)
+        s.ensure_agent_os(cold_store=shared2, start_scheduler=True)
+        s.detach_agent_os_store(shared2)
+        assert s.consolidator_scheduler is None
+        assert s.agent_os_store is None
+        shared2.close()
+        await s.close()
+
+    asyncio.run(_run())

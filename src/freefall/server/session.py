@@ -3135,6 +3135,7 @@ class Session:
             self.coordinator,
             safety_gate=SafetyGate(risk_profile=resolve_risk_profile(self.cfg)),
         )
+        log(f"agent_os ready safety_profile={resolve_risk_profile(self.cfg)}")
         if start_scheduler:
             try:
                 loop = asyncio.get_running_loop()
@@ -3145,6 +3146,19 @@ class Session:
                 self._bg_tasks.add(sched_task)
                 sched_task.add_done_callback(self._bg_tasks.discard)
         return self.coordinator
+
+    def detach_agent_os_store(self, cold_store) -> None:
+        """Stop background consolidation before an agent closes a shared ColdMemoryStore."""
+        if self.agent_os_store is None or self.agent_os_store.cold_store is not cold_store:
+            return
+        if self.consolidator_scheduler is not None:
+            self.consolidator_scheduler.stop()
+            self.consolidator_scheduler = None
+        self.agent_os_store = None
+        self.coordinator = None
+        self.context_views = None
+        self.consolidator = None
+        self.slow_brain_engine = None
 
     def cancel_yield_resume(self) -> None:
         """Cancel any armed 2-second yield-and-resume watchdog."""
