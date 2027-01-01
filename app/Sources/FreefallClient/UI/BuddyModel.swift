@@ -207,6 +207,7 @@ public final class BuddyModel: ObservableObject {
         public var trail: [CGPoint]
         public var dragPath: [CGPoint]
         public var rippleStart: Double?
+        public var expiresAt: Double?
 
         public init(
             state: MainCursorAuraState,
@@ -215,7 +216,8 @@ public final class BuddyModel: ObservableObject {
             countdownProgress: Double = 0,
             trail: [CGPoint] = [],
             dragPath: [CGPoint] = [],
-            rippleStart: Double? = nil
+            rippleStart: Double? = nil,
+            expiresAt: Double? = nil
         ) {
             self.state = state
             self.label = label
@@ -224,6 +226,7 @@ public final class BuddyModel: ObservableObject {
             self.trail = trail
             self.dragPath = dragPath
             self.rippleStart = rippleStart
+            self.expiresAt = expiresAt
         }
     }
 
@@ -314,8 +317,23 @@ public final class BuddyModel: ObservableObject {
         mainCursorAura = aura
     }
 
-    public func clearMainCursorAura() {
-        guard mainCursorAura != nil else { return }
+    public func expireMainCursorAura(after seconds: Double, now: Double? = nil) {
+        guard var aura = mainCursorAura else { return }
+        let deadline = (now ?? Self.now) + max(0, seconds)
+        if let existing = aura.expiresAt {
+            aura.expiresAt = min(existing, deadline)
+        } else {
+            aura.expiresAt = deadline
+        }
+        onNeedsDisplay?()
+        mainCursorAura = aura
+    }
+
+    public func clearMainCursorAura(preservingYield: Bool = false) {
+        guard let aura = mainCursorAura else { return }
+        if preservingYield && (aura.state == .yielding || aura.state == .resuming) {
+            return
+        }
         onNeedsDisplay?()
         mainCursorAura = nil
     }
@@ -350,6 +368,14 @@ public final class BuddyModel: ObservableObject {
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
         stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
+        switch s {
+        case .paused, .error:
+            clearMainCursorAura(preservingYield: false)
+        case .idle, .listening, .done:
+            clearMainCursorAura(preservingYield: true)
+        default:
+            break
+        }
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
@@ -431,6 +457,9 @@ public final class BuddyModel: ObservableObject {
             onLog?("confirmation \(c.id) approved (\(source.rawValue))")
         }
         confirm = nil
+        if mainCursorAura?.state == .asking {
+            mainCursorAura = nil
+        }
         if !allow { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, allow)
         set(state: allow ? .working : .idle)
@@ -588,8 +617,12 @@ public final class BuddyModel: ObservableObject {
         if let b = bubble, b.expired(at: t) { bubble = nil }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
+        if let aura = mainCursorAura, let exp = aura.expiresAt, t >= exp {
+            mainCursorAura = nil
+        }
         let timeDriven = confirm != nil || bubble != nil
             || !ink.isEmpty || burstStart != nil || errorStart != nil
+            || mainCursorAura != nil
             || stateReset != nil || micLevel > 0.002 || rawLevel > 0.002
             || (showsPointer && !islandMode && state != .idle)
         let moved = abs(p.tip.x - pose.tip.x) > 0.05 || abs(p.tip.y - pose.tip.y) > 0.05

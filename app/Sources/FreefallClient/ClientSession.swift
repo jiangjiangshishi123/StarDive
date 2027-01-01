@@ -2271,6 +2271,7 @@ public final class ClientSession {
                 }
                 if !hasActiveLiveWork {
                     overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                    if !l.on { cancelYieldAuraCountdown(clearAura: true) }
                 }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -2349,7 +2350,10 @@ public final class ClientSession {
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
                 if a.interrupted == true, LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 if a.interrupted == true { flushVoice() }
-                if a.who == "user", a.active, !busy, microphoneCapturing { overlay?.model.set(state: .listening) }
+                if a.who == "user", a.active, !busy, microphoneCapturing {
+                    overlay?.model.set(state: .listening)
+                    cancelYieldAuraCountdown(clearAura: true)
+                }
                 events.liveActivity(a)
             }
         case EventType.clockReport:
@@ -2453,10 +2457,12 @@ public final class ClientSession {
                                    requestWindow: r.countdown_s)
             cancelYieldAuraCountdown(clearAura: false)
             if config.mainCursorAuraEnabled {
+                let waitSeconds = Self.confirmWait(requested: r.countdown_s, limit: limit)
                 o.model.setMainCursorAura(.init(
                     state: .asking,
                     label: tr("请确认", "Confirm"),
-                    point: Displays.pointer
+                    point: Displays.pointer,
+                    expiresAt: BuddyModel.now + waitSeconds
                 ))
             }
         } else {
@@ -3675,6 +3681,8 @@ public final class ClientSession {
         guard config.mainCursorAuraEnabled, let model = overlay?.model else { return }
         cancelYieldAuraCountdown(clearAura: false)
         let cur = Displays.pointer
+        let now = BuddyModel.now
+        let safetyExpiry = now + 4.0
         let mapPt: (Int, Int) -> CGPoint = { x, y in
             guard let m = mapping else { return cur }
             let g = m.toGlobal(Double(x), Double(y))
@@ -3687,7 +3695,8 @@ public final class ClientSession {
                 state: .moving,
                 label: tr("移动中", "Moving"),
                 point: dst,
-                trail: [cur, dst]
+                trail: [cur, dst],
+                expiresAt: safetyExpiry
             ))
         case .click(let x, let y, _, _), .double(let x, let y):
             let dst = mapPt(x, y)
@@ -3695,7 +3704,8 @@ public final class ClientSession {
                 state: .clicking,
                 label: tr("点击", "Click"),
                 point: dst,
-                rippleStart: BuddyModel.now
+                rippleStart: now,
+                expiresAt: safetyExpiry
             ))
         case .drag(let x1, let y1, let x2, let y2, let waypoints):
             let start = mapPt(x1, y1)
@@ -3705,13 +3715,15 @@ public final class ClientSession {
                 state: .dragging,
                 label: tr("拖拽中", "Dragging"),
                 point: end,
-                dragPath: path
+                dragPath: path,
+                expiresAt: safetyExpiry
             ))
         case .type, .press, .hold, .scroll, .open, .pressElement, .typeElement, .focusElement:
             model.setMainCursorAura(.init(
                 state: .acting,
                 label: tr("操作中", "Acting"),
-                point: cur
+                point: cur,
+                expiresAt: safetyExpiry
             ))
         default:
             break
@@ -3736,18 +3748,19 @@ public final class ClientSession {
         model.setMainCursorAura(.init(
             state: .yielding,
             label: tr("你先用，我等着", "All yours, waiting"),
-            point: auraLastHumanPoint
+            point: auraLastHumanPoint,
+            expiresAt: now + 15.0
         ))
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
         timer.setEventHandler { [weak self] in
             guard let self, let model = self.overlay?.model else { return }
-            if self.stopped || self.closed {
+            let t = BuddyModel.now
+            if self.stopped || self.closed || (t - self.auraYieldStartedAt) >= 15.0 {
                 self.cancelYieldAuraCountdown(clearAura: true)
                 return
             }
             let curPt = Displays.pointer
-            let t = BuddyModel.now
             if hypot(curPt.x - self.auraLastHumanPoint.x, curPt.y - self.auraLastHumanPoint.y) >= 4.0 {
                 self.auraLastHumanPoint = curPt
                 self.auraLastHumanMoveAt = t
@@ -3757,7 +3770,8 @@ public final class ClientSession {
                     label: longYield
                         ? tr("你先用，我等着（也可说「挪到旁边做」）", "All yours (or say move aside)")
                         : tr("你先用，我等着", "All yours, waiting"),
-                    point: curPt
+                    point: curPt,
+                    expiresAt: self.auraYieldStartedAt + 15.0
                 ))
                 return
             }
@@ -3766,7 +3780,8 @@ public final class ClientSession {
                 model.setMainCursorAura(.init(
                     state: .acting,
                     label: tr("准备继续", "Resuming"),
-                    point: curPt
+                    point: curPt,
+                    expiresAt: t + 1.2
                 ))
                 self.cancelYieldAuraCountdown(clearAura: false)
                 return
@@ -3775,7 +3790,8 @@ public final class ClientSession {
                 state: .resuming,
                 label: tr("准备接着做", "Resuming soon"),
                 point: curPt,
-                countdownProgress: min(1.0, idle / 2.0)
+                countdownProgress: min(1.0, idle / 2.0),
+                expiresAt: self.auraYieldStartedAt + 15.0
             ))
         }
         auraResumeTimer = timer
@@ -3902,6 +3918,8 @@ public final class ClientSession {
         events.commandDone(cmd, out)
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }
+        } else {
+            overlay?.model.expireMainCursorAura(after: 0.55)
         }
     }
 
@@ -4361,7 +4379,10 @@ public final class ClientSession {
             }
             released = preReleased + laterReleased
         }
-        guard let scope else { return }
+        guard let scope else {
+            overlay?.model.clearMainCursorAura(preservingYield: !stopped)
+            return
+        }
         if (stardiveSamplingActive || finalReviewGate.hasObservedEpoch), !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
             // actions after takeover carry a capture timestamp after `fenceTs`.

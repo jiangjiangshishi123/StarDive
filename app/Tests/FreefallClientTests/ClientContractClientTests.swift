@@ -979,10 +979,23 @@ struct ClientContractClientTests {
         let model = BuddyModel(initialPointer: CGPoint(x: 200, y: 200))
         model.islandMode = true
         #expect(model.isIdleStatic == true)
-        model.setMainCursorAura(.init(state: .clicking, label: "点击", point: CGPoint(x: 200, y: 200), rippleStart: 1.0))
+        model.setMainCursorAura(.init(state: .clicking, label: "点击", point: CGPoint(x: 200, y: 200), rippleStart: 1.0, expiresAt: 1.5))
         #expect(model.isIdleStatic == false)
-        model.clearMainCursorAura()
+        // Auto-expiry in advance() guarantees action aura never stays stuck on screen.
+        model.advance(pointer: CGPoint(x: 200, y: 200), now: 1.2)
+        #expect(model.mainCursorAura != nil)
+        model.advance(pointer: CGPoint(x: 200, y: 200), now: 1.6)
+        #expect(model.mainCursorAura == nil)
         #expect(model.isIdleStatic == true)
+        // Transitioning to .idle / .listening / .done clears non-yielding aura immediately.
+        model.setMainCursorAura(.init(state: .acting, label: "操作中", point: CGPoint(x: 200, y: 200)))
+        model.set(state: .listening)
+        #expect(model.mainCursorAura == nil)
+        // Answering a confirmation clears .asking aura immediately.
+        model.requestConfirm(id: "cf1", summary: "确认支付", countdown: 10)
+        model.setMainCursorAura(.init(state: .asking, label: "请确认", point: CGPoint(x: 200, y: 200)))
+        model.answerConfirm(false)
+        #expect(model.mainCursorAura == nil)
 
         let safe = CGRect(x: 0, y: 0, width: 1280, height: 800)
         let labelSize = CGSize(width: 140, height: 24)
