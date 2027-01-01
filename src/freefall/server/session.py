@@ -1192,8 +1192,12 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
-        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
-        self.live_mac_client = data.get("client") == "StarDive.app/0.0"
+        # Older Mac builds may omit `platform`. Accept any canonical `StarDive.app/<major>.<minor>`
+        # client label (matching `bump_version.py`), never as an authority check.
+        client_label = data.get("client")
+        self.live_mac_client = isinstance(client_label, str) and bool(
+            re.fullmatch(r"StarDive\.app/\d+\.\d+", client_label)
+        )
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:

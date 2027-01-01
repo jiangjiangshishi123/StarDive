@@ -1661,6 +1661,8 @@ def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, local, 
     "client, platform, key, opens",
     [
         ("StarDive.app/0.0", None, "cmd+a", True),
+        ("StarDive.app/0.99", None, "cmd+a", True),
+        ("StarDive.app/1.0", None, "cmd+a", True),
         ("StarDive.app/0.0", "windows", "ctrl+a", False),
         ("StarDive.app/0.0", "linux", "ctrl+a", False),
         ("StarDive.app/0.0-extra", None, "tab", False),
