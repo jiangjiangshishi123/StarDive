@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "description": "CAP-PROTO-03. Two cumulative updates replace one another on interruption. Only the next successful turn supplies a final answer.",
+  "draft": {"role": "agent", "text": "尚未写完的第一段。", "final": false},
+  "interruption": {"role": "agent", "text": "长答中断，内容未完成。", "final": false},
+  "next_answer": {"role": "agent", "text": "完整长答。", "final": true}
+}

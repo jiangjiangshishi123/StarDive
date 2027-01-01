@@ -285,6 +285,14 @@ def _format_vfs_hint(verb: str, result: dict[str, Any]) -> str:
 
 
 @dataclass
+class _LongformAttempt:
+    """Shared only by the two QA entry points in a single utterance."""
+
+    query: str | None = field(default=None, repr=False)
+    draft_sent: bool = False
+
+
+@dataclass
 class _VfsWriteOp:
     """Serialized VFS write item owning its own cancellation check and event-loop completion."""
 
@@ -2327,6 +2335,7 @@ class QwenDirectLiveAgent:
         prestreamed_audio: bool = False,
         generation: int | None = None,
         turn_action_summaries: list[str] | None = None,
+        attempt: _LongformAttempt | None = None,
     ) -> tuple[str | None, str]:
         """Route narrow long-form writing/summary turns to the stronger HTTP multimodal provider,
         streaming live to the card and optionally inserting into an active chat/editor input box
@@ -2334,7 +2343,9 @@ class QwenDirectLiveAgent:
 
         Returns `(reply_text, status)` where `status` is `"none"`, `"done"`, or `"confirm_handoff"`.
         """
-        if not is_slow_brain_qa_intent(query):
+        if attempt is None:
+            attempt = _LongformAttempt()
+        if query == attempt.query or not is_slow_brain_qa_intent(query):
             return None, "none"
         provider = self._resolve_slow_brain()
         if provider is None:
@@ -2393,7 +2404,12 @@ class QwenDirectLiveAgent:
             if text_input or self._turn_block_reason(authority):
                 return
             await self.s.emit("live.transcript", role="agent", text=cumulative, final=False)
+            attempt.draft_sent = True
 
+        # Only a request that reached the provider claims this transcript.
+        # Muted text turns never send provider fragments to the answer card.
+        attempt.query = query
+        attempt.draft_sent = False
         self._slow_brain_saw_input_takeover = False
         self._in_readonly_slow_brain = True
         try:
@@ -6794,6 +6810,38 @@ class QwenDirectLiveAgent:
                     return True
             return False
 
+        longform = _LongformAttempt()
+
+        def longform_cancelled() -> bool:
+            return bool(
+                self._turn_block_reason(turn_authority)
+                or self._interrupt_seq != turn_start_interrupt_seq
+                or self.context.revoke_generation != turn_revoke_gen
+                or self._memory_revoked
+                or _turn_has_discarded_frame()
+                or (native_vad_turn is not None and native_vad_turn.cancel_event.is_set())
+            )
+
+        async def longform_failure(*, awaiting_native: bool) -> str | None:
+            if longform_cancelled():
+                return "cancelled"
+            if awaiting_native or not longform.draft_sent:
+                return None
+            if native_vad_turn is not None and isinstance(self.adapter, QwenRealtimeAdapter):
+                final_query = native_vad_turn.transcript.strip()
+                if final_query and final_query != longform.query:
+                    return None
+                with suppress(Exception):
+                    await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
+            elif prestreamed_audio:
+                await self._retire_prestreamed_audio("slow_brain_qa")
+            if longform_cancelled():
+                return "cancelled"
+            # Replace the draft on the same card. A final transcript would
+            # count as a completed answer, and an error can mask the next turn.
+            await self.s.emit("live.transcript", role="agent", text="长答中断，内容未完成。", final=False)
+            return "failed"
+
         async def decline_confirmation() -> None:
             nonlocal pending_confirm_for_turn, voice_goal, self_quit_explicitly_resolved
             # A local shortcut may have prompted while an unrelated older goal was paused.
@@ -7106,10 +7154,16 @@ class QwenDirectLiveAgent:
                         text_input=text_input,
                         readonly=readonly_intent,
                         native_vad_turn=active_native_turn,
+                        attempt=longform,
                         prestreamed_audio=prestreamed_audio,
                         generation=_turn_write_gen(),
                         turn_action_summaries=turn_action_summaries,
                     )
+                    if slow_status == "none" and longform.query is not None:
+                        failure = await longform_failure(awaiting_native=active_native_turn is not None)
+                        if failure:
+                            outcome = failure
+                            return
                     if slow_status == "done" and slow_reply:
                         active_native_turn = None
                         turn_used_slow_brain = True
@@ -7916,6 +7970,8 @@ class QwenDirectLiveAgent:
                 defer_barge_in = (
                     (interrupted and bool(step_pcm))
                     or (step_native_turn is not None and not step_native_turn.transcript)
+                    # Wait for a corrected transcript or stop before using the native fallback.
+                    or (step_native_turn is not None and longform.query is not None)
                     or (
                         audio_only_confirm_step
                         and pending_confirm_for_turn is not None
@@ -9704,7 +9760,7 @@ class QwenDirectLiveAgent:
                         await _abort_discarded_pre_stream()
                         break
 
-                    if reference and step_native_turn is not None:
+                    if reference and step_native_turn is not None and not longform.draft_sent:
                         # The first prediction lacked explicitly requested context. Drain it
                         # without dispatch, then use the ordinary follow-up on the same socket.
                         async for _ in step_native_turn.iter_deltas(cancel_event=self._cancel_event):
@@ -9988,8 +10044,10 @@ class QwenDirectLiveAgent:
                             and index == 0
                             and not executed
                             and pending_confirm_for_turn is None
-                            and native_quit_post
-                            and is_abort_phrase(native_quit_post)
+                            # Read-only turns cannot quit the app, but a final
+                            # stop still supersedes a failed long-form request.
+                            and (native_quit_post or longform.query is not None)
+                            and is_abort_phrase(step_native_turn.transcript.strip())
                         ):
                             if step_native_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
                                 with suppress(Exception):
@@ -10058,6 +10116,7 @@ class QwenDirectLiveAgent:
                                         text_input=False,
                                         readonly=native_slow_readonly,
                                         native_vad_turn=None,
+                                        attempt=longform,
                                         prestreamed_audio=False,
                                         generation=_turn_write_gen(),
                                         turn_action_summaries=turn_action_summaries,
@@ -10081,6 +10140,12 @@ class QwenDirectLiveAgent:
                                     executed.append("type->local_ax_guard_confirm")
                                     control = "asked"
                             else:
+                                if index == 0 and longform.query is not None:
+                                    failure = await longform_failure(awaiting_native=False)
+                                    if failure:
+                                        outcome = failure
+                                        _record_step_timing()
+                                        break
 
                                 def _expand_terminal(
                                     ev_item: StreamActionEvent,

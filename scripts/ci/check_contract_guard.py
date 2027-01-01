@@ -66,6 +66,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/redact.py",
+        "src/freefall/stardive/slow_brain.py",
         "src/freefall/secrets_store.py",
         "src/freefall/hotfix.py",
         "scripts/brain_boot.py",
