@@ -450,3 +450,97 @@ def test_non_eligible_text_keeps_serial_path(monkeypatch, serial):
             _released(agent)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("hosted", [True, False])
+@pytest.mark.parametrize("stage", ["dial", "session.created", "session.updated"])
+@pytest.mark.parametrize("change", ["held", "scope", "agent", "turn", "latch", "stop"])
+def test_preparation_failure_belongs_to_the_current_text_turn(monkeypatch, hosted, stage, change):
+    async def run():
+        async with _typed(monkeypatch, hosted=hosted) as (s, agent, client, peers):
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            trace = []
+            original = agent._emit_diag_trace
+
+            def observe(**fields):
+                trace.append(fields)
+                original(**fields)
+
+            async def hold():
+                entered.set()
+                await release.wait()
+
+            async def connect():
+                if stage == "dial":
+                    await hold()
+                peer = _Peer()
+                peers.append(peer)
+                recv = peer.recv
+
+                async def receive():
+                    message = await recv()
+                    if json.loads(message)["type"] == stage:
+                        await hold()
+                    return message
+
+                peer.recv = receive
+                return peer
+
+            monkeypatch.setattr(agent, "_emit_diag_trace", observe)
+            monkeypatch.setattr(agent.adapter, "_dial", connect)
+            task = asyncio.create_task(agent.run_text_once(_QUERY))
+            successor = None
+            try:
+                await entered.wait()
+                if change == "held":
+                    await _send(s, "client.state", frames_held="secure")
+                elif change == "scope":
+                    s.mode = "background"
+                elif change == "turn":
+                    successor = asyncio.create_task(asyncio.Event().wait())
+                    agent._active_turn = successor
+                elif change == "agent":
+                    s._qwen_text_agent = None
+                elif change == "stop":
+                    s.stopping = True
+                else:
+                    agent._cancel_event.set()
+                release.set()
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+                notes = [
+                    event["data"].get("message") or event["data"].get("text")
+                    for event in client.messages
+                    if event["type"] in ("say", "live.transcript", "error")
+                ]
+                if change in ("agent", "turn", "stop", "latch"):
+                    assert not notes
+                    if change in ("agent", "turn"):
+                        assert isinstance(result, asyncio.CancelledError)
+                else:
+                    assert result is None and len(notes) == 1
+                    assert ("暂停" if change == "held" else "范围") in notes[0]
+                    if stage == "session.updated":
+                        expected = "frame_held" if change == "held" else "scope_changed"
+                        assert [e.get("err") for e in trace if e.get("ev") == "step"] == [expected]
+                if successor is not None:
+                    assert agent._active_turn is successor and not successor.done()
+                assert not any(event["type"] == "computer.commands" for event in client.messages)
+                for peer in peers:
+                    assert peer.closed == 1
+                    assert all(e["type"] == "session.update" for e in peer.sent)
+                assert len(peers) == 1 and not agent.context._window_turns
+                assert not agent.context.dialogue_history
+                _released(agent)
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if successor is not None:
+                    successor.cancel()
+                    await asyncio.gather(successor, return_exceptions=True)
+                    agent._active_turn = None
+                s._qwen_text_agent = agent
+                s.stopping = False
+
+    asyncio.run(run())

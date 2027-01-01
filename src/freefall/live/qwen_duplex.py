@@ -1049,14 +1049,22 @@ class QwenDuplex:
         generation = a.context.revoke_generation
 
         def allowed():
+            # A retired request can no longer report an error to the current
+            # client. Keep cancellation separate from a real scope change.
+            if (
+                a._active_turn is not owner
+                or a.s._qwen_text_agent is not a
+                or a.s.live is not None
+                or a.adapter is not adapter
+                or a.s._closed
+                or a._closed
+                or a.s.stopping
+                or a._cancel_event.is_set()
+            ):
+                raise asyncio.CancelledError
             return (
-                a._active_turn is owner
-                and a.adapter is adapter
-                and not a.s._closed
-                and a.context.revoke_generation == generation
+                a.context.revoke_generation == generation
                 and a.s.voice_session_id == session_id
-                and a.s._qwen_text_agent is a
-                and a.s.live is None
                 and a.s.owner is True
                 and not a.s._pending_confirms
                 and a._effective_pending_confirm() is None

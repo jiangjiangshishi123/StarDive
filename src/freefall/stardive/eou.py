@@ -42,11 +42,15 @@ _STOP = re.compile(
     r"cancel (?:the )?task|(?:don['’]?t|do not) click|stop (?:clicking|typing|sending)"
 )
 _HANGING = re.compile(
-    r"(?:但是|不过|然后|而且|并且|或者|最后|还有|不对|不是|改成|换成|或者说|先别|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
+    r"(?:但是|不过|然后|而且|并且|或者|最后|还有|不对|不是|改成|换成|或者说|先别|顺便|如果|因为|所以|那个|就是|帮我把|"
+    r"(?:主题|标题|内容|名字|要求|风格|方向|格式|页数)?是|关于|叫做|名为|比如(?:说)?|用来|给|"
+    r"(?:请)?(?:帮我)?(?:做|写|生成|制作|新建)(?:一?[个份篇套])?|"
+    r"\b(?:and|but|then|so|because))$"
 )
 _FRAGMENT = re.compile(
-    r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)|输入|搜索|删除|选择)?|"
-    r"(?:please )?(?:open|close|click|send to|type)"
+    r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)|输入|搜索|删除|选择|"
+    r"(?:做|写|生成|制作|新建)(?:一?[个份篇套])?)?|"
+    r"(?:please )?(?:open|close|click|send to|type|create|make|write|generate)"
 )
 _COMMAND = re.compile(
     r"^(?:请)?(?:帮我)?(?:(?:打开|关闭|点|发给|发送|输入|搜索|删除|复制|选择).+|保存|提交|发送|往[上下左右]滑)"
@@ -69,10 +73,13 @@ def evaluate_semantic_closure(
     unclosed = any(words.count(a) > words.count(b) for a, b in ("()", "（）", "[]", "“”", "‘’", "「」", "《》"))
     if unclosed or words.count('"') % 2 or len(re.findall(r"(?<!\w)'|'(?!\w)", words)) % 2:
         return SemanticClosure("extend", extend_ms, partial, "unclosed_delimiter")
-    if words.endswith(("，", ",", "、", "…", "...")) or _HANGING.search(words):
+    if words.endswith(("，", ",", "、", "：", ":", "；", ";", "…", "...")):
         return SemanticClosure("extend", extend_ms, partial, "trailing_connector")
-    if words and _FRAGMENT.fullmatch(words):
+    stripped = words.rstrip(".。！？!?，,、：:；;… ")
+    if stripped and _FRAGMENT.fullmatch(stripped):
         return SemanticClosure("extend", extend_ms, partial, "missing_object")
+    if _HANGING.search(stripped):
+        return SemanticClosure("extend", extend_ms, partial, "trailing_connector")
     if partial.endswith(("。", "！", "？", "!", "?")) or _COMMAND.match(words) or _QUERY.search(words):
         return SemanticClosure("complete", complete_ms, partial, "closed_clause")
     return SemanticClosure("default", default_ms, partial, "uncertain")

@@ -619,3 +619,310 @@ def test_stardive_runtime_opt_in_stall_limit_halts_empty_loop():
         assert "停滞" in ep.final_text
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 9. Single-page continuous interactive game/canvas progress vs true stalls
+# ---------------------------------------------------------------------------
+
+
+def _sprite_frame_and_grid(sprite_tile_x: int, sprite_tile_y: int = 16, *, clock_tick: int = 0) -> tuple[bytes, bytes]:
+    """Build a static background with one small 30x40px sprite (2 changed tiles < 5-tile floor)."""
+    luma = bytearray([180] * 1024)
+    for dy in (0, 1):
+        row = max(1, min(30, sprite_tile_y + dy))
+        col = max(1, min(30, sprite_tile_x))
+        luma[row * 32 + col] = 35
+    if clock_tick:
+        # Clock corner tile (row 0, col 31) ticks independently of sprite movement.
+        luma[31] = (40 + clock_tick * 31) % 240
+    jpeg = f"sprite_{sprite_tile_x}_{sprite_tile_y}_clk_{clock_tick}".encode()
+    return jpeg, bytes(luma)
+
+
+def test_interactive_game_small_sprite_progression_does_not_false_stall():
+    """A small sprite moving on a static level (changing only 2 tiles per step, below
+    `_screen_changed`'s 5-tile floor) must progress cleanly across repeated `timed_keys`,
+    alternating directional `key` controls, and `combo` batches without premature stalls."""
+    # 1. 15 consecutive identical `timed_keys` steps moving a sprite right -> no repeat_action_loop!
+    prog = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2)
+    prog.seed_initial_state(j0, frame_luma=l0, page_key=("Browser", "CanvasGame"))
+    prev_j, prev_l = j0, l0
+    for step in range(1, 16):
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step, clock_tick=step)
+        v = prog.evaluate_step(
+            verbs=["timed_keys"],
+            receipts=["timed_keys->dispatched_check_new_frame"],
+            action_signatures=["timed_keys:right:0:350"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=True,
+        )
+        assert v.progressed is True, f"step {step}: {v}"
+        assert v.is_cycle is False and not v.should_halt
+        assert prog.consecutive_stalled_same_action == 0
+        prev_j, prev_l = cur_j, cur_l
+
+    # 2. Alternating directional keys (`key:right` <-> `key:space`) for 8 cycles (16 steps) -> no action_cycle_loop!
+    prog_alt = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2, 16)
+    prog_alt.seed_initial_state(j0, frame_luma=l0, page_key=("Browser", "CanvasGame"))
+    prev_j, prev_l = j0, l0
+    for step in range(1, 17):
+        sig = "key:right" if step % 2 == 1 else "key:space"
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step, 14 if step % 2 == 0 else 16, clock_tick=step)
+        v = prog_alt.evaluate_step(
+            verbs=["key"],
+            receipts=["key->dispatched_check_new_frame"],
+            action_signatures=[sig],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=True,
+        )
+        assert v.progressed is True, f"alt step {step}: {v}"
+        assert v.is_cycle is False and not v.should_halt
+        prev_j, prev_l = cur_j, cur_l
+
+    # 3. `combo` batches evolving local canvas pixels across 16 steps -> no localized_click_thrash / repeat_action_loop!
+    prog_combo = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2, 18)
+    prog_combo.seed_initial_state(j0, frame_luma=l0, page_key=("Browser", "CanvasGame"))
+    prev_j, prev_l = j0, l0
+    for step in range(1, 17):
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step, 18, clock_tick=step)
+        v = prog_combo.evaluate_step(
+            verbs=["combo"],
+            receipts=["combo->combo_dispatched(2/2)"],
+            action_signatures=["combo:click@20,30;key:space"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=True,
+            click_points=[(320, 480)],
+        )
+        assert v.progressed is True, f"combo step {step}: {v}"
+        assert v.is_cycle is False and not v.should_halt
+        prev_j, prev_l = cur_j, cur_l
+
+
+def test_interactive_game_still_halts_on_static_wall_clock_only_noise_and_ab_pingpong():
+    """Strict stall breaking must remain intact when pixel delta is zero, when only a clock corner
+    ticks, or when interactive controls oscillate back to an identical earlier frame (A <-> B)."""
+    # 1. Static wall (zero pixel delta / verified_pixel_change=False) halts promptly.
+    prog_static = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(5)
+    prog_static.seed_initial_state(j0, frame_luma=l0, page_key=("Browser", "CanvasGame"))
+    halted_static = None
+    for _ in range(8):
+        v = prog_static.evaluate_step(
+            verbs=["timed_keys"],
+            receipts=["timed_keys->dispatched_no_visual_change"],
+            action_signatures=["timed_keys:right:0:350"],
+            before_jpeg=j0,
+            after_jpeg=j0,
+            before_luma=l0,
+            after_luma=l0,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=False,
+        )
+        if v.should_halt:
+            halted_static = v
+            break
+    assert halted_static is not None and halted_static.halt_reason in {"no_progress", "repeat_action_loop"}
+
+    # 2. Clock-corner-only tick while sprite is frozen STILL halts via repeat_action_loop.
+    prog_clock = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(5, clock_tick=1)
+    prog_clock.seed_initial_state(j0, frame_luma=l0, page_key=("Browser", "CanvasGame"))
+    prev_j, prev_l = j0, l0
+    halted_clock = None
+    for tick in range(2, 12):
+        cur_j, cur_l = _sprite_frame_and_grid(5, clock_tick=tick)
+        v = prog_clock.evaluate_step(
+            verbs=["timed_keys"],
+            receipts=["timed_keys->dispatched_check_new_frame"],
+            action_signatures=["timed_keys:right:0:350"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=True,
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_clock = v
+            break
+    assert halted_clock is not None and halted_clock.halt_reason == "repeat_action_loop"
+
+    # 3. Exact A <-> B ping-pong (even with live clock ticks changing JPEG bytes) halts via oscillation!
+    prog_osc = TaskProgress(stall_limit=5.0)
+    ja, la = _sprite_frame_and_grid(5, clock_tick=1)
+    prog_osc.seed_initial_state(ja, frame_luma=la, page_key=("Browser", "CanvasGame"))
+    prev_j, prev_l = ja, la
+    halted_osc = None
+    for step in range(1, 10):
+        pos = 6 if step % 2 == 1 else 5
+        sig = "timed_keys:right:0:300" if step % 2 == 1 else "timed_keys:left:0:300"
+        cur_j, cur_l = _sprite_frame_and_grid(pos, clock_tick=step + 1)
+        v = prog_osc.evaluate_step(
+            verbs=["timed_keys"],
+            receipts=["timed_keys->dispatched_check_new_frame"],
+            action_signatures=[sig],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Browser", "CanvasGame"),
+            verified_pixel_change=True,
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_osc = v
+            break
+    assert halted_osc is not None and halted_osc.halt_reason == "oscillation"
+
+    # 4. Non-game modifier shortcuts (`key:cmd+c`) are NOT exempted from repeat_action_loop.
+    prog_mod = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2)
+    prog_mod.seed_initial_state(j0, frame_luma=l0, page_key=("Editor", "Doc"))
+    prev_j, prev_l = j0, l0
+    halted_mod = None
+    for step in range(1, 10):
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step)
+        v = prog_mod.evaluate_step(
+            verbs=["key"],
+            receipts=["key->dispatched_check_new_frame"],
+            action_signatures=["key:cmd+c"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Editor", "Doc"),
+            verified_pixel_change=True,
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_mod = v
+            break
+    assert halted_mod is not None and halted_mod.halt_reason == "repeat_action_loop"
+
+
+def test_progressive_stepper_clicks_avoid_false_repeat_action_loop_while_stalls_still_halt():
+    """Progressive pure-click steps with genuine non-clock-corner pixel changes and novel `fine_hash`
+    (e.g. zoom + x3 or 6-step view/stepper clicks inside one `// 16` signature cell) must not
+    inflate `consecutive_stalled_same_action`, while clock-only ticks, zero-change dead clicks,
+    and reverting `fine_hash` oscillations still halt promptly."""
+    # 1. 3 consecutive zoom `+` clicks at exact same spot -> all 3 progress cleanly, zero stalled repeats.
+    prog_zoom3 = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(4, 16)
+    prog_zoom3.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    for step in range(1, 4):
+        cur_j, cur_l = _sprite_frame_and_grid(4 + step, 16, clock_tick=step)
+        v = prog_zoom3.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@56,50"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(900, 800)],
+            click_frame_size=(3840, 2160),
+        )
+        assert v.progressed is True and not v.is_cycle and not v.should_halt, f"zoom step {step}: {v}"
+        assert prog_zoom3.consecutive_stalled_same_action == 0
+        prev_j, prev_l = cur_j, cur_l
+
+    # 2. 6 consecutive progressive stepper clicks in the same `// 16` action_sig bucket (distinct controls
+    #    >16px apart on 4K) with novel fine_hash and non-clock tile deltas -> no false repeat_action_loop!
+    prog_step6 = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2, 12)
+    prog_step6.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    pts_4k = [(500, 500), (505, 500), (510, 500), (500, 509), (505, 509), (510, 509)]
+    for step, pt in enumerate(pts_4k, start=1):
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step, 12, clock_tick=step)
+        v = prog_step6.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[pt],
+            click_frame_size=(3840, 2160),
+        )
+        assert v.progressed is True and not v.is_cycle and not v.should_halt, f"step6 #{step}: {v}"
+        assert prog_step6.consecutive_stalled_same_action == 0
+        prev_j, prev_l = cur_j, cur_l
+
+    # 3. Clock-corner-only tick on dead clicks MUST NOT count as progressive and still halts via repeat_action_loop!
+    prog_clk = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(6, 16, clock_tick=1)
+    prog_clk.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    halted_clk = None
+    for step in range(1, 10):
+        cur_j, cur_l = _sprite_frame_and_grid(6, 16, clock_tick=step + 1)
+        v = prog_clk.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(500 + (step % 2) * 8, 500)],
+            click_frame_size=(3840, 2160),
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_clk = v
+            break
+    assert halted_clk is not None and halted_clk.halt_reason == "repeat_action_loop"
+
+    # 4. Reverting / oscillating `fine_hash` (A <-> B toggle) MUST still trip stalled repeat / revisit halt!
+    prog_rev = TaskProgress(stall_limit=5.0)
+    ja, la = _sprite_frame_and_grid(5, 16, clock_tick=0)
+    jb, lb = _sprite_frame_and_grid(6, 16, clock_tick=0)
+    prog_rev.seed_initial_state(ja, frame_luma=la, page_key=("Maps", "Main"))
+    prev_j, prev_l = ja, la
+    halted_rev = None
+    for step in range(1, 10):
+        cur_j, cur_l = (jb, lb) if step % 2 == 1 else (ja, la)
+        v = prog_rev.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(500 + (step % 2) * 8, 500)],
+            click_frame_size=(3840, 2160),
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_rev = v
+            break
+    assert halted_rev is not None and halted_rev.halt_reason in {"page_revisit", "repeat_action_loop", "click_cycle"}

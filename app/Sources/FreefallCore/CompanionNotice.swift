@@ -155,9 +155,13 @@ public struct CompanionNotice: Equatable, Sendable {
             detail = tr("网页内容过多，无法完成密码框检查。请在页面中选定一个非敏感区域，再重试。",
                         "The page was too large to check for password fields. Focus a non-sensitive area of the page and try again.")
         case "frame held: the web page shows no content to Accessibility":
-            short = tr("辅助功能无法读取网页内容", "Page unavailable to Accessibility.")
-            detail = tr("网页未向辅助功能提供内容，无法完成密码框检查。请等页面载入后再试。",
-                        "The page exposed no content to Accessibility, so StarDive couldn't check for password fields. Wait for the page to load and try again.")
+            short = tr("网页内容暂不可读，已暂停共享", "Page content unreadable. Sharing paused.")
+            detail = tr("当前网页内容暂未就绪，暂时无法检查密码框。请等待页面加载完成后重试，或点击目标区域继续。",
+                        "This page hasn't exposed its content yet, so StarDive can't check for password fields. Wait for it to finish loading or click into the page to continue.")
+        case "frame held: scanning a newly visible window for password fields":
+            short = tr("正在检查新窗口安全区域，已暂停共享", "Checking new window for password fields. Sharing paused.")
+            detail = tr("正在检查新出现窗口中的密码框，检查完成后将自动恢复共享。",
+                        "StarDive is checking a newly visible window for password fields. Sharing resumes automatically once the check completes.")
         case "waiting for a fresh frame after capture resumed":
             short = tr("暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed.")
             detail = tr("暂停已解除，但尚未收到可用的新画面。请在画面更新后重试。",
@@ -173,6 +177,51 @@ public struct CompanionNotice: Equatable, Sendable {
         }
         return CompanionNotice(short: short, full: detail)
     }
+
+    /// All canonical wire reasons recognized by `screenHold(_:)`.
+    public static let screenHoldReasons: [String] = [
+        "frame held: the focused element may be a password field and could not be checked",
+        "frame held: focused password field has no bounds",
+        "frame held: Accessibility is off, so password fields cannot be hidden",
+        "frame held: the focused field in a web page could not be checked",
+        "frame held: the web page is too large to check for password fields",
+        "frame held: the web page shows no content to Accessibility",
+        "frame held: scanning a newly visible window for password fields",
+        "waiting for a fresh frame after capture resumed",
+        "screen capture failed",
+        "",
+    ]
+
+    /// True when `text` matches any fitted overlay label generated for a screen hold
+    /// (localized `screenHold(_:).short` in Chinese/English or raw `Hold.overlayText`).
+    public static func isScreenHoldOverlayLabel(_ text: String) -> Bool {
+        screenHoldOverlayLabels.contains(text)
+    }
+
+    private static let screenHoldOverlayLabels: Set<String> = {
+        var set = Set(screenHoldReasons.map { fit(screenHold($0).short) })
+        let known: [String] = [
+            "焦点无法核实，已暂停共享", "Sharing paused. Can't verify focus.",
+            "无法遮挡密码框，已暂停共享", "Cannot mask the password field.",
+            "辅助功能不可用，已暂停共享", "Sharing needs Accessibility access.",
+            "网页焦点无法核实，已暂停共享", "Can't verify focus on this page.",
+            "网页过大，无法完成安全检查", "Page too large to check safely.",
+            "网页内容暂不可读，已暂停共享", "Page content unreadable. Sharing paused.",
+            "正在检查新窗口安全区域，已暂停共享", "Checking new window for password fields. Sharing paused.",
+            "暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed.",
+            "屏幕采集失败", "Screen capture failed.",
+            "屏幕共享已暂停", "Screen sharing paused.",
+            "Allow Accessibility to share the screen",
+            "Screen paused: a password field is focused",
+            "StarDive can't check the focused field for a password. Click into the app to continue.",
+            "StarDive can't check this page for password fields. Click into the page to continue.",
+            "This page is too large to check for password fields. Click into a field to continue.",
+            "StarDive can't see this page's content, so it can't check it for password fields.",
+            "Checking a newly visible window for password fields…",
+        ]
+        for label in known { set.insert(fit(label)) }
+        return set
+    }()
 
     /// Match complete server error envelopes, never provider or quoted text.
     public static func screenFailure(code: String, message: String) -> CompanionNotice? {

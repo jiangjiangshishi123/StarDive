@@ -198,3 +198,63 @@ def test_long_stop():
     [probe] = frame(c, ms=200)
     [commit] = c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure("别动"))
     assert commit.kind == "commit_utterance" and c.closure.is_stop_fastpath
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "做个PPT，",
+        "做个PPT，。",
+        "主题是",
+        "主题是。",
+        "做个PPT，主题是。",
+        "做个PPT，标题是：",
+        "做个PPT，内容是",
+        "风格是。",
+        "方向是。",
+        "格式是。",
+        "页数是。",
+        "要求是。",
+        "名字是。",
+        "关于。",
+        "做个PPT，关于",
+        "名字叫做。",
+        "名为。",
+        "比如。",
+        "比如说。",
+        "用来。",
+        "给。",
+        "发给。",
+        "帮我做。",
+        "帮我做个。",
+        "帮我做一个。",
+        "帮我写一份。",
+        "帮我生成一套。",
+        "帮我制作一篇。",
+        "新建一个。",
+        "做。",
+        "写。",
+        "生成。",
+        "制作。",
+        "新建。",
+        "open notes and.",
+        "please create.",
+    ],
+)
+def test_extend_topic_and_creation_hanging_with_asr_punctuation(text):
+    closure = evaluate_semantic_closure(text)
+    assert (closure.tier, closure.target_silence_ms) == ("extend", 900)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "做个PPT，主题是新年贺词。",
+        "帮我做一份年度总结PPT！",
+        "请帮我发给张三。",
+        "是的。",
+    ],
+)
+def test_complete_with_concrete_topic_not_extended(text):
+    closure = evaluate_semantic_closure(text)
+    assert (closure.tier, closure.target_silence_ms) == ("complete", 300)
