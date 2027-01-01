@@ -1189,12 +1189,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if task and task.cancelling():
                 raise asyncio.CancelledError
             await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
+            # Publish only after the latest instructions have been acknowledged.
             if text_ready is not None:
                 prompt = await text_ready()
                 if self._handshake_ws is not ws:
                     raise asyncio.CancelledError
                 self._system_prompt = prompt
-            # Publish only after the latest instructions have been acknowledged.
             while self._handshake_ws is ws:
                 prompt = self._system_prompt
                 await self._ws_send(ws, _session_update(prompt))
