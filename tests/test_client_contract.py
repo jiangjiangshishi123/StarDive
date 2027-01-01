@@ -283,6 +283,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
     expected_files = {
         "error_codes.json",
         "error_feedback_cases.json",
+        "file_fallback_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",

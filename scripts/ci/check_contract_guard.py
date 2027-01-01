@@ -72,6 +72,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/redact.py",
         "src/freefall/stardive/slow_brain.py",
         "src/freefall/secrets_store.py",
+        "src/freefall/stardive/focus_policy.py",  # R-FILE-01 hollow delivery classification
         "src/freefall/hotfix.py",
         "scripts/brain_boot.py",
         "app/Sources/FreefallCore/Protocol.swift",
