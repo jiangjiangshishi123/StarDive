@@ -412,6 +412,38 @@ pub fn plan_events(
                 }
             }
         }
+        "timed_keys" => {
+            let segments = a.get("segments").and_then(Value::as_array).ok_or(PlanError::Invalid)?;
+            let mut ordered: Vec<(i64, usize, String, i64)> = Vec::with_capacity(segments.len());
+            for (orig_idx, seg) in segments.iter().enumerate() {
+                let arr = seg.as_array().ok_or(PlanError::Invalid)?;
+                if arr.len() != 3 {
+                    return Err(PlanError::Invalid);
+                }
+                let k = arr[0].as_str().ok_or(PlanError::Invalid)?.to_string();
+                let start_ms = arr[1].as_i64().ok_or(PlanError::Invalid)?;
+                let dur_ms = arr[2].as_i64().ok_or(PlanError::Invalid)?;
+                ordered.push((start_ms, orig_idx, k, dur_ms));
+            }
+            ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut transitions: Vec<(i64, u8, i64, String)> = Vec::with_capacity(ordered.len() * 2);
+            for (press_idx, (start_ms, _orig_idx, k, dur_ms)) in ordered.into_iter().enumerate() {
+                transitions.push((start_ms, 1, press_idx as i64, k.clone()));
+                transitions.push((start_ms + dur_ms, 0, -(press_idx as i64), k));
+            }
+            transitions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut evs = Vec::new();
+            let mut cursor = 0_i64;
+            for (t, is_down, _tie, k) in transitions {
+                if t > cursor {
+                    evs.push(OsEvent::sleep(t - cursor));
+                    cursor = t;
+                }
+                let kind = if is_down == 1 { "key_down" } else { "key_up" };
+                evs.push(OsEvent::key(kind, &k, f)?);
+            }
+            Ok(evs)
+        }
         "wait" => Ok(vec![OsEvent::sleep(
             a.get("ms").and_then(Value::as_i64).ok_or(PlanError::Invalid)?,
         )]),

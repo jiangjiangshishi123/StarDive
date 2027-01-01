@@ -573,6 +573,57 @@
           "clients/windows-app/tests/gateway_live.cjs"
         ]
       }
+    },
+    {
+      "id": "CAP-INPUT-02",
+      "area": "primitives",
+      "rule": "R-PLAN-13",
+      "summary": "Client-owned timed keyboard holds & concurrent multi-key timelines (input.timed_keys.v1, Option A 15-key whitelist, monotonic Deadman release on focus-loss/cancel/failed_flush/voice-interrupt, completed_at anchor) paired with Qwen-Realtime bounded combo ... end batches and joint ROI.",
+      "brain": {
+        "code": [
+          "src/freefall/commands.py",
+          "src/freefall/act/events.py",
+          "src/freefall/safety/gate.py",
+          "src/freefall/stardive/dsl.py",
+          "src/freefall/live/qwen_direct.py"
+        ],
+        "tests": [
+          "tests/test_client_contract.py",
+          "tests/test_stardive_dsl_lines.py",
+          "tests/test_realtime_ws_clean_reset.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/Commands.swift",
+          "app/Sources/FreefallCore/EventPlan.swift",
+          "app/Sources/FreefallClient/Executor.swift",
+          "app/Sources/FreefallClient/ClientSession.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/ClientContractTests.swift",
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/lines.rs",
+          "clients/core/src/plan.rs",
+          "clients/core/src/session.rs",
+          "clients/windows/src/keys.rs",
+          "clients/windows/src/win/input.rs",
+          "clients/brain/lines/src/commands.rs",
+          "clients/brain/lines/src/events.rs",
+          "clients/brain/gate/src/rules.rs"
+        ],
+        "tests": [
+          "clients/core/tests/client_contract.rs",
+          "clients/brain/lines/tests/act_parity.rs",
+          "clients/brain/gate/tests/parity.rs"
+        ]
+      }
     }
   ]
 }

@@ -223,6 +223,23 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState, *, backg
         held.keys.remove(k)
         return [OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags)]
 
+    if v == "timed_keys":
+        ordered = sorted(enumerate(a["segments"]), key=lambda item: (int(item[1][1]), item[0]))
+        transitions: list[tuple[int, int, int, str]] = []
+        for press_idx, (_orig_idx, (k, start_ms, dur_ms)) in enumerate(ordered):
+            transitions.append((int(start_ms), 1, press_idx, str(k)))
+            transitions.append((int(start_ms) + int(dur_ms), 0, -press_idx, str(k)))
+        transitions.sort(key=lambda item: (item[0], item[1], item[2]))
+        evs = []
+        cursor = 0
+        for t, is_down, _tie, k in transitions:
+            if t > cursor:
+                evs.append(OSEvent("sleep", ms=t - cursor))
+                cursor = t
+            kind = "key_down" if is_down else "key_up"
+            evs.append(OSEvent(kind, keycode=KEY_CODES[k], key=k, flags=f))
+        return evs
+
     if v == "wait":
         return [OSEvent("sleep", ms=a["ms"])]
 

@@ -88,6 +88,17 @@ def action_command_signature(cmd: ActionCommand) -> str:
     if verb in ("hold_key", "release_key"):
         key_name = str(cmd.args.get("key", "")).strip().casefold()
         return f"{verb}:{key_name}" if key_name else ""
+    if verb == "timed_keys":
+        segs = cmd.args.get("segments")
+        if isinstance(segs, (list, tuple)) and segs:
+            return "timed_keys:" + ",".join(f"{s[0]}:{s[1]}:{s[2]}" for s in segs)
+        return ""
+    if verb == "combo":
+        acts = cmd.args.get("actions")
+        if isinstance(acts, (list, tuple)) and acts:
+            parts = [action_command_signature(a) for a in acts]
+            return "combo:" + ";".join(p for p in parts if p)
+        return ""
     if verb == "type":
         text = str(cmd.args.get("text", ""))
         if not text:

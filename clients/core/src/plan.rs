@@ -452,6 +452,34 @@ pub fn plan_with(
                 }
             }
         },
+        Line::TimedKeys { segments } => {
+            let mut ordered: Vec<(u64, usize, String, u64)> = segments
+                .iter()
+                .enumerate()
+                .map(|(orig_idx, seg)| (seg.start_ms, orig_idx, canonical_plan_key(&seg.key), seg.duration_ms))
+                .collect();
+            ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut transitions: Vec<(u64, u8, i64, String)> = Vec::with_capacity(ordered.len() * 2);
+            for (press_idx, (start_ms, _orig_idx, k, dur_ms)) in ordered.into_iter().enumerate() {
+                transitions.push((start_ms, 1, press_idx as i64, k.clone()));
+                transitions.push((start_ms + dur_ms, 0, -(press_idx as i64), k));
+            }
+            transitions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut evs = Vec::new();
+            let mut cursor = 0_u64;
+            for (t, is_down, _tie, key) in transitions {
+                if t > cursor {
+                    evs.push(Sleep { ms: t - cursor });
+                    cursor = t;
+                }
+                if is_down == 1 {
+                    evs.push(KeyDown { key });
+                } else {
+                    evs.push(KeyUp { key });
+                }
+            }
+            evs
+        }
         Line::Wait { ms } => vec![Sleep { ms: *ms }],
         Line::PressElement { .. }
         | Line::TypeElement { .. }

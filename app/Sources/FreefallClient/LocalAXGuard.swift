@@ -623,6 +623,10 @@ public final class LocalAXGuard {
             let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
             let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
             return normalized.contains("space") && !hasShortcutModifier
+        case .timedKeys(let segments):
+            let normalized = Set(segments.map { normalizeKeyName($0.key) }).union(held.map(normalizeKeyName))
+            let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
+            return normalized.contains("space") && !hasShortcutModifier
         default:
             return false
         }

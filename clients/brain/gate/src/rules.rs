@@ -227,10 +227,10 @@ fn subset(combo: &[&str], keys: &BTreeSet<String>) -> bool {
     combo.iter().all(|k| keys.contains(*k))
 }
 
-/// `press` or `hold` of Space or Return: it presses whatever has focus.
+/// `press`, `hold`, or `timed_keys` of Space or Return: it presses whatever has focus.
 pub fn is_focus_key(cmd: &Command) -> bool {
     match cmd.verb.as_str() {
-        "press" => cmd.keys.iter().flatten().any(|k| FOCUS_KEYS.contains(&k.as_str())),
+        "press" | "timed_keys" => cmd.keys.iter().flatten().any(|k| FOCUS_KEYS.contains(&k.as_str())),
         "hold" => cmd.key.as_deref().is_some_and(|k| FOCUS_KEYS.contains(&k)),
         _ => false,
     }
@@ -296,10 +296,10 @@ impl Rules {
         held.iter().chain(&self.held).any(|k| k == "mouse")
     }
 
-    /// The keys a press or key hold puts down together, with the keys held.
+    /// The keys a press, key hold, or timed_keys puts down together, with the keys held.
     pub fn keys_down(&self, cmd: &Command, held: &[String]) -> BTreeSet<String> {
         let mut keys: BTreeSet<String> = match cmd.verb.as_str() {
-            "press" => cmd.keys.iter().flatten().cloned().collect(),
+            "press" | "timed_keys" => cmd.keys.iter().flatten().cloned().collect(),
             "hold" if cmd.key.as_deref() != Some("mouse") => cmd.key.iter().cloned().collect(),
             _ => return BTreeSet::new(),
         };
@@ -462,6 +462,10 @@ impl Rules {
         if on && verb == "hold" && key != Some("mouse") {
             // A held key goes down like a press; a modifier or a navigation key alone does nothing.
             return !cmd.modifier.unwrap_or(false) && !key.is_some_and(|k| SAFE_KEYS.contains(&k));
+        }
+        if on && verb == "timed_keys" {
+            let keys: BTreeSet<String> = cmd.keys.iter().flatten().cloned().collect();
+            return !keys.iter().all(|k| SAFE_KEYS.contains(&k.as_str()));
         }
         if !on || !CHECK_VERBS.contains(&verb) {
             return false;

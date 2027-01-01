@@ -61,6 +61,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/vision.py",
+        "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",

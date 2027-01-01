@@ -55,6 +55,7 @@ VERBS = {
     "press",
     "hold",
     "release",
+    "timed_keys",
     "wait",
     "inspect",
     "say",
@@ -86,7 +87,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "timed_keys", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -106,6 +107,29 @@ ELEMENT_REF_VERBS = ELEMENT_VERBS | {"el_point"} | draw.ELEMENT_DRAW_VERBS
 COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
+TIMED_KEYS_MIN_MS = 20
+TIMED_KEYS_MAX_KEY_MS = 3_000
+TIMED_KEYS_MAX_TOTAL_MS = 5_000
+TIMED_KEYS_MAX_CONCURRENT = 4
+TIMED_KEYS_MAX_SEGMENTS = 16
+TIMED_KEYS_WHITELIST: tuple[str, ...] = (
+    "left",
+    "right",
+    "up",
+    "down",
+    "w",
+    "a",
+    "s",
+    "d",
+    "space",
+    "j",
+    "k",
+    "l",
+    "z",
+    "x",
+    "c",
+)
+TIMED_KEYS_WHITELIST_SET: frozenset[str] = frozenset(TIMED_KEYS_WHITELIST)
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
@@ -607,6 +631,53 @@ def parse_line(
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
+
+    if verb == "timed_keys":
+        raw_tokens = rest.split()
+        if not raw_tokens:
+            return bad("timed_keys needs KEY:START_MS:DURATION_MS")
+        if len(raw_tokens) > TIMED_KEYS_MAX_SEGMENTS:
+            return bad(f"timed_keys supports at most {TIMED_KEYS_MAX_SEGMENTS} segments")
+        segments: list[list[Any]] = []
+        by_key: dict[str, list[tuple[int, int]]] = {}
+        unique_keys: list[str] = []
+        total_ms = 0
+        for tok in raw_tokens:
+            parts = tok.split(":")
+            if len(parts) != 3 or not parts[0] or not parts[1].isascii() or not parts[1].isdigit() or not parts[2].isascii() or not parts[2].isdigit():
+                return bad(f"invalid timed_keys segment {tok!r}")
+            key = normalize_key(parts[0])
+            if key is None or key not in TIMED_KEYS_WHITELIST_SET:
+                return bad(f"timed_keys key not allowed: {parts[0]!r}")
+            start_ms = int(parts[1])
+            dur_ms = int(parts[2])
+            if dur_ms < TIMED_KEYS_MIN_MS or dur_ms > TIMED_KEYS_MAX_KEY_MS:
+                return bad(f"timed_keys duration must be {TIMED_KEYS_MIN_MS}-{TIMED_KEYS_MAX_KEY_MS} ms")
+            end_ms = start_ms + dur_ms
+            if end_ms > TIMED_KEYS_MAX_TOTAL_MS:
+                return bad(f"timed_keys total duration must be <= {TIMED_KEYS_MAX_TOTAL_MS} ms")
+            segments.append([key, start_ms, dur_ms])
+            by_key.setdefault(key, []).append((start_ms, end_ms))
+            if key not in unique_keys:
+                unique_keys.append(key)
+            if end_ms > total_ms:
+                total_ms = end_ms
+        for key, intervals in by_key.items():
+            intervals.sort()
+            for (s1, e1), (s2, _e2) in zip(intervals, intervals[1:]):
+                if s2 <= e1:
+                    return bad(f"overlapping timed_keys intervals for {key!r}")
+        sweep: list[tuple[int, int]] = []
+        for _key, start_ms, dur_ms in segments:
+            sweep.append((start_ms, 1))
+            sweep.append((start_ms + dur_ms, -1))
+        sweep.sort(key=lambda item: (item[0], item[1]))
+        active = 0
+        for _t, delta in sweep:
+            active += delta
+            if active > TIMED_KEYS_MAX_CONCURRENT:
+                return bad(f"timed_keys exceeds max concurrent keys ({TIMED_KEYS_MAX_CONCURRENT})")
+        return Command("timed_keys", {"segments": segments, "keys": unique_keys, "total_ms": total_ms}, raw, index)
 
     if verb == "wait":
         v = _nums(tokens, 1)

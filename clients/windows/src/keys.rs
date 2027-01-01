@@ -477,6 +477,21 @@ pub fn drive_checked(
     drive_checked_with_scan(events, screen, layout, &|_| 0, held, send, sleep, pause, check)
 }
 
+/// True iff `events` is a planned `timed_keys` timeline (exclusively `KeyDown`,
+/// `KeyUp`, and `Sleep`, containing at least one of each). Shared by `keys.rs`
+/// and `win/input.rs` so typing/drag/hold sequences never misclassify as `timed_keys`.
+pub fn is_timed_keys_sequence(events: &[PlannedEvent]) -> bool {
+    events.iter().any(|e| matches!(e, PlannedEvent::KeyDown { .. }))
+        && events.iter().any(|e| matches!(e, PlannedEvent::KeyUp { .. }))
+        && events.iter().any(|e| matches!(e, PlannedEvent::Sleep { .. }))
+        && events.iter().all(|e| {
+            matches!(
+                e,
+                PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. } | PlannedEvent::Sleep { .. }
+            )
+        })
+}
+
 /// Like [`drive_checked`], populating hardware scan codes (`KEYBDINPUT.wScan`)
 /// via `scan_for_vk` for every non-Unicode key event (`CAP-PRIM-04`), including
 /// `Typed::Key(VK_RETURN | VK_TAB)` and every release path.
@@ -492,6 +507,7 @@ pub fn drive_checked_with_scan(
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    let is_timed_keys = is_timed_keys_sequence(events);
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
@@ -510,7 +526,26 @@ pub fn drive_checked_with_scan(
         }
         if let PlannedEvent::Sleep { ms } = events[i] {
             if !gaps[i] {
-                sleep(ms);
+                if is_timed_keys {
+                    // Timed key timeline sleep (including initial and inter-key gaps):
+                    // poll interrupt / takeover / focus-loss / shared-display / deadline
+                    // in <= 10 ms slices and unconditionally release held keys on abort.
+                    let mut rem = ms;
+                    while rem > 0 {
+                        let slice = rem.min(10);
+                        if let Err(e) = pause(slice, held) {
+                            let release = release_records_with_scan(held, screen, layout, scan_for_vk);
+                            held.clear();
+                            if !release.is_empty() {
+                                send(&release);
+                            }
+                            return Err(e);
+                        }
+                        rem -= slice;
+                    }
+                } else {
+                    sleep(ms);
+                }
             } else if let Err(e) = pause(ms, held) {
                 let release = release_records_with_scan(held, screen, layout, scan_for_vk);
                 held.clear();
@@ -525,6 +560,17 @@ pub fn drive_checked_with_scan(
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
             .unwrap_or(events.len());
+        let batch_has_keydown = events[i..end]
+            .iter()
+            .any(|e| matches!(e, PlannedEvent::KeyDown { .. }));
+        if is_timed_keys && batch_has_keydown && let Err(e) = pause(0, held) {
+            let release = release_records_with_scan(held, screen, layout, scan_for_vk);
+            held.clear();
+            if !release.is_empty() {
+                send(&release);
+            }
+            return Err(e);
+        }
         let batch: Vec<Record> = per_event[i..end].iter().flatten().cloned().collect();
         let sent = if batch.is_empty() {
             0
@@ -2008,5 +2054,66 @@ mod tests {
         }
         assert_eq!(set1_fallback_scan(0x41), 0);
         assert_eq!(set1_fallback_scan(0x00), 0);
+    }
+
+    #[test]
+    fn timed_keys_slices_all_sleeps_checks_before_delayed_keydown_and_releases_on_abort() {
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut pause_calls: Vec<(u64, Vec<String>)> = Vec::new();
+        // Initial 25 ms sleep -> right down -> 20 ms sleep -> space down (aborts before space!) -> releases right.
+        let events = [
+            PlannedEvent::Sleep { ms: 25 },
+            PlannedEvent::KeyDown { key: "right".into() },
+            PlannedEvent::Sleep { ms: 20 },
+            PlannedEvent::KeyDown { key: "space".into() },
+            PlannedEvent::Sleep { ms: 20 },
+            PlannedEvent::KeyUp { key: "space".into() },
+            PlannedEvent::KeyUp { key: "right".into() },
+        ];
+        assert!(is_timed_keys_sequence(&events));
+        let res = drive(
+            &events,
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| panic!("timed_keys must slice through pause(), never unguarded sleep()"),
+            &mut |ms, h| {
+                pause_calls.push((ms, h.names()));
+                // Abort on the pre-KeyDown check right before `space` goes down (when `right` is held and ms == 0).
+                if ms == 0 && h.names() == ["right"] {
+                    Err("bad_command: timed_keys space refused on clickable control".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            res.unwrap_err(),
+            "bad_command: timed_keys space refused on clickable control"
+        );
+        assert!(held.is_empty(), "held right key must be released on abort");
+        // Verify initial 25ms sleep sliced as 10+10+5, pre-keydown pause(0, []), 20ms sleep as 10+10, then abort pause(0, ["right"]).
+        assert_eq!(
+            pause_calls,
+            vec![
+                (10, vec![]),
+                (10, vec![]),
+                (5, vec![]),
+                (0, vec![]),
+                (10, vec!["right".into()]),
+                (10, vec!["right".into()]),
+                (0, vec!["right".into()]),
+            ]
+        );
+        // Only `right` down and its Deadman release `right` up were ever sent; `space` was never pressed.
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].len(), 1);
+        assert_eq!(sent[1].len(), 1);
+        assert!(matches!(sent[1][0], Record::Key { flags, .. } if flags & KEYEVENTF_KEYUP != 0));
     }
 }

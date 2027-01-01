@@ -247,10 +247,24 @@ class PrivateReplay(FlywheelRecorder):
         except Exception:
             self.detail("local_text", speech=speech, unavailable=True)
 
+    @staticmethod
+    def _jsonable(value: object) -> object:
+        if hasattr(value, "verb") and hasattr(value, "args") and hasattr(value, "raw"):
+            return {
+                "verb": getattr(value, "verb"),
+                "raw": getattr(value, "raw"),
+                "args": PrivateReplay._jsonable(getattr(value, "args")),
+            }
+        if isinstance(value, dict):
+            return {str(k): PrivateReplay._jsonable(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [PrivateReplay._jsonable(v) for v in value]
+        return value
+
     def parsed(self, event) -> None:
         data = {"phase": event.kind, "action_id": event.action_id, "verb": event.verb}
         if event.command:
-            data.update(raw=event.command.raw, args=event.command.args)
+            data.update(raw=event.command.raw, args=self._jsonable(event.command.args))
         if event.delta:
             data["delta"] = event.delta
         if event.reason:

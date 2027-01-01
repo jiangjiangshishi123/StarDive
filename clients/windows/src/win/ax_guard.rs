@@ -17,12 +17,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTreeWalker,
-    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsDialogPropertyId,
-    UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_ProcessIdPropertyId, UIA_SplitButtonControlTypeId, UIA_TextControlTypeId, UIA_WindowControlTypeId,
-    UIA_WindowIsModalPropertyId,
+    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TextControlTypeId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,6 +40,11 @@ enum ProbeReq {
         target: Option<TargetBinding>,
         deadline: Instant,
         reply: SyncSender<AxReadOutcome>,
+    },
+    TimedKeysFocus {
+        has_space: bool,
+        deadline: Instant,
+        reply: SyncSender<Option<&'static str>>,
     },
 }
 
@@ -95,6 +100,17 @@ impl WinRiskProbe {
                                 }
                                 let _ =
                                     reply.send(read_focused(&uia, &cache, target, display_spec.as_deref(), deadline));
+                            }
+                            ProbeReq::TimedKeysFocus {
+                                has_space,
+                                deadline,
+                                reply,
+                            } => {
+                                if Instant::now() >= deadline {
+                                    let _ = reply.send(None);
+                                    continue;
+                                }
+                                let _ = reply.send(read_timed_keys_focus_block(&uia, &cache, has_space));
                             }
                         }
                     }
@@ -162,6 +178,48 @@ impl WinRiskProbe {
         }
         rx.recv_timeout(budget).unwrap_or(AxReadOutcome::TimedOut)
     }
+
+    /// Lightweight bounded UIA focus check for foreground `timed_keys`:
+    /// blocks password fields (including browser/XAML UIA `IsPassword`),
+    /// editable text fields, and clickable controls when `has_space` is true.
+    pub fn check_timed_keys_focus(&mut self, has_space: bool) -> Option<&'static str> {
+        let Some(tx) = self.ensure_worker() else {
+            return None;
+        };
+        let (reply, rx) = mpsc::sync_channel(1);
+        let budget = Duration::from_millis(QUERY_BUDGET_MS);
+        let req = ProbeReq::TimedKeysFocus {
+            has_space,
+            deadline: Instant::now() + budget,
+            reply,
+        };
+        if tx.try_send(req).is_err() {
+            return None;
+        }
+        rx.recv_timeout(budget).ok().flatten()
+    }
+}
+
+fn read_timed_keys_focus_block(
+    uia: &IUIAutomation,
+    cache: &IUIAutomationCacheRequest,
+    has_space: bool,
+) -> Option<&'static str> {
+    let Ok(elem) = (unsafe { uia.GetFocusedElementBuildCache(cache) }) else {
+        return None;
+    };
+    if unsafe { elem.CachedIsPassword() }.is_ok_and(|b| b.as_bool()) {
+        return Some("post_permission_denied: timed_keys refused in password field");
+    }
+    let ct = unsafe { elem.CachedControlType() }.unwrap_or(UIA_ButtonControlTypeId);
+    let role = control_type_role(ct);
+    if matches!(role, "Edit" | "Document" | "ComboBox") {
+        return Some("bad_command: timed_keys refused in editable text field");
+    }
+    if has_space && matches!(role, "Button" | "CheckBox" | "RadioButton" | "Link" | "MenuItem") {
+        return Some("bad_command: timed_keys space refused on clickable control");
+    }
+    None
 }
 
 fn open() -> windows::core::Result<(IUIAutomation, IUIAutomationCacheRequest)> {
@@ -202,6 +260,10 @@ fn control_type_role(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) 
         "ComboBox"
     } else if ct == UIA_ButtonControlTypeId || ct == UIA_SplitButtonControlTypeId {
         "Button"
+    } else if ct == UIA_CheckBoxControlTypeId {
+        "CheckBox"
+    } else if ct == UIA_RadioButtonControlTypeId {
+        "RadioButton"
     } else if ct == UIA_HyperlinkControlTypeId {
         "Link"
     } else if ct == UIA_MenuItemControlTypeId {

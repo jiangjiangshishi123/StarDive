@@ -209,6 +209,33 @@ public enum EventPlanner {
             guard let i = held.keys.firstIndex(of: k) else { return [] }
             held.keys.remove(at: i)
             return [OSEvent(.keyUp, key: k, flags: held.flags)]
+        case .timedKeys(let segments):
+            let ordered = segments.enumerated().sorted { lhs, rhs in
+                if lhs.element.startMs != rhs.element.startMs { return lhs.element.startMs < rhs.element.startMs }
+                return lhs.offset < rhs.offset
+            }
+            var transitions: [(t: Int, isDown: Int, tie: Int, key: String)] = []
+            transitions.reserveCapacity(ordered.count * 2)
+            for (pressIdx, item) in ordered.enumerated() {
+                let seg = item.element
+                transitions.append((seg.startMs, 1, pressIdx, seg.key))
+                transitions.append((seg.endMs, 0, -pressIdx, seg.key))
+            }
+            transitions.sort { lhs, rhs in
+                if lhs.t != rhs.t { return lhs.t < rhs.t }
+                if lhs.isDown != rhs.isDown { return lhs.isDown < rhs.isDown }
+                return lhs.tie < rhs.tie
+            }
+            var evs: [OSEvent] = []
+            var cursor = 0
+            for item in transitions {
+                if item.t > cursor {
+                    evs.append(OSEvent(.sleep, ms: item.t - cursor))
+                    cursor = item.t
+                }
+                evs.append(OSEvent(item.isDown == 1 ? .keyDown : .keyUp, key: item.key, flags: f))
+            }
+            return evs
         case .wait(let ms):
             return [OSEvent(.sleep, ms: ms)]
         case .inspect, .say, .done, .note, .taskAdd, .taskActivate, .taskDone:

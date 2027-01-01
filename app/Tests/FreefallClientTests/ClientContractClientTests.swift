@@ -1043,4 +1043,147 @@ struct ClientContractClientTests {
         #expect(reasons[3].0 == .userInput && reasons[3].1 == .explicitStop)
         #expect(reasons[4].0 == .escape && reasons[4].1 == .escape)
     }
+
+    @MainActor @Test("CAP-INPUT-02: timed_keys capability, focus guards, Deadman release, and voice/failed_flush cleanup")
+    func timedKeysContractAndDeadman() throws {
+        // 1. Capability advertised strictly in Drive mode, never Background.
+        var driveCfg = SessionConfig()
+        driveCfg.mode = .drive
+        driveCfg.captureEnabled = false
+        driveCfg.inputTap = false
+        driveCfg.confirmations = false
+        let driveSession = ClientSession(config: driveCfg, overlay: nil, poster: RecordingPoster())
+        defer { driveSession.close() }
+        #expect(driveSession.capabilities.contains("input.timed_keys.v1"))
+
+        var bgCfg = SessionConfig()
+        bgCfg.mode = .background
+        bgCfg.captureEnabled = false
+        bgCfg.inputTap = false
+        bgCfg.confirmations = false
+        let bgSession = ClientSession(config: bgCfg, overlay: nil, poster: RecordingPoster())
+        defer { bgSession.close() }
+        #expect(!bgSession.capabilities.contains("input.timed_keys.v1"))
+
+        // 2. Executor timed_keys guards: background refused, terminal refused, editable text refused,
+        // space on clickable button refused, held keys refused, happy path records completed_at.
+        let bgExec = Executor(mode: .background, poster: RecordingPoster())
+        let parsedHold = try #require(CommandParser.parse("timed_keys right:0:400")?.command)
+        let bgOut = bgExec.execute(parsedHold, mapping: nil)
+        #expect(!bgOut.ok && bgOut.error == "mode_unavailable")
+
+        let poster = RecordingPoster()
+        let exec = Executor(mode: .drive, poster: poster)
+        let frontPID: pid_t = 4242
+        var frontBundle: String? = "com.example.game"
+        var focusedRole: String? = nil
+        exec.frontmostPID = { frontPID }
+        exec.systemFocusedPID = { frontPID }
+        exec.frontmostBundleID = { frontBundle }
+        exec.readDriveFocusedRole = { _ in focusedRole }
+
+        // Terminal refused with zero delivery.
+        frontBundle = "com.apple.Terminal"
+        let termOut = exec.execute(parsedHold, mapping: nil)
+        #expect(!termOut.ok && (termOut.error?.hasPrefix("bad_command") == true))
+        #expect(poster.log.isEmpty)
+
+        // Editable text field refused with zero delivery.
+        frontBundle = "com.example.game"
+        focusedRole = "AXTextField"
+        let textOut = exec.execute(parsedHold, mapping: nil)
+        #expect(!textOut.ok && (textOut.error?.hasPrefix("bad_command") == true))
+        #expect(poster.log.isEmpty)
+
+        // Space on clickable button refused with zero delivery; arrow keys allowed on non-editable controls.
+        focusedRole = "AXButton"
+        let parsedSpace = try #require(CommandParser.parse("timed_keys space:0:300")?.command)
+        let btnSpaceOut = exec.execute(parsedSpace, mapping: nil)
+        #expect(!btnSpaceOut.ok && (btnSpaceOut.error?.hasPrefix("bad_command") == true))
+        #expect(poster.log.isEmpty)
+
+        // Game canvas happy path: posts keyDown -> sleep -> keyUp and reports completed_at.
+        focusedRole = nil
+        let okOut = exec.execute(parsedHold, mapping: nil)
+        #expect(okOut.ok && okOut.via == "hid-events")
+        #expect(okOut.observed["completed_at"] != nil)
+        #expect(exec.held.isEmpty)
+        #expect(poster.log.map(\.0.kind) == [.keyDown, .sleep, .keyUp])
+
+        // Held key conflict refused with zero delivery.
+        _ = exec.execute(.hold(key: "shift"), mapping: nil)
+        let countBefore = poster.log.count
+        let conflictOut = exec.execute(parsedHold, mapping: nil)
+        #expect(!conflictOut.ok && (conflictOut.error?.hasPrefix("bad_command") == true))
+        #expect(poster.log.count == countBefore)
+        _ = exec.releaseAll()
+
+        // 3. Deadman focus-loss during timed_keys releases already-pressed key unconditionally.
+        final class HookPoster: EventPoster, @unchecked Sendable {
+            var log: [(OSEvent, PostTarget)] = []
+            var onPost: ((OSEvent) -> Void)?
+            func post(_ event: OSEvent, to target: PostTarget) throws {
+                log.append((event, target))
+                onPost?(event)
+            }
+        }
+        let focusPoster = HookPoster()
+        let focusExec = Executor(mode: .drive, poster: focusPoster)
+        var livePID: pid_t = 9001
+        focusExec.frontmostPID = { livePID }
+        focusExec.systemFocusedPID = { livePID }
+        focusExec.frontmostBundleID = { "com.example.game" }
+        focusExec.readDriveFocusedRole = { _ in nil }
+        focusPoster.onPost = { ev in
+            if ev.kind == .keyDown && ev.key == "right" {
+                livePID = 9999  // simulate window focus switch immediately after KeyDown
+            }
+        }
+        let lossOut = focusExec.execute(parsedHold, mapping: nil)
+        #expect(!lossOut.ok && (lossOut.error?.hasPrefix("target_changed") == true))
+        #expect(focusExec.held.isEmpty)
+        #expect(focusPoster.log.contains(where: { $0.0.kind == .keyUp && $0.0.key == "right" }))
+
+        // 3b. Same-PID window switch during timed_keys also releases already-pressed key unconditionally.
+        let winPoster = HookPoster()
+        let winExec = Executor(mode: .drive, poster: winPoster)
+        var winToken: AnyObject = "window-A" as NSString
+        winExec.frontmostPID = { 9001 }
+        winExec.systemFocusedPID = { 9001 }
+        winExec.frontmostBundleID = { "com.example.game" }
+        winExec.readDriveFocusedRole = { _ in nil }
+        winExec.readDriveFocusedWindowToken = { _ in winToken }
+        winPoster.onPost = { ev in
+            if ev.kind == .keyDown && ev.key == "right" {
+                winToken = "window-B" as NSString
+            }
+        }
+        let winLossOut = winExec.execute(parsedHold, mapping: nil)
+        #expect(!winLossOut.ok && (winLossOut.error?.hasPrefix("target_changed") == true))
+        #expect(winExec.held.isEmpty)
+        #expect(winPoster.log.contains(where: { $0.0.kind == .keyUp && $0.0.key == "right" }))
+
+        // 4. Non-seedLive (Qwen/StarDive) voice live.activity(cancel_actions: true) halts & releases held keys.
+        let voicePoster = RecordingPoster()
+        let voiceSession = ClientSession(config: driveCfg, overlay: nil, poster: voicePoster)
+        defer { voiceSession.close() }
+        _ = voiceSession.executor.execute(.hold(key: "shift"), mapping: nil)
+        #expect(!voiceSession.executor.held.isEmpty)
+        voiceSession.handle(Envelope(type: EventType.liveActivity, ts: 1.0, data: [
+            "who": "agent", "active": false, "interrupted": true, "cancel_actions": true
+        ]))
+        #expect(voiceSession.executor.held.isEmpty)
+
+        // 5. Last-command failure in a batch (queue empty) releases held keys cleanly without needing a trailing command.
+        let failPoster = RecordingPoster()
+        let failSession = ClientSession(config: driveCfg, overlay: nil, poster: failPoster)
+        defer { failSession.close() }
+        failSession.handle(Envelope(type: EventType.commands, ts: 2.0, data: [
+            "cmds": [
+                ["cmd_id": "c_hold", "line": "hold shift"],
+                ["cmd_id": "c_bad", "line": "timed_keys right:0:400"],
+            ]
+        ]))
+        #expect(failSession.executor.held.isEmpty)
+    }
 }

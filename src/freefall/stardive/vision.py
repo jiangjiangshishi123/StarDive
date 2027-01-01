@@ -1038,6 +1038,20 @@ def remap_dsl_command_from_crop_region(
     args = dict(cmd.args)
     verb = cmd.verb
 
+    if verb == "combo":
+        raw_actions = args.get("actions")
+        if isinstance(raw_actions, (list, tuple)) and raw_actions:
+            remapped = tuple(
+                remap_dsl_command_from_crop_region(
+                    sub, crop_region, src_width=src_width, src_height=src_height
+                )
+                for sub in raw_actions
+            )
+            args["actions"] = remapped
+            raw = "combo\n" + "\n".join(sub.raw for sub in remapped) + "\nend"
+            return replace(cmd, args=args, raw=raw)
+        return cmd
+
     if verb in ("click", "double_click", "right_click", "move", "scroll", "draw_label", "callout"):
         if "x" in args and "y" in args:
             gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)

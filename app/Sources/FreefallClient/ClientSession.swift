@@ -527,6 +527,7 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
         if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
+        if executor.mode == .drive { c.append("input.timed_keys.v1") }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if config.allowsAppQuit && config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { c.append("app.quit") }
@@ -2323,6 +2324,14 @@ public final class ClientSession {
                             frameTs: nil, capturedTs: nil, epoch: ep, recordEpoch: true
                         )
                     }
+                    // Also halt in-flight desktop actions (e.g., active timed_keys hold)
+                    // for non-seedLive (Qwen/StarDive) sessions so keys release immediately.
+                    if !seedLive && (inFlight != nil || !queue.isEmpty || !executor.held.isEmpty) {
+                        halt(nack: nil)
+                        if a.cancel_actions == true {
+                            overlay?.model.answerConfirm(false)
+                        }
+                    }
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -3120,6 +3129,7 @@ public final class ClientSession {
             switch command {
             case .press(let keys): return LocalAXGuard.matchRiskKeyChord(keys: keys, held: held)
             case .hold(let key): return LocalAXGuard.matchRiskKeyChord(keys: [key], held: held)
+            case .timedKeys(let segs): return LocalAXGuard.matchRiskKeyChord(keys: segs.map(\.key), held: held)
             default: return nil
             }
         }()
@@ -3129,6 +3139,7 @@ public final class ClientSession {
             switch command {
             case .press(let keys): return LocalAXGuard.matchSendKeyChord(keys: keys, held: held)
             case .hold(let key): return LocalAXGuard.matchSendKeyChord(keys: [key], held: held)
+            case .timedKeys(let segs): return LocalAXGuard.matchSendKeyChord(keys: segs.map(\.key), held: held)
             default: return nil
             }
         }()
@@ -3718,7 +3729,7 @@ public final class ClientSession {
                 dragPath: path,
                 expiresAt: safetyExpiry
             ))
-        case .type, .press, .hold, .scroll, .open, .pressElement, .typeElement, .focusElement:
+        case .type, .press, .hold, .timedKeys, .scroll, .open, .pressElement, .typeElement, .focusElement:
             model.setMainCursorAura(.init(
                 state: .acting,
                 label: tr("操作中", "Acting"),
@@ -3882,12 +3893,19 @@ public final class ClientSession {
         inFlight = nil
         // A failed close invalidates every queued action that assumes the
         // next window is now active, including a second close.
-        if !out.ok, !queue.isEmpty, needsDirectReview(cmd) || out.error == "effect_unknown"
-            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil {
+        let shouldFlushFailed = !out.ok && (needsDirectReview(cmd) || out.error == "effect_unknown"
+            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil)
+        if shouldFlushFailed, !queue.isEmpty {
             let skipped = queue
             queue.removeAll()
             let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
             send(EventType.commandResults, CommandResults(results: skipped.map { commandResult($0, stale) }))
+        }
+        // Release held modifiers/keys on ANY failed non-confirm command (including when queue is empty),
+        // without clearing pending Gate 4 confirm_token.
+        if !out.ok && out.error != "local_ax_guard_confirm" && !executor.held.isEmpty {
+            let exec = executor
+            work.async { _ = exec.releaseAll() }
         }
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())

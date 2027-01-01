@@ -189,7 +189,10 @@ def test_on_demand_prompt_slimming_and_held_key_auto_release():
             dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
             step.acknowledged_at = 1.0
 
-        s.dispatch = fake_dispatch  # type: ignore[method-assign]
+        async def fake_live_act(lines, *, step=None):
+            dispatched.extend(lines)
+
+        s.live_act = fake_live_act  # type: ignore[method-assign]
         s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
 
         agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
@@ -238,3 +241,313 @@ def test_two_point_drag_steps_scale_with_distance():
     long_evs = plan_events(parse_line("drag 0 0 999 999", width=1000, height=1000), m, HeldState())
     assert sum(1 for e in long_evs if e.kind == "mouse_drag") == 32
     assert any(e.kind == "sleep" and e.ms == 8 for e in long_evs)
+
+
+def test_dsl_combo_and_timed_keys_strict_parsing():
+    from freefall.live.qwen_direct import dsl_to_stardive_line
+    from freefall.stardive.dsl import DSLStreamParser, parse_dsl_line, parse_dsl_text
+    from freefall.stardive.vision import remap_dsl_command_from_crop_region
+
+    # Timed single key & simultaneous multi-key
+    c1 = parse_dsl_line("hold_key right 600")
+    assert c1 is not None and c1.verb == "timed_keys"
+    assert c1.args["segments"] == (("right", 0, 600),)
+    assert dsl_to_stardive_line(c1, 1000, 1000) == "timed_keys right:0:600"
+
+    c2 = parse_dsl_line("hold_key right+d 400")
+    assert c2 is not None and c2.verb == "timed_keys"
+    assert c2.args["segments"] == (("right", 0, 400), ("d", 0, 400))
+    assert dsl_to_stardive_line(c2, 1000, 1000) == "timed_keys right:0:400 d:0:400"
+
+    # Disallowed keys or out-of-range durations rejected
+    assert parse_dsl_line("hold_key cmd 300") is None
+    assert parse_dsl_line("hold_key return 300") is None
+    assert parse_dsl_line("hold_key right 10") is None
+    assert parse_dsl_line("hold_key right 3500") is None
+
+    # Closed `combo keys ... end` timeline (Fireboy/Watergirl staggered run+jump)
+    timeline = """\
+combo keys
+hold_key right
+wait 200
+hold_key up
+wait 150
+release_key up
+wait 300
+release_key right
+end
+"""
+    cmds = parse_dsl_text(timeline)
+    assert len(cmds) == 1 and cmds[0].verb == "timed_keys"
+    assert cmds[0].args["segments"] == (("right", 0, 650), ("up", 200, 150))
+    assert cmds[0].args["total_ms"] == 650
+
+    # Unclosed key in `combo keys` -> whole-block rejection (zero ready events)
+    parser = DSLStreamParser()
+    evs = parser.feed("combo keys\nhold_key right\nwait 200\nend\n") + parser.finish()
+    assert not [e for e in evs if e.kind == "ready"]
+    assert any(e.kind == "cancelled" and e.verb == "combo" and e.reason == "unclosed_timed_key" for e in evs)
+
+    # Valid multi-card + play combo batch (4 clicks + 1 play click = 5 clicks <= 6)
+    combo_text = """\
+combo
+click 300 800
+wait 50
+click 360 800
+click 420 800
+click 500 680
+end
+"""
+    parsed_combo = parse_dsl_text(combo_text)
+    assert len(parsed_combo) == 1 and parsed_combo[0].verb == "combo"
+    assert [a.verb for a in parsed_combo[0].args["actions"]] == ["click", "wait", "click", "click", "click"]
+
+    # Crop remapping recursively maps every child click inside a combo
+    remapped = remap_dsl_command_from_crop_region(parsed_combo[0], (200.0, 500.0, 600.0, 500.0), 1000, 1000)
+    assert remapped.verb == "combo"
+    first_click = remapped.args["actions"][0]
+    assert first_click.args["x"] == 380 and first_click.args["y"] == 900
+
+    # Strict whole-batch rejection cases: truncated, nested, disallowed verb (`done`/`open`/`scroll`), >6 clicks, >250ms wait
+    for bad_text, expected_reason in [
+        ("combo\nclick 300 800\nclick 360 800\n", "truncated_combo"),
+        ("combo\ncombo\nclick 300 800\nend\nend\n", "nested_combo"),
+        ("combo\nclick 300 800\ndone ok\nend\n", "disallowed_combo_verb"),
+        ("combo\nclick 300 800\nopen Safari\nend\n", "disallowed_combo_verb"),
+        ("combo\nclick 300 800\nwait 300\nend\n", "combo_wait_exceeded"),
+        (
+            "combo\n" + "\n".join(f"click {100 + i * 50} 800" for i in range(7)) + "\nend\n",
+            "combo_clicks_exceeded",
+        ),
+        ("combo\nhold_key shift\nclick 300 800\nend\n", "unclosed_combo_modifier"),
+        ("combo\nclick 20 20\nkey bogus\nend\n", "invalid_combo_key"),
+        ("combo\nhold_key control\nkey return\nrelease_key control\nend\n", "combo_held_modifier_with_key"),
+        ("combo\nclick 20 20\ntype " + ("a" * 2001) + "\nend\n", "combo_type_too_long"),
+    ]:
+        p = DSLStreamParser()
+        out = p.feed(bad_text) + p.finish()
+        assert not [e for e in out if e.kind == "ready"], f"unexpected ready for {expected_reason}"
+        assert any(e.kind == "cancelled" and e.verb == "combo" and e.reason == expected_reason for e in out), (
+            f"expected {expected_reason}, got {out}"
+        )
+
+    # Wire parser rejects comma-separated timed_keys tokens identically across Python/Swift/Rust.
+    from freefall.commands import Rejected, parse_line as parse_wire_line
+    from freefall.stardive.private_replay import PrivateReplay
+    import json
+
+    assert isinstance(parse_wire_line("timed_keys right:0:400,d:0:400"), Rejected)
+    serialized = PrivateReplay._jsonable(parsed_combo[0].args)
+    dumped = json.dumps(serialized)
+    assert '"click"' in dumped and '"wait"' in dumped
+
+
+def test_qwen_combo_batch_runner_ledger_and_timed_keys_capability():
+    import asyncio
+    from types import SimpleNamespace
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import BatchLedger, QwenDirectLiveAgent, _combo_pointer_bbox
+    from freefall.server.session import Session
+    from freefall.stardive.action_barrier import PostActionBarrier
+    from freefall.stardive.dsl import parse_dsl_text
+    from freefall.types import Frame
+
+    class _NoopWS:
+        async def send(self, text: str) -> None:
+            return None
+
+    class _NoopAdapter:
+        async def connect(self, *a, **kw):
+            pass
+
+        async def close(self):
+            pass
+
+    async def run():
+        s = Session(Config(stt="none"), _NoopWS())
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities = ("input.timed_keys.v1",)
+        frame = Frame(seq=10, jpeg=b"\xff\xd8\xff\xd9", width=1000, height=1000, t=1.0, meta={})
+        s.ring.newest = lambda: frame  # type: ignore[method-assign]
+
+        sent_lines: list[str] = []
+
+        async def ok_live_act(lines, *, step=None):
+            sent_lines.extend(lines)
+            if step is not None:
+                step.sent = True
+                step.acknowledged_at = s.clock.now()
+                step.client_at = 2.5
+
+        s.live_act = ok_live_act  # type: ignore[method-assign]
+        agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
+        agent.heartbeat_s = 0.02
+        try:
+            # 1. Prompt includes combo & timed_keys when capability present; hides timed_keys when absent.
+            p_on = agent._effective_base_prompt(user_hint="斗地主")
+            assert "combo ... end" in p_on
+            assert "hold_key KEY MS" in p_on
+            s.capabilities = ()
+            p_off = agent._effective_base_prompt(user_hint="斗地主")
+            assert "combo ... end" in p_off
+            assert "hold_key KEY MS" not in p_off
+
+            # 2. Old client without input.timed_keys.v1 refuses timed_keys with zero delivery.
+            tk_cmd = parse_dsl_text("hold_key right 600")[0]
+            rcpt, ctrl = await agent._dispatch_dsl(tk_cmd, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt == "timed_keys_unsupported" and ctrl == "observe"
+            assert sent_lines == []
+
+            # 3. Capable client dispatches timed_keys cleanly and records barrier.
+            s.capabilities = ("input.timed_keys.v1",)
+            barrier = PostActionBarrier()
+            rcpt, ctrl = await agent._dispatch_dsl(tk_cmd, frame, frame.t, barrier=barrier)
+            assert sent_lines == ["timed_keys right:0:600"]
+            assert barrier.anchor is not None and barrier.anchor.client_at == 2.5
+
+            # 4. 4-click combo executes sequentially in one batch with single post-batch observe.
+            sent_lines.clear()
+            combo_cmd = parse_dsl_text("combo\nclick 200 800\nclick 300 800\nclick 400 800\nclick 500 650\nend\n")[0]
+            assert _combo_pointer_bbox(combo_cmd.args["actions"]) == (200, 650, 500, 800)
+            rcpt, ctrl = await agent._dispatch_dsl(combo_cmd, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt == "combo_dispatched(4/4)" and ctrl == "observe"
+            assert sent_lines == ["click 200 800", "click 300 800", "click 400 800", "click 500 650"]
+
+            # 5. Partial abort on step 3 stops immediately, skips step 4, and reports do_not_repeat facts.
+            sent_lines.clear()
+
+            async def fail_on_third(lines, *, step=None):
+                sent_lines.extend(lines)
+                if step is not None:
+                    if len(sent_lines) < 3:
+                        step.sent = True
+                        step.acknowledged_at = s.clock.now()
+                        step.client_at = 3.0
+                    else:
+                        step.sent = False
+                        step.not_executed = True
+                        step.error = "stale_target"
+
+            s.live_act = fail_on_third  # type: ignore[method-assign]
+            rcpt, ctrl = await agent._dispatch_dsl(combo_cmd, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt.startswith("combo_aborted(2/4:") and ctrl == "observe"
+            assert len(sent_lines) == 3  # step 4 was never sent
+            assert "do_not_repeat=click(200,800),click(300,800)" in agent._last_batch_hint
+            assert "skipped=1" in agent._last_batch_hint
+
+            # 6. Ambiguous/partial delivery (not_executed=False) halts combo with control="failed" and do_not_repeat.
+            sent_lines.clear()
+
+            async def partial_on_second(lines, *, step=None):
+                sent_lines.extend(lines)
+                if step is not None:
+                    if len(sent_lines) == 1:
+                        step.sent = True
+                        step.acknowledged_at = s.clock.now()
+                        step.client_at = 4.0
+                    else:
+                        step.sent = False
+                        step.not_executed = False
+                        step.error = "target_changed"
+
+            s.live_act = partial_on_second  # type: ignore[method-assign]
+            rcpt, ctrl = await agent._dispatch_dsl(combo_cmd, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt.startswith("combo_aborted_unknown(1/4:") and ctrl == "failed"
+            assert "do_not_repeat=click(200,800),click(300,800)" in agent._last_batch_hint
+
+            # 7. Type-step verified receipt (`field_value_verified`) counts as dispatched inside combo.
+            sent_lines.clear()
+
+            async def verified_type_act(lines, *, step=None):
+                sent_lines.extend(lines)
+                if step is not None:
+                    step.sent = True
+                    step.acknowledged_at = s.clock.now()
+                    step.client_at = 5.0
+                    step.observed = {"via": "ax-value", "verified": "true", "text_target": "Search"}
+
+            s.live_act = verified_type_act  # type: ignore[method-assign]
+            type_combo = parse_dsl_text("combo\nclick 200 200\ntype hello\nend\n")[0]
+            rcpt, ctrl = await agent._dispatch_dsl(type_combo, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt == "combo_dispatched(2/2)" and ctrl == "observe"
+            assert sent_lines == ["click 200 200", 'type "hello"']
+
+            # 8. Brain.loop focus_key/sends_keys & Executor INPUT_VERBS support timed_keys.
+            from freefall.act.executor import Executor
+            from freefall.commands import parse_line as parse_wire_line
+
+            posted_evs = []
+
+            class _FakeBackend:
+                def post(self, ev):
+                    posted_evs.append(ev)
+
+            tk_wire = parse_wire_line("timed_keys space:0:30")
+            assert tk_wire is not None
+            ex = Executor(_FakeBackend(), s.clock, live=False)
+            ex_res = await ex.execute(tk_wire, frame)
+            assert ex_res.error is None
+            assert [e.kind for e in posted_evs] == ["key_down", "key_up"]
+
+            # Live CLI Executor refuses timed_keys (needs desktop client Deadman), and offline Executor refuses when keys held.
+            ex_live = Executor(_FakeBackend(), s.clock, live=True)
+            ex_live_res = await ex_live.execute(tk_wire, frame)
+            assert ex_live_res.error is not None and "app client" in ex_live_res.error
+            ex.held.keys.append("shift")
+            ex_held_res = await ex.execute(tk_wire, frame)
+            assert ex_held_res.error is not None and "held" in ex_held_res.error
+            ex.held.keys.clear()
+
+            # 9. Joint ROI coordinate echo catches ANY originating combo point (not just bbox midpoint).
+            from freefall.live.qwen_direct import _combo_pointer_points, _is_roi_fullscreen_coord_echo
+
+            orig_combo = parse_dsl_text("combo\nclick 200 800\nclick 500 650\nend\n")[0]
+            orig_pts = _combo_pointer_points(orig_combo.args["actions"])
+            assert orig_pts == ((200, 800), (500, 650))
+            assert _is_roi_fullscreen_coord_echo(
+                orig_combo,
+                (350, 725),
+                (150.0, 600.0, 400.0, 250.0),
+                origin_globals=orig_pts,
+            )
+
+            # 10. Combo typing safeguards block AI meta-reply inside combo before typing anything.
+            sent_lines.clear()
+            s.live_act = ok_live_act  # type: ignore[method-assign]
+            meta_combo = parse_dsl_text("combo\nclick 200 200\ntype 抱歉，我刚才点错了，已为你完成操作\nend\n")[0]
+            rcpt, ctrl = await agent._dispatch_dsl(meta_combo, frame, frame.t, barrier=PostActionBarrier())
+            assert "ai_meta_text_in_type" in rcpt and ctrl == "observe"
+            assert sent_lines == ["click 200 200"]  # type step was blocked
+
+            # 11. Gate 4 confirm_handoff inside a modifier combo releases held modifier and returns confirm_handoff (halts turn).
+            sent_lines.clear()
+
+            async def confirm_on_click(lines, *, step=None):
+                sent_lines.extend(lines)
+                if step is not None:
+                    if lines and lines[0].startswith("hold "):
+                        step.sent = True
+                        step.acknowledged_at = s.clock.now()
+                    elif lines and lines[0].startswith("click "):
+                        step.sent = False
+                        step.not_executed = True
+                        step.error = "local_ax_guard_confirm"
+                        step.confirm_pending = ("cfm_1234", "Delete")
+                        step.observed = {"via": "none", "posted": "0", "confirm_token": "cfm_1234", "confirm_summary": "Delete"}
+                    else:
+                        step.sent = True
+                        step.acknowledged_at = s.clock.now()
+
+            s.live_act = confirm_on_click  # type: ignore[method-assign]
+            mod_confirm_combo = parse_dsl_text("combo\nhold_key shift\nclick 300 300\nrelease_key shift\nend\n")[0]
+            rcpt, ctrl = await agent._dispatch_dsl(mod_confirm_combo, frame, frame.t, barrier=PostActionBarrier())
+            assert rcpt == "local_ax_guard_confirm" and ctrl == "confirm_handoff"
+            assert not agent._held_keys
+            assert agent._pending_confirm is not None and agent._pending_confirm.token == "cfm_1234"
+            assert "release all" in sent_lines
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

@@ -683,7 +683,7 @@ fn is_win32_password_edit_style(style: u32, class_name: &str) -> bool {
 /// Fast in-kernel Win32 fallback guard when UIA reports no focused element: never treat
 /// an absent UIA focused node as non-password if the native Win32 focus HWND is an
 /// `ES_PASSWORD` Edit/RichEdit control.
-unsafe fn foreground_win32_focus_is_password(front: HWND) -> bool {
+pub(super) unsafe fn foreground_win32_focus_is_password(front: HWND) -> bool {
     if front.is_invalid() {
         return false;
     }

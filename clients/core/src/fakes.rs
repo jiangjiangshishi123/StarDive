@@ -114,6 +114,9 @@ pub struct FakeInput {
 }
 
 impl Input for FakeInput {
+    fn supports_timed_keys(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "fake"
     }

@@ -1761,11 +1761,12 @@ def test_qwen_direct_release_held_keys_preserves_pending_confirm_token():
         s.capture_mode = "screen"
         dispatched: list[str] = []
 
-        async def fake_dispatch(cmd, step):
-            dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
-            step.acknowledged_at = 1.0
+        async def fake_live_act(lines, *, step=None):
+            dispatched.extend(lines)
+            if step is not None:
+                step.acknowledged_at = 1.0
 
-        s.dispatch = fake_dispatch  # type: ignore[method-assign]
+        s.live_act = fake_live_act  # type: ignore[method-assign]
         s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
 
         agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")

@@ -175,6 +175,45 @@
       "utf16_chunk_only": true,
       "type_text": "1234567890123456789\r\n😀A",
       "expect_type_chunks": ["1234567890123456789", "\r\n😀A"]
+    },
+    {
+      "id": "PLAN-14/timed-keys-single-hold-600ms",
+      "rule": "R-PLAN-13",
+      "mode": "drive",
+      "lines": ["timed_keys right:0:600"],
+      "expect_events": [
+        { "kind": "key_down", "key": "right" },
+        { "kind": "sleep", "ms": 600 },
+        { "kind": "key_up", "key": "right" }
+      ]
+    },
+    {
+      "id": "PLAN-15/timed-keys-simultaneous-two-keys-reverse-release",
+      "rule": "R-PLAN-13",
+      "mode": "drive",
+      "lines": ["timed_keys right:0:400 up:0:400"],
+      "expect_events": [
+        { "kind": "key_down", "key": "right" },
+        { "kind": "key_down", "key": "up" },
+        { "kind": "sleep", "ms": 400 },
+        { "kind": "key_up", "key": "up" },
+        { "kind": "key_up", "key": "right" }
+      ]
+    },
+    {
+      "id": "PLAN-16/timed-keys-overlapping-run-and-jump",
+      "rule": "R-PLAN-13",
+      "mode": "drive",
+      "lines": ["timed_keys right:0:650 up:200:150"],
+      "expect_events": [
+        { "kind": "key_down", "key": "right" },
+        { "kind": "sleep", "ms": 200 },
+        { "kind": "key_down", "key": "up" },
+        { "kind": "sleep", "ms": 150 },
+        { "kind": "key_up", "key": "up" },
+        { "kind": "sleep", "ms": 300 },
+        { "kind": "key_up", "key": "right" }
+      ]
     }
   ]
 }

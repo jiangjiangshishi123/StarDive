@@ -103,6 +103,9 @@ from freefall.stardive.context import (
     wrap_vfs_untrusted_block,
 )
 from freefall.stardive.dsl import (
+    COMBO_MAX_ACTIONS,
+    COMBO_MAX_CLICKS,
+    COMBO_MAX_WAIT_MS,
     OVERLAY_VERBS,
     ActionCommand,
     DSLStreamParser,
@@ -334,6 +337,11 @@ _ROI_PRE_CLICK_CONFIRM_HINT = (
     "严禁跳过 click 直接 type 或 done；看不清可 inspect X Y W H 或 inspect X Y；"
     "不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
+_ROI_COMBO_CONFIRM_HINT = (
+    "[局部高清聚焦视图：上一步整屏连招尚未执行，已将连招涉及的全部目标区域一并高清放大。"
+    "请按本图 0-1000 局部坐标重新输出完整 combo ... end 一次执行（也可先只选目标再看下一帧）；"
+    "若有目标落在框外，输出不带坐标的 inspect 返回整屏高清视图。]"
+)
 _ROI_STAY_HINT = (
     "[局部高清聚焦视图（继续驻留）：按本图 0-1000 局部坐标继续操作或核对结果；"
     "细节不清可 inspect X Y W H 或 inspect X Y；需看整屏或切到框外目标时输出不带坐标的 inspect 返回上一层。]"
@@ -419,10 +427,21 @@ def _is_roi_fullscreen_coord_echo(
     cmd: ActionCommand,
     origin_global: tuple[int, int] | None,
     crop_region: tuple[float, float, float, float] | None,
+    origin_globals: Sequence[tuple[int, int]] | None = None,
 ) -> bool:
     """Detect when a model copies (or nearly echoes) its preceding full-screen click/draw coords into an offset ROI."""
-    if origin_global is None or crop_region is None:
+    origins: tuple[tuple[int, int], ...] = (
+        tuple(origin_globals)
+        if origin_globals
+        else ((origin_global,) if origin_global is not None else ())
+    )
+    if not origins or crop_region is None:
         return False
+    if cmd.verb == "combo":
+        return any(
+            _is_roi_fullscreen_coord_echo(sub, origin_global, crop_region, origin_globals=origins)
+            for sub in (cmd.args.get("actions") or ())
+        )
     if cmd.verb not in _ROI_ECHO_CHECK_VERBS:
         return False
     if "x" not in cmd.args or "y" not in cmd.args:
@@ -431,28 +450,44 @@ def _is_roi_fullscreen_coord_echo(
     if cw <= 0 or ch <= 0:
         return False
     rx, ry = int(cmd.args["x"]), int(cmd.args["y"])
-    gx, gy = origin_global
-    global_dist = math.hypot(rx - gx, ry - gy)
-    if global_dist > 12.0:
-        return False
-    # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
-    local_x = (gx - cx) / cw * 1000.0
-    local_y = (gy - cy) / ch * 1000.0
-    local_dist = math.hypot(rx - local_x, ry - local_y)
-    # Exact echo (<=2 grid units) uses the original 60-unit separation floor; near-echo (<=12)
-    # requires a stronger >=80-unit separation from the projected local target to avoid false positives.
-    if abs(rx - gx) <= 2 and abs(ry - gy) <= 2:
-        return local_dist >= 60.0
-    return local_dist >= 80.0
+    for gx, gy in origins:
+        global_dist = math.hypot(rx - gx, ry - gy)
+        if global_dist > 12.0:
+            continue
+        # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
+        local_x = (gx - cx) / cw * 1000.0
+        local_y = (gy - cy) / ch * 1000.0
+        local_dist = math.hypot(rx - local_x, ry - local_y)
+        # Exact echo (<=2 grid units) uses the original 60-unit separation floor; near-echo (<=12)
+        # requires a stronger >=80-unit separation from the projected local target to avoid false positives.
+        if abs(rx - gx) <= 2 and abs(ry - gy) <= 2:
+            if local_dist >= 60.0:
+                return True
+        elif local_dist >= 80.0:
+            return True
+    return False
 
 
 _MAX_STICKY_ROI_STEPS = 24
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
 _STICKY_ROI_VERBS = frozenset(
-    {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "type",
+        "key",
+        "hold_key",
+        "release_key",
+        "timed_keys",
+        "combo",
+        "wait",
+        "scroll",
+        "drag",
+    }
 )
-_MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "drag"})
+_MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "timed_keys", "combo", "drag"})
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
     "->target_not_frontmost",
@@ -593,6 +628,144 @@ class _PendingConfirm:
     crop_region: tuple[float, float, float, float] | None = None
     crop_box: tuple[int, int, int, int] | None = None
     crop_src_dim: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class BatchStepFact:
+    """Single step fact inside a bounded `combo ... end` execution ledger."""
+
+    index: int
+    verb: str
+    summary: str
+    status: str  # dispatched | not_executed | unknown | skipped
+    reason: str = ""
+
+
+class BatchLedger:
+    """Records exact per-step outcomes of a `combo ... end` batch so partial failures never replay executed steps."""
+
+    def __init__(self, actions: Sequence[ActionCommand]) -> None:
+        self.total = len(actions)
+        self.facts: list[BatchStepFact] = []
+        self._summaries = [self._summarize(a) for a in actions]
+
+    @staticmethod
+    def _summarize(cmd: ActionCommand) -> str:
+        v = cmd.verb
+        if v in ("click", "double_click", "right_click", "move") and "x" in cmd.args and "y" in cmd.args:
+            return f"{v}({cmd.args['x']},{cmd.args['y']})"
+        if v == "drag" and all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+            return f"drag({cmd.args['x1']},{cmd.args['y1']}->{cmd.args['x2']},{cmd.args['y2']})"
+        if v == "key":
+            return f"key({cmd.args.get('combo', '')})"
+        if v == "timed_keys":
+            segs = cmd.args.get("segments") or ()
+            return "timed_keys(" + ",".join(f"{s[0]}:{s[1]}:{s[2]}" for s in segs) + ")"
+        if v == "type":
+            return f"type({len(str(cmd.args.get('text', '')))}chars)"
+        if v == "wait":
+            return f"wait({cmd.args.get('ms', 0)}ms)"
+        if v in ("hold_key", "release_key"):
+            return f"{v}({cmd.args.get('key', '')})"
+        return v
+
+    def record(self, index: int, cmd: ActionCommand, status: str, reason: str = "") -> None:
+        self.facts.append(BatchStepFact(index=index, verb=cmd.verb, summary=self._summaries[index], status=status, reason=reason))
+
+    def mark_remaining_skipped(self, start_index: int, actions: Sequence[ActionCommand], reason: str = "prior_step_aborted") -> None:
+        for j in range(start_index, len(actions)):
+            self.record(j, actions[j], "skipped", reason)
+
+    @property
+    def dispatched_count(self) -> int:
+        return sum(1 for f in self.facts if f.status == "dispatched")
+
+    def format_hint(self) -> str:
+        dispatched = [f.summary for f in self.facts if f.status == "dispatched"]
+        unknown = [f"{f.summary}:{f.reason or 'unknown'}" for f in self.facts if f.status == "unknown"]
+        failed = [f"{f.summary}:{f.reason or 'failed'}" for f in self.facts if f.status == "not_executed"]
+        skipped = sum(1 for f in self.facts if f.status == "skipped")
+        parts = [f"batch={len(dispatched)}/{self.total}"]
+        if dispatched:
+            parts.append("dispatched=" + ",".join(dispatched))
+        if failed:
+            parts.append("not_executed=" + ",".join(failed))
+        if unknown:
+            parts.append("unknown=" + ",".join(unknown))
+        if skipped:
+            parts.append(f"skipped={skipped}")
+        do_not_repeat = [f.summary for f in self.facts if f.status in ("dispatched", "unknown") and f.verb != "wait"]
+        if do_not_repeat:
+            parts.append("do_not_repeat=" + ",".join(do_not_repeat))
+        suffix = (
+            "；请对照最新画面继续处理未执行步骤，严禁重复点击或重发已派发/结果未知的动作。"
+            if do_not_repeat
+            else "；本批动作均未执行，请结合最新画面重新规划。"
+        )
+        return "[" + " ".join(parts) + suffix + "]"
+
+
+def _combo_pointer_points(actions: Sequence[ActionCommand]) -> tuple[tuple[int, int], ...]:
+    """Return every normalized 0-1000 pointer coordinate referenced by a combo batch."""
+    pts_out: list[tuple[int, int]] = []
+    for cmd in actions:
+        if cmd.verb in ("click", "double_click", "right_click", "move") and "x" in cmd.args and "y" in cmd.args:
+            pts_out.append((int(cmd.args["x"]), int(cmd.args["y"])))
+        elif cmd.verb == "drag":
+            pts = cmd.args.get("points")
+            if isinstance(pts, list) and pts:
+                for p in pts:
+                    pts_out.append((int(p[0]), int(p[1])))
+            elif all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+                pts_out.append((int(cmd.args["x1"]), int(cmd.args["y1"])))
+                pts_out.append((int(cmd.args["x2"]), int(cmd.args["y2"])))
+    return tuple(pts_out)
+
+
+def _cmd_type_texts(cmd: ActionCommand) -> tuple[str, ...]:
+    """Return every `type` text payload inside a standalone `type` or `combo` command."""
+    if cmd.verb == "type":
+        return (str(cmd.args.get("text", "")),)
+    if cmd.verb == "combo":
+        return tuple(str(a.args.get("text", "")) for a in (cmd.args.get("actions") or ()) if a.verb == "type")
+    return ()
+
+
+def _cmd_type_texts_before_pointer(cmd: ActionCommand) -> tuple[str, ...]:
+    """Return `type` payloads that execute before any pointer click that could move focus."""
+    if cmd.verb == "type":
+        return (str(cmd.args.get("text", "")),)
+    if cmd.verb == "combo":
+        out: list[str] = []
+        for a in cmd.args.get("actions") or ():
+            if a.verb in ("click", "double_click", "right_click"):
+                break
+            if a.verb == "type":
+                out.append(str(a.args.get("text", "")))
+        return tuple(out)
+    return ()
+
+
+def _combo_pointer_bbox(actions: Sequence[ActionCommand]) -> tuple[int, int, int, int] | None:
+    """Compute the normalized 0-1000 bounding box covering all pointer coordinates in a combo batch."""
+    xs: list[int] = []
+    ys: list[int] = []
+    for cmd in actions:
+        if cmd.verb in ("click", "double_click", "right_click", "move") and "x" in cmd.args and "y" in cmd.args:
+            xs.append(int(cmd.args["x"]))
+            ys.append(int(cmd.args["y"]))
+        elif cmd.verb == "drag":
+            pts = cmd.args.get("points")
+            if isinstance(pts, list) and pts:
+                for p in pts:
+                    xs.append(int(p[0]))
+                    ys.append(int(p[1]))
+            elif all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+                xs.extend((int(cmd.args["x1"]), int(cmd.args["x2"])))
+                ys.extend((int(cmd.args["y1"]), int(cmd.args["y2"])))
+    if not xs or not ys:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _replay_norm_key(cmd: ActionCommand) -> str | None:
@@ -920,6 +1093,17 @@ def dsl_to_stardive_line(
         if not norm or norm not in MODIFIERS:
             return None
         return ("hold " if v == "hold_key" else "release ") + norm
+    if v == "timed_keys":
+        segments = cmd.args.get("segments")
+        if not isinstance(segments, (list, tuple)) or not segments:
+            return None
+        parts: list[str] = []
+        for seg in segments:
+            if not isinstance(seg, (list, tuple)) or len(seg) != 3:
+                return None
+            k, start_ms, dur_ms = seg
+            parts.append(f"{k}:{int(start_ms)}:{int(dur_ms)}")
+        return "timed_keys " + " ".join(parts)
     if v == "copy":
         if width < 8 or height < 8:
             return None
@@ -1873,6 +2057,7 @@ class QwenDirectLiveAgent:
         self.context._dialogue_enabled = not self._memory_suspended
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
+        self._last_batch_hint: str = ""
         self._last_agent_os_seq: int = 0
         self._last_ingested_agent_os_turn: tuple[int, str] | None = None
         self._dispatch_pending_count: int = 0
@@ -2417,8 +2602,22 @@ class QwenDirectLiveAgent:
             "请先点击主题栏或下方正文空白区（若按一次 key tab 未切换焦点切勿连续盲按，直接用鼠标点击目标区域），"
             "若目标区不在当前局部裁剪框内立即输出不带坐标的 inspect 返回整屏；"
             "输入主题或正文前核对目标栏当前已有文字，严禁在已有内容后重复 type 同一句导致文字叠加。\n"
+            f"{next_rule + 4}. 确定性连招批处理（combo ... end）：当连续多个动作的目标坐标都在当前画面清晰可见且无需中途等新页面时，"
+            f"可用 combo 与 end 包裹一批确定性动作一次连续执行（每批最多 {COMBO_MAX_ACTIONS} 条动作、最多 {COMBO_MAX_CLICKS} 次点击、"
+            f"批内 wait 不超过 {COMBO_MAX_WAIT_MS}ms，禁止在批内混入 done / open / inspect / ask / scroll 或高危支付删除确认）。"
+            "例如棋牌/斗地主若多张目标手牌和「出牌」按钮都在当前画面清晰可见，允许在同一个 combo ... end 内一次点选多张牌并点击「出牌」；"
+            "若牌面遮挡或坐标不稳，则先连选牌再看下一帧出牌。\n"
         )
-        next_rule += 4
+        next_rule += 5
+        if self.s.mode == "drive" and "input.timed_keys.v1" in getattr(self.s, "capabilities", ()):
+            prompt += (
+                f"{next_rule}. 游戏与实时画布定时长按键盘（仅前台 drive 模式、严禁在终端或文本输入框使用）：\n"
+                "  - 单键定时长按/短点按：hold_key KEY MS（例如 hold_key right 600 持续右移、hold_key up 40 保证 60FPS 游戏起跳）\n"
+                "  - 双键/多键同时长按：hold_key K1+K2 MS（例如森林冰火人双角色同时跑 hold_key right+d 600，或边跑边跳 hold_key right+up 400）\n"
+                "  - 错峰组合键时间线：combo keys ... end（批内用 hold_key KEY / wait MS / release_key KEY 编排，所有按下的键必须在 end 前配对 release_key）\n"
+                "  - 允许键仅限：left / right / up / down / w / a / s / d / space / j / k / l / z / x / c；单键 20–3000ms，总时长 <= 5000ms，同时最多 4 键。\n"
+            )
+            next_rule += 1
         if self._needs_canvas_draw_prompt(user_hint):
             prompt += (
                 f"{next_rule}. 画布/白板绘图（如无边记/画图/白板里画人物、动物、图形）："
@@ -3123,22 +3322,17 @@ class QwenDirectLiveAgent:
         if self._pending_confirm is not None:
             # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
             # awaiting user verbal approval so client confirmation state is never wiped.
-            parsed = parse_line("release all", width=frame.width, height=frame.height)
-            if isinstance(parsed, Command):
-                with suppress(Exception):
-                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
-                    async with asyncio.timeout(1.5):
-                        await self.s.dispatch(parsed, step)
-            return
-
-        for k in keys:
-            parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
-            if not isinstance(parsed, Command):
-                continue
             with suppress(Exception):
                 step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
                 async with asyncio.timeout(1.5):
-                    await self.s.dispatch(parsed, step)
+                    await self.s.live_act(["release all"], step=step)
+            return
+
+        for k in keys:
+            with suppress(Exception):
+                step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                async with asyncio.timeout(1.5):
+                    await self.s.live_act([f"release {k}"], step=step)
 
     def _cancel_ltm_distillation(self) -> None:
         self._ltm_cancel_event.set()
@@ -4009,6 +4203,19 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
+        if not self._closed and (self._dispatch_pending_count > 0 or self._held_keys or self._busy):
+            self._track_bg_task(
+                asyncio.create_task(
+                    self.s.emit(
+                        "live.activity",
+                        who="agent",
+                        active=False,
+                        interrupted=True,
+                        cancel_actions=True,
+                        epoch=self._interrupt_seq,
+                    )
+                )
+            )
         self._queue.put_nowait(("barge_in", (self._last_interrupt_ts, stop, self._interrupt_seq)))
         if self.flywheel is not None:
             self.flywheel.record_event("barge_in", {"reason": "voice_barge_in"}, ts=self._last_interrupt_ts)
@@ -5693,6 +5900,7 @@ class QwenDirectLiveAgent:
         # None = L0 (full-screen overview), (rx, ry, rw, rh) = saved L1/L2 crop region.
         viewport_stack: list[tuple[int, int, int, int] | None] = []
         roi_origin_global_point: tuple[int, int] | None = None
+        roi_origin_global_points: tuple[tuple[int, int], ...] = ()
         roi_echo_retries = 0
         pre_click_done_retries = 0
         pre_click_type_retries = 0
@@ -7268,6 +7476,7 @@ class QwenDirectLiveAgent:
                     )
                     if not step_crop_active:
                         roi_origin_global_point = None
+                        roi_origin_global_points = ()
                         roi_echo_retries = 0
                     if not step_crop_active:
                         sticky_roi_steps = 0
@@ -7700,7 +7909,7 @@ class QwenDirectLiveAgent:
                     nonlocal turn_model_inspect, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn, self_quit_emitted, voice_goal
                     nonlocal restore_self_quit_confirm, self_quit_explicitly_resolved
-                    nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
+                    nonlocal roi_origin_global_point, roi_origin_global_points, roi_echo_retries, pre_click_done_retries, ui_error_retries
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
@@ -7784,6 +7993,16 @@ class QwenDirectLiveAgent:
                                 return
                             if blocked_by:
                                 return
+                        if ev.kind == "cancelled" and ev.verb == "combo":
+                            executed.append(f"combo->{ev.reason}")
+                            input_hint = (
+                                f"[combo 连招格式或约束校验失败（{ev.reason}），本批动作全部未执行。"
+                                f"请确保 combo ... end 闭合完整、不含嵌套、每批最多 {COMBO_MAX_ACTIONS} 条动作 / {COMBO_MAX_CLICKS} 次点击、"
+                                f"批内 wait <= {COMBO_MAX_WAIT_MS}ms、combo keys 内所有键在 end 前释放且在允许键白名单内，"
+                                "或改用单步动作重新执行。]"
+                            )
+                            control = "observe"
+                            return
                         if ev.kind == "cancelled" and ev.verb == "open":
                             if windows_desktop_open(self.s) and self._invalid_open_retries < 1:
                                 self._invalid_open_retries += 1
@@ -7818,7 +8037,12 @@ class QwenDirectLiveAgent:
                             continue
                         if (
                             step_crop_region is not None
-                            and _is_roi_fullscreen_coord_echo(ev.command, roi_origin_global_point, step_crop_region)
+                            and _is_roi_fullscreen_coord_echo(
+                                ev.command,
+                                roi_origin_global_point,
+                                step_crop_region,
+                                origin_globals=(roi_origin_global_points if roi_origin_global_point is not None else ()),
+                            )
                             and roi_echo_retries < _MAX_ROI_COORD_ECHO_RETRIES
                         ):
                             roi_echo_retries += 1
@@ -7861,6 +8085,7 @@ class QwenDirectLiveAgent:
                                 # fullscreen coords on the next step — exit cleanly to full-screen high-res!
                                 viewport_stack.clear()
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 last_roi_region = None
                                 if "frame.inspect" in self.s.capabilities:
@@ -8086,14 +8311,21 @@ class QwenDirectLiveAgent:
                             ):
                                 rcpt = "frame_held" if self.s.frame_hold() is not None else "no_frame"
                                 control = "failed"
-                            elif (was_audio_only_confirm or native_turn_no_frame) and cmd.verb in (
-                                "click",
-                                "double_click",
-                                "right_click",
-                                "drag",
-                                "move",
-                                "scroll",
-                                *OVERLAY_VERBS,
+                            elif (was_audio_only_confirm or native_turn_no_frame) and (
+                                cmd.verb
+                                in (
+                                    "click",
+                                    "double_click",
+                                    "right_click",
+                                    "drag",
+                                    "move",
+                                    "scroll",
+                                    *OVERLAY_VERBS,
+                                )
+                                or (
+                                    cmd.verb == "combo"
+                                    and _combo_pointer_bbox(cmd.args.get("actions") or ()) is not None
+                                )
                             ):
                                 input_hint = (
                                     "上一步仅根据语音判定确认，未附带屏幕画面；"
@@ -8102,6 +8334,55 @@ class QwenDirectLiveAgent:
                                     else "上一步未向模型上传屏幕画面，已拦截基于坐标的操作；请结合最新画面重新定位后再执行。"
                                 )
                                 rcpt, control = "audio_only_needs_frame", "observe"
+                            elif (
+                                not self.bypass_gate
+                                and self.s.mode in ("drive", "background")
+                                and not readonly_intent
+                                and not (self._opened and not self._target_valid())
+                                and step_tier == "cruise"
+                                and not step_crop_active
+                                and cmd.verb == "combo"
+                                and _combo_pointer_bbox(cmd.args.get("actions") or ()) is not None
+                                and (self._can_native_roi() or "frame.inspect" in self.s.capabilities)
+                                and isinstance(self.adapter, QwenRealtimeAdapter)
+                                and self.adapter._ws is not None
+                                and step_pre_click_roi_failed_seq != raw_frame.seq
+                                and any(
+                                    phys > dim * 1.15
+                                    for phys, dim in zip(
+                                        self._physical_surface_size(raw_frame),
+                                        (raw_frame.width, raw_frame.height),
+                                    )
+                                )
+                            ):
+                                bbox = _combo_pointer_bbox(cmd.args.get("actions") or ())
+                                assert bbox is not None
+                                x0, y0, x1, y1 = bbox
+                                span_w = x1 - x0
+                                span_h = y1 - y0
+                                next_tier = "inspect"
+                                viewport_stack.clear()
+                                roi_echo_retries = 0
+                                if self._can_native_roi() and span_w <= 750 and span_h <= 650:
+                                    next_inspect_src = "pre_click_roi"
+                                    viewport_stack.append(None)
+                                    roi_origin_global_points = _combo_pointer_points(cmd.args.get("actions") or ())
+                                    roi_origin_global_point = ((x0 + x1) // 2, (y0 + y1) // 2)
+                                    next_inspect_roi = _InspectROIRequest(
+                                        bbox=(x0, y0, max(1, span_w), max(1, span_h)),
+                                        funnel_level=1,
+                                    )
+                                    input_hint = _ROI_COMBO_CONFIRM_HINT
+                                else:
+                                    next_inspect_src = "other"
+                                    roi_origin_global_point = None
+                                    roi_origin_global_points = ()
+                                    next_inspect_roi = None
+                                    input_hint = (
+                                        "[全屏高清视图：上一步连招跨度较大尚未执行，已切至全屏高清大图。"
+                                        "请对照高清整屏 0-1000 坐标重新输出完整 combo ... end 一次执行。]"
+                                    )
+                                rcpt, control = "scheduled_inspect", "inspect"
                             elif (
                                 not self.bypass_gate
                                 and self.s.mode in ("drive", "background")
@@ -8129,6 +8410,7 @@ class QwenDirectLiveAgent:
                                 viewport_stack.clear()
                                 viewport_stack.append(None)
                                 roi_origin_global_point = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                roi_origin_global_points = (roi_origin_global_point,)
                                 roi_echo_retries = 0
                                 next_inspect_roi = _InspectROIRequest(
                                     focus=roi_origin_global_point,
@@ -8147,6 +8429,7 @@ class QwenDirectLiveAgent:
                                         "click->scheduled_inspect",
                                         "double_click->scheduled_inspect",
                                         "right_click->scheduled_inspect",
+                                        "combo->scheduled_inspect",
                                     )
                                 )
                                 and not any(
@@ -8211,6 +8494,7 @@ class QwenDirectLiveAgent:
                                 roi_mutated_done_retries += 1
                                 viewport_stack.clear()
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 last_roi_region = None
                                 if "frame.inspect" in self.s.capabilities:
@@ -8343,6 +8627,7 @@ class QwenDirectLiveAgent:
                                 if draw_roi_req is not None:
                                     viewport_stack.append(None)
                                     roi_origin_global_point = draw_origin
+                                    roi_origin_global_points = (draw_origin,) if draw_origin is not None else ()
                                     roi_echo_retries = 0
                                     next_inspect_roi = draw_roi_req
                                     input_hint = (
@@ -8362,26 +8647,30 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "scheduled_inspect", "inspect"
                             elif (
-                                cmd.verb == "type"
+                                cmd.verb in ("type", "combo")
                                 and not readonly_intent
                                 and not self.bypass_gate
                                 and self.s.mode in ("drive", "background")
-                                and looks_like_ai_meta_reply(str(cmd.args.get("text", "")))
-                                and not is_explicit_literal_or_delegated_body(
-                                    str(cmd.args.get("text", "")),
-                                    voice_goal
-                                    or user_note
-                                    or local_transcript
-                                    or (
-                                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
-                                        if native_vad_turn is not None
-                                        else ""
+                                and any(
+                                    looks_like_ai_meta_reply(t)
+                                    and not is_explicit_literal_or_delegated_body(
+                                        t,
+                                        voice_goal
+                                        or user_note
+                                        or local_transcript
+                                        or (
+                                            (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                            if native_vad_turn is not None
+                                            else ""
+                                        )
+                                        or self.context.active_primary_goal_text
+                                        or "",
                                     )
-                                    or self.context.active_primary_goal_text
-                                    or "",
+                                    for t in _cmd_type_texts(cmd)
                                 )
                             ):
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if ai_meta_type_guard_retries < 1 and step_has_verify_budget:
@@ -8399,28 +8688,32 @@ class QwenDirectLiveAgent:
                                 else:
                                     rcpt, control = "ai_meta_text_in_type", "failed"
                             elif (
-                                cmd.verb == "type"
+                                cmd.verb in ("type", "combo")
                                 and not readonly_intent
                                 and not self.bypass_gate
                                 and self.s.mode in ("drive", "background")
-                                and should_block_user_utterance_echo_in_type(
-                                    str(cmd.args.get("text", "")),
-                                    goal_text=(
-                                        voice_goal
-                                        or user_note
-                                        or local_transcript
-                                        or (
-                                            (native_vad_turn.transcript or native_vad_turn.transcript_partial)
-                                            if native_vad_turn is not None
-                                            else ""
-                                        )
-                                        or self.context.active_primary_goal_text
-                                        or ""
-                                    ),
-                                    focus_kind=classify_ax_focus(self._current_ax_focus()).kind,
+                                and any(
+                                    should_block_user_utterance_echo_in_type(
+                                        t,
+                                        goal_text=(
+                                            voice_goal
+                                            or user_note
+                                            or local_transcript
+                                            or (
+                                                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                                if native_vad_turn is not None
+                                                else ""
+                                            )
+                                            or self.context.active_primary_goal_text
+                                            or ""
+                                        ),
+                                        focus_kind=classify_ax_focus(self._current_ax_focus()).kind,
+                                    )
+                                    for t in _cmd_type_texts(cmd)
                                 )
                             ):
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if user_echo_type_guard_retries < 1 and step_has_verify_budget:
@@ -8438,11 +8731,11 @@ class QwenDirectLiveAgent:
                                 else:
                                     rcpt, control = "user_utterance_echo_in_type", "failed"
                             elif (
-                                cmd.verb == "type"
+                                cmd.verb in ("type", "combo")
                                 and not readonly_intent
                                 and not self.bypass_gate
                                 and self.s.mode in ("drive", "background")
-                                and looks_like_calculator_word_function_type(str(cmd.args.get("text", "")))
+                                and any(looks_like_calculator_word_function_type(t) for t in _cmd_type_texts(cmd))
                                 and is_calculator_compute_goal(
                                     voice_goal
                                     or user_note
@@ -8457,6 +8750,7 @@ class QwenDirectLiveAgent:
                                 )
                             ):
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if calc_func_type_guard_retries < 2 and step_has_verify_budget:
@@ -8471,21 +8765,25 @@ class QwenDirectLiveAgent:
                                 else:
                                     rcpt, control = "calc_word_func_in_type", "failed"
                             elif (
-                                cmd.verb == "type"
+                                cmd.verb in ("type", "combo")
                                 and recipient_type_guard_retries < 1
                                 and not readonly_intent
                                 and not self.bypass_gate
                                 and step_has_verify_budget
                                 and self.s.mode in ("drive", "background")
                                 and (cur_focus := classify_ax_focus(self._current_ax_focus())).is_recipient
-                                and should_block_type_in_recipient_field(
-                                    str(cmd.args.get("text", "")),
-                                    prior_recipient_selected=turn_recipient_selected,
-                                    goal_text=(voice_goal or user_note or ""),
+                                and any(
+                                    should_block_type_in_recipient_field(
+                                        t,
+                                        prior_recipient_selected=turn_recipient_selected,
+                                        goal_text=(voice_goal or user_note or ""),
+                                    )
+                                    for t in _cmd_type_texts_before_pointer(cmd)
                                 )
                             ):
                                 recipient_type_guard_retries += 1
                                 roi_origin_global_point = None
+                                roi_origin_global_points = ()
                                 roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if "frame.inspect" in self.s.capabilities:
@@ -8499,27 +8797,30 @@ class QwenDirectLiveAgent:
                                 )
                                 rcpt, control = "focus_in_recipient_field", "observe"
                             elif (
-                                cmd.verb == "type"
+                                cmd.verb in ("type", "combo")
                                 and subject_type_guard_retries < 1
                                 and not readonly_intent
                                 and not self.bypass_gate
                                 and step_has_verify_budget
                                 and self.s.mode in ("drive", "background")
                                 and (cur_focus := classify_ax_focus(self._current_ax_focus())).kind == "subject"
-                                and should_block_type_in_subject_field(
-                                    str(cmd.args.get("text", "")),
-                                    goal_text=(
-                                        voice_goal
-                                        or user_note
-                                        or local_transcript
-                                        or (
-                                            (native_vad_turn.transcript or native_vad_turn.transcript_partial)
-                                            if native_vad_turn is not None
-                                            else ""
-                                        )
-                                        or self.context.active_primary_goal_text
-                                        or ""
-                                    ),
+                                and any(
+                                    should_block_type_in_subject_field(
+                                        t,
+                                        goal_text=(
+                                            voice_goal
+                                            or user_note
+                                            or local_transcript
+                                            or (
+                                                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                                if native_vad_turn is not None
+                                                else ""
+                                            )
+                                            or self.context.active_primary_goal_text
+                                            or ""
+                                        ),
+                                    )
+                                    for t in _cmd_type_texts_before_pointer(cmd)
                                 )
                             ):
                                 subject_type_guard_retries += 1
@@ -8656,6 +8957,19 @@ class QwenDirectLiveAgent:
                                     crop_region=step_crop_region,
                                     crop_box=step_crop_box,
                                     crop_src_dim=step_crop_src_dim,
+                                    combo_goal_text=(
+                                        voice_goal
+                                        or user_note
+                                        or local_transcript
+                                        or (
+                                            (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                            if native_vad_turn is not None
+                                            else ""
+                                        )
+                                        or self.context.active_primary_goal_text
+                                        or ""
+                                    ),
+                                    prior_recipient_selected=turn_recipient_selected,
                                 )
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
                             own_floating_window_retries += 1
@@ -8719,6 +9033,15 @@ class QwenDirectLiveAgent:
                                 replied_this_step = True
                         elif control == "asked" and str(cmd.args.get("text", "")).strip():
                             replied_this_step = True
+                        elif control == "observe" and cmd.verb == "combo":
+                            if self._last_batch_hint:
+                                input_hint = self._last_batch_hint
+                                self._last_batch_hint = ""
+                        elif control == "observe" and rcpt == "timed_keys_unsupported":
+                            input_hint = (
+                                "[当前客户端不支持定时长按（input.timed_keys.v1），动作未执行。"
+                                "请改用普通 key 指令分步操作。]"
+                            )
                         elif control == "observe" and cmd.verb in _VFS_VERBS:
                             if self._last_vfs_hint:
                                 input_hint = self._last_vfs_hint
@@ -8747,6 +9070,7 @@ class QwenDirectLiveAgent:
                                     viewport_stack.clear()
                                     viewport_stack.append(None)
                                     roi_origin_global_point = click_pt
+                                    roi_origin_global_points = (click_pt,)
                                     roi_echo_retries = 0
                                     next_inspect_roi = _InspectROIRequest(
                                         focus=roi_origin_global_point,
@@ -9017,6 +9341,7 @@ class QwenDirectLiveAgent:
                                     viewport_stack.clear()
                                     viewport_stack.append(None)
                                     roi_origin_global_point = focus_arg
+                                    roi_origin_global_points = (focus_arg,)
                                     roi_echo_retries = 0
                                     next_inspect_roi = _InspectROIRequest(focus=focus_arg, funnel_level=1)
                             elif step_crop_active and viewport_stack:
@@ -11229,6 +11554,231 @@ class QwenDirectLiveAgent:
             if not cancel_task.done():
                 cancel_task.cancel()
 
+    async def _dispatch_combo(
+        self,
+        cmd: ActionCommand,
+        raw_frame: Frame,
+        frame_ts: float,
+        *,
+        authority: _TurnAuthority | None = None,
+        readonly: bool = False,
+        sensitive_intent: bool = False,
+        text_input: bool = False,
+        user_initiated: bool = True,
+        progress: TaskProgress | None = None,
+        generation: int | None = None,
+        barrier: PostActionBarrier | None = None,
+        dispatch_clock: StepDispatchClock | None = None,
+        source_cmd: ActionCommand | None = None,
+        crop_region: tuple[float, float, float, float] | None = None,
+        crop_box: tuple[int, int, int, int] | None = None,
+        crop_src_dim: tuple[int, int] | None = None,
+        combo_goal_text: str = "",
+        prior_recipient_selected: bool = False,
+    ) -> tuple[str, str]:
+        """Execute a pre-validated `combo ... end` batch sequentially inside one turn with exact ledger facts."""
+        actions = tuple(cmd.args.get("actions") or ())
+        if not actions:
+            return "empty_combo", "observe"
+        src_actions = (
+            tuple(source_cmd.args.get("actions") or ())
+            if source_cmd is not None and source_cmd.verb == "combo"
+            else ()
+        )
+        ledger = BatchLedger(actions)
+        self._last_batch_hint = ""
+        aborted_rcpt = ""
+        aborted_ctrl = ""
+        last_step_observed = False
+        batch_success_rcpts = frozenset(
+            {
+                "dispatched",
+                "held",
+                "released",
+                "dispatched_no_visual_change",
+                "dispatched_focus_unchanged",
+                "dispatched_check_new_frame",
+                "field_value_verified",
+                "clipboard_copied",
+            }
+        )
+        batch_unknown_rcpts = frozenset(
+            {
+                "no_ack",
+                "effect_unknown",
+                "target_changed",
+                "post_permission_denied",
+                "event_creation_failed",
+                "press_unverified",
+            }
+        )
+
+        for idx, sub_cmd in enumerate(actions):
+            if self._cancel_event.is_set() or self._closed or self.s.stopping:
+                ledger.mark_remaining_skipped(idx, actions, "cancelled")
+                aborted_rcpt, aborted_ctrl = "skipped_stale_context", "cancelled"
+                break
+            if authority is not None and (reason := self._turn_block_reason(authority)):
+                ledger.mark_remaining_skipped(idx, actions, reason)
+                aborted_rcpt, aborted_ctrl = reason, "authority_blocked"
+                break
+            if self.s.frame_hold(raw_frame) is not None:
+                ledger.mark_remaining_skipped(idx, actions, "frame_held")
+                aborted_rcpt, aborted_ctrl = "frame_held", "cancelled"
+                break
+            is_last = idx == len(actions) - 1
+            if sub_cmd.verb == "wait":
+                ms = min(COMBO_MAX_WAIT_MS, max(0, int(sub_cmd.args.get("ms", 0))))
+                if ms > 0:
+                    await self._sleep_cancelable(ms / 1000.0)
+                if self._cancel_event.is_set() or self._closed or self.s.stopping:
+                    ledger.record(idx, sub_cmd, "not_executed", "cancelled")
+                    ledger.mark_remaining_skipped(idx + 1, actions, "cancelled")
+                    aborted_rcpt, aborted_ctrl = "skipped_stale_context", "cancelled"
+                    break
+                ledger.record(idx, sub_cmd, "dispatched")
+                continue
+
+            sub_src = src_actions[idx] if idx < len(src_actions) else None
+            if (
+                sub_cmd.verb == "type"
+                and not readonly
+                and not self.bypass_gate
+                and self.s.mode in ("drive", "background")
+            ):
+                t_text = str(sub_cmd.args.get("text", ""))
+                cur_focus = classify_ax_focus(self._current_ax_focus())
+                eff_goal = combo_goal_text or self.context.active_primary_goal_text or ""
+                if (
+                    looks_like_ai_meta_reply(t_text)
+                    and not is_explicit_literal_or_delegated_body(t_text, eff_goal)
+                ):
+                    ledger.record(idx, sub_cmd, "not_executed", "ai_meta_text_in_type")
+                    ledger.mark_remaining_skipped(idx + 1, actions, "ai_meta_text_in_type")
+                    aborted_rcpt = f"combo_aborted({ledger.dispatched_count}/{ledger.total}:ai_meta_text_in_type)"
+                    aborted_ctrl = "observe"
+                    break
+                if should_block_user_utterance_echo_in_type(
+                    t_text, goal_text=eff_goal, focus_kind=cur_focus.kind
+                ):
+                    ledger.record(idx, sub_cmd, "not_executed", "user_utterance_echo_in_type")
+                    ledger.mark_remaining_skipped(idx + 1, actions, "user_utterance_echo_in_type")
+                    aborted_rcpt = (
+                        f"combo_aborted({ledger.dispatched_count}/{ledger.total}:user_utterance_echo_in_type)"
+                    )
+                    aborted_ctrl = "observe"
+                    break
+                if cur_focus.is_recipient and should_block_type_in_recipient_field(
+                    t_text, prior_recipient_selected=prior_recipient_selected, goal_text=eff_goal
+                ):
+                    ledger.record(idx, sub_cmd, "not_executed", "focus_in_recipient_field")
+                    ledger.mark_remaining_skipped(idx + 1, actions, "focus_in_recipient_field")
+                    aborted_rcpt = (
+                        f"combo_aborted({ledger.dispatched_count}/{ledger.total}:focus_in_recipient_field)"
+                    )
+                    aborted_ctrl = "observe"
+                    break
+                if cur_focus.kind == "subject" and should_block_type_in_subject_field(
+                    t_text, goal_text=eff_goal
+                ):
+                    ledger.record(idx, sub_cmd, "not_executed", "focus_in_subject_field")
+                    ledger.mark_remaining_skipped(idx + 1, actions, "focus_in_subject_field")
+                    aborted_rcpt = (
+                        f"combo_aborted({ledger.dispatched_count}/{ledger.total}:focus_in_subject_field)"
+                    )
+                    aborted_ctrl = "observe"
+                    break
+            needs_bg_click_observe = (
+                self.s.mode == "background"
+                and sub_cmd.verb in ("click", "double_click")
+                and any(later.verb == "type" for later in actions[idx + 1 :])
+            )
+            delivery_info: dict[str, bool] = {}
+            sub_rcpt, sub_ctrl = await self._dispatch_dsl(
+                sub_cmd,
+                raw_frame,
+                frame_ts,
+                authority=authority,
+                readonly=readonly,
+                sensitive_intent=sensitive_intent,
+                text_input=text_input,
+                user_initiated=user_initiated,
+                progress=progress,
+                generation=generation,
+                barrier=barrier,
+                dispatch_clock=dispatch_clock,
+                source_cmd=sub_src,
+                crop_region=crop_region,
+                crop_box=crop_box,
+                crop_src_dim=crop_src_dim,
+                skip_post_observe=(not is_last and not needs_bg_click_observe),
+                delivery_out=delivery_info,
+            )
+            if sub_ctrl in ("continue", "observe") and sub_rcpt in batch_success_rcpts:
+                ledger.record(idx, sub_cmd, "dispatched", sub_rcpt)
+                if is_last and sub_ctrl == "observe":
+                    last_step_observed = True
+                continue
+            if sub_ctrl == "confirm_handoff":
+                ledger.record(idx, sub_cmd, "not_executed", "local_ax_guard_confirm")
+                ledger.mark_remaining_skipped(idx + 1, actions, "confirm_handoff")
+                if self._held_keys:
+                    # Release any held modifier before yielding to the user's Gate 4
+                    # confirmation prompt; keep `_pending_confirm` and return `confirm_handoff`
+                    # so the turn halts and never executes follow-up input without user approval.
+                    await self._release_held_keys()
+                self._last_batch_hint = ledger.format_hint()
+                return "local_ax_guard_confirm", "confirm_handoff"
+            partial_or_unknown = (
+                sub_rcpt in batch_unknown_rcpts
+                or (delivery_info.get("sent", False) and not delivery_info.get("not_executed", False))
+            )
+            if partial_or_unknown:
+                ledger.record(idx, sub_cmd, "unknown", sub_rcpt)
+                ledger.mark_remaining_skipped(idx + 1, actions, sub_rcpt)
+                # Strict 6-state rule: unknown/partial delivery stops execution without auto-retry.
+                aborted_rcpt = f"combo_aborted_unknown({ledger.dispatched_count}/{ledger.total}:{sub_rcpt})"
+                aborted_ctrl = "failed"
+                break
+            ledger.record(idx, sub_cmd, "not_executed", sub_rcpt)
+            ledger.mark_remaining_skipped(idx + 1, actions, sub_rcpt)
+            if sub_ctrl in ("cancelled", "authority_blocked", "blocked"):
+                aborted_rcpt, aborted_ctrl = sub_rcpt, sub_ctrl
+            else:
+                aborted_rcpt = f"combo_aborted({ledger.dispatched_count}/{ledger.total}:{sub_rcpt})"
+                aborted_ctrl = "observe"
+            break
+
+        if self._held_keys:
+            await self._release_held_keys()
+
+        # If at least one step executed and the final step did not run post-action observation
+        # (e.g. aborted mid-batch or ended with wait/release), wait briefly for one fresh post-batch frame.
+        if (
+            ledger.dispatched_count > 0
+            and not last_step_observed
+            and aborted_ctrl not in ("cancelled", "authority_blocked")
+            and not self._cancel_event.is_set()
+            and not self._closed
+            and not self.s.stopping
+        ):
+            anchor = barrier.anchor if barrier is not None else None
+            ack_t = anchor.acknowledged_at if anchor is not None else self.s.clock.now()
+            client_t = anchor.client_at if anchor is not None else None
+            await self.s.ring.wait_for(
+                lambda f: (
+                    f.seq > raw_frame.seq
+                    and shows_after(f, ack_t, client_t)
+                    and self.s.frame_hold(f) is None
+                ),
+                min(self.heartbeat_s, 0.8),
+            )
+
+        if aborted_ctrl:
+            self._last_batch_hint = ledger.format_hint()
+            return aborted_rcpt, aborted_ctrl
+        return f"combo_dispatched({ledger.dispatched_count}/{ledger.total})", "observe"
+
     async def _dispatch_dsl(
         self,
         cmd: ActionCommand,
@@ -11249,6 +11799,10 @@ class QwenDirectLiveAgent:
         crop_region: tuple[float, float, float, float] | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        skip_post_observe: bool = False,
+        delivery_out: dict[str, bool] | None = None,
+        combo_goal_text: str = "",
+        prior_recipient_selected: bool = False,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -11257,6 +11811,34 @@ class QwenDirectLiveAgent:
             return "skipped_stale_context", "cancelled"
         if authority is not None and (reason := self._turn_block_reason(authority)):
             return reason, "authority_blocked"
+
+        if cmd.verb == "combo":
+            return await self._dispatch_combo(
+                cmd,
+                raw_frame,
+                frame_ts,
+                authority=authority,
+                readonly=readonly,
+                sensitive_intent=sensitive_intent,
+                text_input=text_input,
+                user_initiated=user_initiated,
+                progress=progress,
+                generation=generation,
+                barrier=barrier,
+                dispatch_clock=dispatch_clock,
+                source_cmd=source_cmd,
+                crop_region=crop_region,
+                crop_box=crop_box,
+                crop_src_dim=crop_src_dim,
+                combo_goal_text=combo_goal_text,
+                prior_recipient_selected=prior_recipient_selected,
+            )
+
+        if cmd.verb == "timed_keys":
+            if self.s.mode != "drive":
+                return "mode_unavailable", "observe"
+            if not getattr(self.s, "local", False) and "input.timed_keys.v1" not in getattr(self.s, "capabilities", ()):
+                return "timed_keys_unsupported", "observe"
 
         if cmd.verb == "inspect":
             return "scheduled_inspect", "inspect"
@@ -11621,6 +12203,10 @@ class QwenDirectLiveAgent:
                         and (step.acknowledged_at is None or parsed.verb == "open" or confirm_token is not None)
                     ):
                         self._replay_lock.lock(key, norm_key, unconfirmed=f"{cmd.verb}->effect_unknown")
+                    if delivery_out is not None:
+                        delivery_out["sent"] = bool(step.sent)
+                        delivery_out["not_executed"] = bool(getattr(step, "not_executed", False))
+                        delivery_out["acked"] = step.acknowledged_at is not None
                 acknowledged_at = step.acknowledged_at
                 if acknowledged_at is None:
                     if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
@@ -11716,6 +12302,12 @@ class QwenDirectLiveAgent:
                         acknowledged_at=acknowledged_at,
                         client_at=step.client_at,
                     )
+
+                if skip_post_observe:
+                    self._clicked_field = step.text_target
+                    record_barrier()
+                    self._replay_lock.clear_unconfirmed()
+                    return "dispatched", "continue"
 
                 def is_proven_post_action_frame(f: Frame) -> bool:
                     return self.s.frame_hold(f) is None and _is_proven_post_action_frame(

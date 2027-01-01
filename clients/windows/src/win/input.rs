@@ -93,6 +93,9 @@ pub struct WinInput {
     /// True only when the last foreground Drive `type` passed bounded content-free
     /// UIA value readback (`#721`). Cleared on every subsequent command or take.
     drive_type_verified: bool,
+    /// Lazy bounded UIA focus probe reused for `timed_keys` password/role guards
+    /// (both pre-dispatch and before delayed `KeyDown` steps).
+    risk_probe: super::ax_guard::WinRiskProbe,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -1005,9 +1008,31 @@ impl WinInput {
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, or a non-exempt held modifier stops the line within one pause.
         let user_input = monitor::user_input_count;
-        // SAFETY: GetAsyncKeyState only reads key state.
+        let is_drag = is_drag_sequence(events);
+        let is_timed_keys = keys::is_timed_keys_sequence(events);
+        let timed_has_space = is_timed_keys
+            && events
+                .iter()
+                .any(|e| matches!(e, PlannedEvent::KeyDown { key } if key == "space"));
+        let timed_start_hwnd = is_timed_keys.then(|| unsafe { GetForegroundWindow() });
+        let timed_start_motion = is_timed_keys.then(monitor::motion_epoch);
+        if let Some(start_hwnd) = timed_start_hwnd {
+            if !in_scope_for(start_hwnd, spec) {
+                return Err("off_target_window: foreground window is outside the shared screen".into());
+            }
+            if unsafe { super::review::foreground_win32_focus_is_password(start_hwnd) } {
+                return Err("post_permission_denied: timed_keys refused in password field".into());
+            }
+            if let Some(reason) = self.risk_probe.check_timed_keys_focus(timed_has_space) {
+                return Err(reason.into());
+            }
+        }
+        // SAFETY: GetAsyncKeyState only reads key state. During timed_keys, never sleep 850 ms
+        // in wait_exempt_shortcut_grace() while agent keys are down.
         let modifiers = |held: &Held| {
-            wait_exempt_shortcut_grace()?;
+            if !is_timed_keys {
+                wait_exempt_shortcut_grace()?;
+            }
             keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held))
         };
         // SAFETY: a plain read.
@@ -1018,8 +1043,23 @@ impl WinInput {
                 |t| owned_by(HWND(w as *mut _), t),
             )
         };
-        let mut watch =
-            keys::TypingWatch::with_window_lock(&user_input, &modifiers, &front, &on_target, target.is_some());
+        let timed_deadline = is_timed_keys.then(|| {
+            let total_ms: u64 = events
+                .iter()
+                .filter_map(|e| match e {
+                    PlannedEvent::Sleep { ms } => Some(*ms),
+                    _ => None,
+                })
+                .sum();
+            Instant::now() + Duration::from_millis(total_ms.saturating_add(250))
+        });
+        let mut watch = keys::TypingWatch::with_window_lock(
+            &user_input,
+            &modifiers,
+            &front,
+            &on_target,
+            target.is_some() || is_timed_keys,
+        );
         let mut refused = None;
         let mut dispatch_err = None;
         let check = || {
@@ -1042,12 +1082,15 @@ impl WinInput {
         // Record the exact pre-dispatch instant only once Windows actually accepts
         // at least one non-release record (`sent > 0`), so blocked/UIPI SendInput(0)
         // never masquerades as posted input for post-action verification.
-        // For drags, update `drop_posted_at` when the final mouse-up completes
-        // (matching macOS `Executor.swift` postAll `droppedAt`).
-        let is_drag = is_drag_sequence(events);
+        // For drags, update `drop_posted_at` when the final mouse-up completes;
+        // for timed_keys, update `last_key_up_at` when the final key-up completes
+        // (matching macOS `Executor.swift` postAll `droppedAt` / `lastKeyUpAt`).
         let mut first_posted_at: Option<Instant> = None;
         let mut drop_posted_at: Option<Instant> = None;
+        let mut last_key_up_at: Option<Instant> = None;
         let mut key_stats = keys::KeyboardDispatchStats::default();
+        let risk_probe = &mut self.risk_probe;
+        let mut timed_slept = false;
         let driven = keys::drive_checked_with_scan(
             events,
             screen,
@@ -1068,6 +1111,15 @@ impl WinInput {
                                 )
                             {
                                 drop_posted_at = Some(Instant::now());
+                            }
+                            if is_timed_keys
+                                && sent > 0
+                                && first_posted_at.is_some()
+                                && records.iter().any(|r| {
+                                    matches!(r, Record::Key { flags, .. } if flags & keys::KEYEVENTF_KEYUP != 0)
+                                })
+                            {
+                                last_key_up_at = Some(Instant::now());
                             }
                             return sent;
                         }
@@ -1093,6 +1145,14 @@ impl WinInput {
                         {
                             drop_posted_at = Some(Instant::now());
                         }
+                        if is_timed_keys
+                            && sent > 0
+                            && records.iter().any(|r| {
+                                matches!(r, Record::Key { flags, .. } if flags & keys::KEYEVENTF_KEYUP != 0)
+                            })
+                        {
+                            last_key_up_at = Some(Instant::now());
+                        }
                         sent
                     },
                     check,
@@ -1101,8 +1161,59 @@ impl WinInput {
             },
             &mut |ms| super::interrupt::pause(Duration::from_millis(ms)),
             &mut |ms, held| {
-                super::interrupt::pause(Duration::from_millis(ms));
+                if ms > 0 {
+                    if is_timed_keys {
+                        timed_slept = true;
+                    }
+                    let sleep_dur = if let Some(deadline) = timed_deadline {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err("stale_context: timed_keys deadline exceeded".into());
+                        }
+                        rem.min(Duration::from_millis(ms))
+                    } else {
+                        Duration::from_millis(ms)
+                    };
+                    super::interrupt::pause(sleep_dur);
+                }
                 super::interrupt::check()?;
+                if is_timed_keys {
+                    super::desktop_guard::require_dispatch()?;
+                    if let Some(Some((start_in, start_mot))) = timed_start_motion {
+                        match monitor::motion_epoch() {
+                            None => return Err("stale_context: input monitor stopped".into()),
+                            Some((now_in, now_mot))
+                                if now_in != start_in || now_mot.saturating_sub(start_mot) >= 3 =>
+                            {
+                                return Err("stale_context: user physical takeover during timed_keys".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                    let now_hwnd = unsafe { GetForegroundWindow() };
+                    if let Some(start_hwnd) = timed_start_hwnd
+                        && now_hwnd != start_hwnd
+                    {
+                        return Err("target_changed: foreground window changed during timed_keys".into());
+                    }
+                    if !in_scope_for(now_hwnd, spec) {
+                        return Err("off_target_window: foreground window left shared screen".into());
+                    }
+                    if unsafe { super::review::foreground_win32_focus_is_password(now_hwnd) } {
+                        return Err("post_permission_denied: timed_keys refused in password field".into());
+                    }
+                    if ms == 0 && timed_slept {
+                        timed_slept = false;
+                        if let Some(reason) = risk_probe.check_timed_keys_focus(timed_has_space) {
+                            return Err(reason.into());
+                        }
+                    }
+                    if let Some(deadline) = timed_deadline
+                        && Instant::now() > deadline
+                    {
+                        return Err("stale_context: timed_keys deadline exceeded".into());
+                    }
+                }
                 watch.check(held)
             },
             &super::interrupt::check,
@@ -1113,7 +1224,7 @@ impl WinInput {
             record_diag_line(&keys::format_keyboard_diag(key_stats, &fg_class));
         }
         self.posted_at = if driven.is_ok() {
-            drop_posted_at.or(first_posted_at)
+            last_key_up_at.or(drop_posted_at).or(first_posted_at)
         } else {
             first_posted_at
         };
@@ -1162,6 +1273,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn supports_timed_keys(&self) -> bool {
+        true
+    }
+
     fn supports_open_app(&self) -> bool {
         self.desktop || std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1")
     }

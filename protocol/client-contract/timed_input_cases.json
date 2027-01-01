@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "description": "Shared Brain<->Client contract cases for timed_keys parsing, Option A whitelist, concurrency limits, overlap checks, and bounds (CAP-INPUT-02 / R-PLAN-13).",
+  "cases": [
+    {
+      "id": "TIMED-01/single-direction-hold",
+      "line": "timed_keys right:0:600",
+      "expect_ok": true,
+      "expect_segments": [["right", 0, 600]]
+    },
+    {
+      "id": "TIMED-02/game-short-tap-40ms-and-aliases",
+      "line": "timed_keys arrowup:0:40 spacebar:100:80",
+      "expect_ok": true,
+      "expect_segments": [["up", 0, 40], ["space", 100, 80]]
+    },
+    {
+      "id": "TIMED-03/two-player-four-concurrent-keys",
+      "line": "timed_keys right:0:520 d:0:520 up:180:120 w:180:120",
+      "expect_ok": true,
+      "expect_segments": [["right", 0, 520], ["d", 0, 520], ["up", 180, 120], ["w", 180, 120]]
+    },
+    {
+      "id": "TIMED-04/action-keys-jklzxc-whitelisted",
+      "line": "timed_keys j:0:120 k:140:120 l:280:120 z:420:120 x:560:120 c:700:120",
+      "expect_ok": true,
+      "expect_segments": [["j", 0, 120], ["k", 140, 120], ["l", 280, 120], ["z", 420, 120], ["x", 560, 120], ["c", 700, 120]]
+    },
+    {
+      "id": "TIMED-05/same-key-non-overlapping-double-tap",
+      "line": "timed_keys up:0:80 up:160:80",
+      "expect_ok": true,
+      "expect_segments": [["up", 0, 80], ["up", 160, 80]]
+    },
+    {
+      "id": "TIMED-06/reject-empty",
+      "line": "timed_keys",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-07/reject-modifier-cmd",
+      "line": "timed_keys cmd:0:200",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-08/reject-return-enter",
+      "line": "timed_keys return:0:100",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-09/reject-delete-escape-tab-non-whitelisted-letter",
+      "line": "timed_keys q:0:200",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-10/reject-duration-below-min-20ms",
+      "line": "timed_keys right:0:19",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-11/reject-duration-above-max-3000ms",
+      "line": "timed_keys right:0:3001",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-12/reject-total-above-5000ms",
+      "line": "timed_keys right:2500:2600",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-13/reject-five-concurrent-keys",
+      "line": "timed_keys left:0:300 up:0:300 w:0:300 a:0:300 space:0:300",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-14/reject-overlapping-same-key",
+      "line": "timed_keys right:0:300 right:200:200",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-15/reject-touching-same-key-zero-gap",
+      "line": "timed_keys right:0:200 right:200:200",
+      "expect_ok": false
+    },
+    {
+      "id": "TIMED-16/reject-malformed-token",
+      "line": "timed_keys right:0",
+      "expect_ok": false
+    }
+  ]
+}

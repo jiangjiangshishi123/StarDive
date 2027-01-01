@@ -459,6 +459,7 @@ fn dialogue_verb_tag(line: &Line) -> &'static str {
         Line::Drag { .. } => "drag",
         Line::Press { .. } => "press",
         Line::Hold { .. } => "hold",
+        Line::TimedKeys { .. } => "timed_keys",
         Line::Type { .. } => "type",
         _ => "other",
     }
@@ -1175,6 +1176,9 @@ impl<T: Transport> Client<T> {
                 capabilities.push("frame.inspect.region".into());
                 capabilities.push("frame.inspect.id".into());
             }
+        }
+        if self.cfg.mode == Mode::Drive && self.b.input.supports_timed_keys() {
+            capabilities.push("input.timed_keys.v1".into());
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
@@ -2379,6 +2383,8 @@ impl<T: Transport> Client<T> {
             }
             let failed_flush =
                 !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
+            let failed_is_confirm = result.error.as_deref() == Some("local_ax_guard_confirm");
+            let failed_not_ok = !result.ok;
             if result.ok && result.observed.get("open").and_then(Value::as_str) == Some("app") {
                 had_open_app = true;
             }
@@ -2386,6 +2392,14 @@ impl<T: Transport> Client<T> {
                 self.finished.push(result);
                 self.queue.pop_front();
                 had_finished = true;
+            }
+            // Release held modifiers/keys on ANY failed non-confirm command (including when the
+            // queue is now empty) without clearing pending Dialogue Consent (`confirm_token`).
+            if failed_not_ok
+                && !failed_is_confirm
+                && (!self.b.input.held().is_empty() || !self.unreported_buttons.is_empty())
+            {
+                self.release_input_inner(true);
             }
             // A failed close or unresolved `effect_unknown` invalidates every
             // queued action that assumes the next window is now active (#632).
@@ -2931,8 +2945,151 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
-        let is_pure_keyboard = matches!(&line, Line::Type { .. } | Line::Press { .. })
+        let is_pure_keyboard = matches!(&line, Line::Type { .. } | Line::Press { .. } | Line::TimedKeys { .. })
             || matches!(&line, Line::Hold { key } | Line::Release { key } if plan::mouse_button(key).is_none());
+        if let Line::TimedKeys { segments } = &line {
+            if self.cfg.mode != Mode::Drive || !self.b.input.supports_timed_keys() {
+                return Err("mode_unavailable".into());
+            }
+            if self.frames_held.is_some() || self.frames_held_pending_since.is_some() {
+                return Err("post_permission_denied: timed_keys refused while secure field is active".into());
+            }
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                return Err("bad_command: timed_keys refused while keys or mouse are held".into());
+            }
+            let frontmost = self.b.probe.frontmost().flatten();
+            if let Some(bundle) = self.resolve_frontmost_bundle(frontmost) {
+                let norm = bundle
+                    .trim()
+                    .to_ascii_lowercase()
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".exe")
+                    .trim_end_matches(".app")
+                    .to_string();
+                let is_term = matches!(
+                    bundle.trim().to_ascii_lowercase().as_str(),
+                    "com.apple.terminal"
+                        | "com.apple.spotlight"
+                        | "com.googlecode.iterm2"
+                        | "dev.warp.warp-stable"
+                        | "dev.warp.warp"
+                        | "net.kovidgoyal.kitty"
+                        | "org.alacritty"
+                        | "io.alacritty"
+                        | "com.github.wez.wezterm"
+                        | "com.mitchellh.ghostty"
+                        | "co.zeit.hyper"
+                        | "org.tabby"
+                        | "com.raphaelamorim.rio"
+                        | "com.termius-dmg.mac"
+                ) || matches!(
+                    norm.as_str(),
+                    "terminal"
+                        | "windowsterminal"
+                        | "wt"
+                        | "cmd"
+                        | "powershell"
+                        | "powershell_ise"
+                        | "pwsh"
+                        | "conhost"
+                        | "openconsole"
+                        | "mintty"
+                        | "git-bash"
+                        | "git-cmd"
+                        | "bash"
+                        | "sh"
+                        | "zsh"
+                        | "fish"
+                        | "wsl"
+                        | "wslhost"
+                        | "putty"
+                        | "termius"
+                        | "searchhost"
+                        | "startmenuexperiencehost"
+                        | "searchapp"
+                        | "searchui"
+                        | "spotlight"
+                        | "iterm"
+                        | "iterm2"
+                        | "warp"
+                        | "kitty"
+                        | "alacritty"
+                        | "wezterm"
+                        | "wezterm-gui"
+                        | "ghostty"
+                        | "hyper"
+                        | "tabby"
+                        | "rio"
+                        | "konsole"
+                        | "gnome-terminal"
+                        | "xterm"
+                ) || bundle
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("microsoft.windowsterminal")
+                    || bundle
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("microsoft.powershell")
+                    || bundle
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("microsoft.windows.search")
+                    || bundle
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("microsoft.windows.startmenuexperiencehost");
+                if is_term {
+                    return Err("bad_command: timed_keys refused in terminal or launcher".into());
+                }
+            }
+            if let ax_guard::AxReadOutcome::Resolved(snap) =
+                self.b.ax.review_focused_with_budget(None, ax_guard::QUERY_BUDGET_MS)
+            {
+                let role_low = snap.role.trim().to_ascii_lowercase();
+                let norm_role = normalize_focus_role(&snap.role);
+                let is_editable = matches!(
+                    role_low.as_str(),
+                    "edit"
+                        | "document"
+                        | "combobox"
+                        | "field"
+                        | "password"
+                        | "axtextfield"
+                        | "axtextarea"
+                        | "axsearchfield"
+                        | "axcombobox"
+                        | "axsecuretextfield"
+                ) || matches!(norm_role.as_str(), "field" | "document" | "combobox");
+                if is_editable {
+                    return Err("bad_command: timed_keys refused in editable text field".into());
+                }
+                let has_space = segments.iter().any(|s| s.key == "space");
+                let is_clickable = matches!(
+                    role_low.as_str(),
+                    "button"
+                        | "hyperlink"
+                        | "link"
+                        | "checkbox"
+                        | "radiobutton"
+                        | "menuitem"
+                        | "splitbutton"
+                        | "axbutton"
+                        | "axcheckbox"
+                        | "axradiobutton"
+                        | "axlink"
+                        | "axmenuitem"
+                        | "axmenubutton"
+                        | "axpopupbutton"
+                        | "axdisclosuretriangle"
+                ) || norm_role == "button";
+                if has_space && is_clickable {
+                    return Err("bad_command: timed_keys space refused on clickable control".into());
+                }
+            }
+        }
         let fallback_keyboard_mapping = || {
             let region = self
                 .b
@@ -3100,11 +3257,19 @@ impl<T: Transport> Client<T> {
             let chord = match &line {
                 Line::Press { keys } => ax_guard::match_risk_key_chord(keys, &held),
                 Line::Hold { key } => ax_guard::match_risk_key_chord(std::slice::from_ref(key), &held),
+                Line::TimedKeys { segments } => {
+                    let ks: Vec<String> = segments.iter().map(|s| s.key.clone()).collect();
+                    ax_guard::match_risk_key_chord(&ks, &held)
+                }
                 _ => None,
             };
             let send_chord = match &line {
                 Line::Press { keys } => ax_guard::match_send_key_chord(keys, &held),
                 Line::Hold { key } => ax_guard::match_send_key_chord(std::slice::from_ref(key), &held),
+                Line::TimedKeys { segments } => {
+                    let ks: Vec<String> = segments.iter().map(|s| s.key.clone()).collect();
+                    ax_guard::match_send_key_chord(&ks, &held)
+                }
                 _ => None,
             };
             let pointer_review = ax_guard::needs_pointer_review(&line);
@@ -3386,6 +3551,16 @@ impl<T: Transport> Client<T> {
         {
             obj.insert("screen_x".into(), Value::String(sx.to_string()));
             obj.insert("screen_y".into(), Value::String(sy.to_string()));
+        }
+        if matches!(&line, Line::TimedKeys { .. })
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            let completed_instant = captured_post
+                .as_ref()
+                .and_then(|cp| cp.at)
+                .unwrap_or_else(Instant::now);
+            let completed_s = completed_instant.saturating_duration_since(self.started).as_secs_f64();
+            obj.insert("completed_at".into(), Value::String(format!("{completed_s:.6}")));
         }
         if self.cfg.mode == Mode::Drive
             && no_held_before

@@ -35,7 +35,16 @@
     "drag_background_settle_ms": 17,
     "drag_background_step_ms": 8,
     "drag_polyline_drive_step_ms": 8,
-    "drag_polyline_background_step_ms": 8
+    "drag_polyline_background_step_ms": 8,
+    "combo_max_actions": 12,
+    "combo_max_clicks": 6,
+    "combo_max_wait_ms": 250,
+    "timed_keys_min_ms": 20,
+    "timed_keys_max_key_ms": 3000,
+    "timed_keys_max_total_ms": 5000,
+    "timed_keys_max_concurrent": 4,
+    "timed_keys_max_segments": 16,
+    "timed_keys_whitelist": ["left", "right", "up", "down", "w", "a", "s", "d", "space", "j", "k", "l", "z", "x", "c"]
   },
   "platform_adaptations": {
     "typing": {

@@ -182,6 +182,8 @@ def moves_focus(cmd: Command) -> bool:
         # Any key but a lone modifier: arrows, Escape, letters with a held
         # Cmd (a shortcut may open a window) all may move focus.
         return a.get("key") == "all" or a.get("key") not in MODIFIER_KEYS
+    if v == "timed_keys":
+        return True
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
@@ -220,9 +222,9 @@ def keeps_app(
 
 def sends_keys(cmd: Command) -> bool:
     """A line whose input goes to the app with keyboard focus: type, press
-    (key combos included), `type #N`, `press #N` and holding a key. A release
+    (key combos included), `type #N`, `press #N`, timed_keys and holding a key. A release
     is left out: letting go must always work."""
-    if cmd.verb in ("type", "press", "el_type", "el_press"):
+    if cmd.verb in ("type", "press", "el_type", "el_press", "timed_keys"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
@@ -998,7 +1000,11 @@ class Brain:
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
-        focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
+        focus_key = (
+            (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS))
+            or (v == "hold" and a.get("key") in FOCUS_KEYS)
+            or (v == "timed_keys" and any(seg[0] in FOCUS_KEYS for seg in a.get("segments", ())))
+        )
         delete_key = (
             v == "press" and bool({normalize_key(k) or k for k in a["keys"]} & {"delete", "forwarddelete"})
         ) or (v == "hold" and (normalize_key(str(a.get("key") or "")) or a.get("key")) in {"delete", "forwarddelete"})

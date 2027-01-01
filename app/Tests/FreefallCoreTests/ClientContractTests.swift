@@ -171,6 +171,12 @@ struct ClientContractTests {
             let drag_drive_long_step_ms: Int
             let drag_background_settle_ms: Int
             let drag_background_step_ms: Int
+            let timed_keys_min_ms: Int
+            let timed_keys_max_key_ms: Int
+            let timed_keys_max_total_ms: Int
+            let timed_keys_max_concurrent: Int
+            let timed_keys_max_segments: Int
+            let timed_keys_whitelist: [String]
         }
         struct TypingMac: Decodable {
             let chunk_size: Int
@@ -731,6 +737,12 @@ struct ClientContractTests {
         #expect(CommandParser.maxTypeChars == inv.max_type_chars)
         #expect(CommandParser.maxWaitMs == inv.max_wait_ms)
         #expect(CommandParser.maxOpenChars == inv.max_open_chars)
+        #expect(CommandParser.timedKeysMinMs == inv.timed_keys_min_ms)
+        #expect(CommandParser.timedKeysMaxKeyMs == inv.timed_keys_max_key_ms)
+        #expect(CommandParser.timedKeysMaxTotalMs == inv.timed_keys_max_total_ms)
+        #expect(CommandParser.timedKeysMaxConcurrent == inv.timed_keys_max_concurrent)
+        #expect(CommandParser.timedKeysMaxSegments == inv.timed_keys_max_segments)
+        #expect(CommandParser.timedKeysWhitelist == inv.timed_keys_whitelist)
         #expect(EventPlanner.scrollPxPerLine == inv.scroll_px_per_line)
         #expect(EventPlanner.typeChunk == paramsFile.platform_adaptations.typing.macos.chunk_size)
         #expect(FinalReviewGate.defaultROIPatchRadius == inv.roi_patch_radius_px)
@@ -831,5 +843,45 @@ struct ClientContractTests {
                         "\(c.id): bare-code fallback must produce localized guidance without bare code")
             }
         }
+    }
+
+    private struct TimedInputFile: Decodable {
+        struct Case: Decodable {
+            let id: String
+            let line: String
+            let expect_ok: Bool
+            let expect_segments: [[JSONValue]]?
+        }
+        let schema: Int
+        let cases: [Case]
+    }
+
+    @Test("Swift CommandParser matches all shared timed_input_cases.json fixtures")
+    func swiftTimedInputCasesMatchSharedContract() throws {
+        let file = try Self.load("timed_input_cases.json", as: TimedInputFile.self)
+        #expect(file.schema == 1)
+        #expect(file.cases.count >= 15)
+        for c in file.cases {
+            let parsed = CommandParser.parse(c.line)
+            let isOk = parsed?.command != nil
+            #expect(isOk == c.expect_ok, "\(c.id): line=\(c.line) parsed=\(String(describing: parsed))")
+            if isOk, let cmd = parsed?.command, let expected = c.expect_segments {
+                guard case .timedKeys(let segs) = cmd else {
+                    Issue.record("\(c.id): expected .timedKeys, got \(cmd)")
+                    continue
+                }
+                #expect(segs.count == expected.count, "\(c.id): segment count mismatch")
+                for (seg, want) in zip(segs, expected) {
+                    if case .string(let k) = want[0],
+                       case .number(let s) = want[1],
+                       case .number(let d) = want[2] {
+                        #expect(seg.key == k && seg.startMs == Int(s) && seg.durationMs == Int(d), "\(c.id): mismatch")
+                    }
+                }
+            }
+        }
+        // Int.max start_ms must reject cleanly without arithmetic overflow trap, and commas are rejected.
+        #expect(CommandParser.parse("timed_keys w:9223372036854775807:20")?.command == nil)
+        #expect(CommandParser.parse("timed_keys right:0:400,d:0:400")?.command == nil)
     }
 }

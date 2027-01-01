@@ -1890,9 +1890,11 @@ def return_may_send(el: object, app: str | None = None) -> bool:
 
 
 def is_focus_key(cmd: Command) -> bool:
-    """`press` or `hold` of Space or Return: it presses whatever has focus."""
+    """`press`, `hold`, or `timed_keys` of Space or Return: it presses whatever has focus."""
     if cmd.verb == "press":
         return bool(set(cmd.args["keys"]) & FOCUS_KEYS)
+    if cmd.verb == "timed_keys":
+        return any(seg[0] in FOCUS_KEYS for seg in cmd.args.get("segments", ()))
     return cmd.verb == "hold" and cmd.args.get("key") in FOCUS_KEYS
 
 
@@ -2327,12 +2329,14 @@ class SafetyGate:
         return any(c <= keys for c in RETURN_CHORDS)
 
     def keys_down(self, cmd: Command, held: Iterable[str] = ()) -> set[str]:
-        """The keys a press or key hold puts down together, with the keys
-        already held (`hold cmd` then `press return` is Cmd+Return)."""
+        """The keys a press, key hold, or timed_keys puts down together, with
+        the keys already held (`hold cmd` then `press return` is Cmd+Return)."""
         if cmd.verb == "press":
             keys = set(cmd.args["keys"])
         elif cmd.verb == "hold" and cmd.args.get("key") != "mouse":
             keys = {cmd.args["key"]}
+        elif cmd.verb == "timed_keys":
+            keys = {seg[0] for seg in cmd.args.get("segments", ())}
         else:
             return set()
         keys |= self.held_keys(held)
@@ -2449,6 +2453,9 @@ class SafetyGate:
             # A held key goes down like a press (public #332); a modifier or a
             # navigation key alone does nothing.
             return not cmd.args.get("modifier") and cmd.args.get("key") not in SAFE_KEYS
+        if self.mode != "off" and cmd.verb == "timed_keys":
+            keys = {seg[0] for seg in cmd.args.get("segments", ())}
+            return not (keys <= SAFE_KEYS)
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:
             return False
         if cmd.verb == "press":
@@ -2648,7 +2655,7 @@ class SafetyGate:
             # explicitly concerns payment/funds transfer, while honoring BACKS_OUT when a label exists.
             if (
                 context
-                and cmd.verb in ("click", "double", "el_press", "press")
+                and (cmd.verb in ("click", "double", "el_press", "press") or is_focus_key(cmd))
                 and not (under or "").strip()
                 and not self._elements(cmd, targets)
                 and payment_risky(context)
@@ -2848,6 +2855,10 @@ class SafetyGate:
                 line = self.typed_line + ch
             else:
                 return
+        elif cmd.verb == "timed_keys":
+            if self.typed_line:
+                self.typed_overflow = True
+            return
         else:
             return
         if len(line) > TYPED_LINE_CAP:

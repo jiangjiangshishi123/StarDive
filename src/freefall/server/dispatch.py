@@ -1153,6 +1153,15 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
+        if cmd.verb == "timed_keys":
+            if s.mode != "drive":
+                return ExecResult(cmd, error="mode_unavailable")
+            if "input.timed_keys.v1" not in getattr(s, "capabilities", ()):
+                return ExecResult(cmd, error="bad_command: timed_keys requires input.timed_keys.v1 capability")
+            if self.gate is not None and (self.gate.held_keys() or self.gate.mouse_held()):
+                return ExecResult(cmd, error="bad_command: timed_keys refused while keys or mouse are held")
+            if self.gate is not None and self.gate._in_terminal_context():
+                return ExecResult(cmd, error="bad_command: timed_keys refused in terminal or launcher context")
         native_open = cmd.verb == "open" and s.platform == "windows"
         if native_open and (not windows_desktop_open(s) or not windows_app_name(cmd.args["text"])):
             return ExecResult(cmd, error="unsupported_app")
@@ -1441,7 +1450,14 @@ class WireSink(Executor):
         state_dict = getattr(s, "state", None) if native_open else None
         raw_pre_bundle = state_dict.get("frontmost_bundle") if isinstance(state_dict, dict) else None
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
-        ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
+        ack_timeout = command_ack_timeout_s(
+            cmd.verb,
+            wait_ms=(
+                cmd.args.get("ms")
+                if cmd.verb == "wait"
+                else (cmd.args.get("total_ms") if cmd.verb == "timed_keys" else None)
+            ),
+        )
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if step and step.record_command:
             step.record_command(None, reply)

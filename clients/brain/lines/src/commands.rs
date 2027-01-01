@@ -19,8 +19,8 @@ use crate::keys::{is_modifier, normalize_key, parse_combo};
 use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
-    "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "timed_keys", "wait", "inspect",
+    "say", "done", "task", "note", "point", "focus", "open", "ink", "copy",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -42,6 +42,14 @@ pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll", "ins
 pub const RECT_VERBS: &[&str] = &["inspect", "highlight", "copy"];
 pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "point", "open"];
 pub const MAX_WAIT_MS: i64 = 10_000;
+pub const TIMED_KEYS_MIN_MS: i64 = 20;
+pub const TIMED_KEYS_MAX_KEY_MS: i64 = 3_000;
+pub const TIMED_KEYS_MAX_TOTAL_MS: i64 = 5_000;
+pub const TIMED_KEYS_MAX_CONCURRENT: usize = 4;
+pub const TIMED_KEYS_MAX_SEGMENTS: usize = 16;
+pub const TIMED_KEYS_WHITELIST: &[&str] = &[
+    "left", "right", "up", "down", "w", "a", "s", "d", "space", "j", "k", "l", "z", "x", "c",
+];
 pub const MIN_COPY_PX: i64 = 8;
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_POINT_CHARS: usize = 200;
@@ -753,6 +761,87 @@ pub fn parse_line(
                 None if verb == "release" && lower(tokens[0]) == "all" => cmd("release", args! {"key" => "all"}),
                 None => bad(format!("unknown key {}", repr(tokens[0]))),
             }
+        }
+        "timed_keys" => {
+            let raw_tokens: Vec<&str> = rest.split_whitespace().collect();
+            if raw_tokens.is_empty() {
+                return bad("timed_keys needs KEY:START_MS:DURATION_MS".into());
+            }
+            if raw_tokens.len() > TIMED_KEYS_MAX_SEGMENTS {
+                return bad(format!("timed_keys supports at most {TIMED_KEYS_MAX_SEGMENTS} segments"));
+            }
+            let mut segments: Vec<Value> = Vec::with_capacity(raw_tokens.len());
+            let mut by_key: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+            let mut unique_keys: Vec<String> = Vec::new();
+            let mut total_ms: i64 = 0;
+            let mut sweep: Vec<(i64, i32)> = Vec::with_capacity(raw_tokens.len() * 2);
+            for tok in &raw_tokens {
+                let parts: Vec<&str> = tok.split(':').collect();
+                if parts.len() != 3
+                    || parts[0].is_empty()
+                    || parts[1].is_empty()
+                    || !parts[1].bytes().all(|b| b.is_ascii_digit())
+                    || parts[2].is_empty()
+                    || !parts[2].bytes().all(|b| b.is_ascii_digit())
+                {
+                    return bad(format!("invalid timed_keys segment {}", repr(tok)));
+                }
+                let Some(key) = normalize_key(parts[0], windows_keys) else {
+                    return bad(format!("timed_keys key not allowed: {}", repr(parts[0])));
+                };
+                if !TIMED_KEYS_WHITELIST.contains(&key.as_str()) {
+                    return bad(format!("timed_keys key not allowed: {}", repr(parts[0])));
+                }
+                let Ok(start_ms) = parts[1].parse::<i64>() else {
+                    return bad(format!("invalid timed_keys segment {}", repr(tok)));
+                };
+                let Ok(dur_ms) = parts[2].parse::<i64>() else {
+                    return bad(format!("invalid timed_keys segment {}", repr(tok)));
+                };
+                if !(TIMED_KEYS_MIN_MS..=TIMED_KEYS_MAX_KEY_MS).contains(&dur_ms) {
+                    return bad(format!(
+                        "timed_keys duration must be {TIMED_KEYS_MIN_MS}-{TIMED_KEYS_MAX_KEY_MS} ms"
+                    ));
+                }
+                let Some(end_ms) = start_ms.checked_add(dur_ms) else {
+                    return bad(format!("timed_keys total duration must be <= {TIMED_KEYS_MAX_TOTAL_MS} ms"));
+                };
+                if end_ms > TIMED_KEYS_MAX_TOTAL_MS {
+                    return bad(format!("timed_keys total duration must be <= {TIMED_KEYS_MAX_TOTAL_MS} ms"));
+                }
+                segments.push(json!([key, start_ms, dur_ms]));
+                by_key.entry(key.clone()).or_default().push((start_ms, end_ms));
+                if !unique_keys.contains(&key) {
+                    unique_keys.push(key);
+                }
+                if end_ms > total_ms {
+                    total_ms = end_ms;
+                }
+                sweep.push((start_ms, 1));
+                sweep.push((end_ms, -1));
+            }
+            for (key, intervals) in &mut by_key {
+                intervals.sort();
+                for pair in intervals.windows(2) {
+                    if pair[1].0 <= pair[0].1 {
+                        return bad(format!("overlapping timed_keys intervals for {}", repr(key)));
+                    }
+                }
+            }
+            sweep.sort();
+            let mut active: i32 = 0;
+            for &(_, delta) in &sweep {
+                active += delta;
+                if active > TIMED_KEYS_MAX_CONCURRENT as i32 {
+                    return bad(format!(
+                        "timed_keys exceeds max concurrent keys ({TIMED_KEYS_MAX_CONCURRENT})"
+                    ));
+                }
+            }
+            cmd(
+                "timed_keys",
+                args! {"segments" => segments, "keys" => unique_keys, "total_ms" => total_ms},
+            )
         }
         "wait" => {
             let Some(v) = nums(&tokens, 1) else {

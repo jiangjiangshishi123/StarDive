@@ -30,7 +30,20 @@ from jsonschema import Draft202012Validator
 
 from freefall.act import keys as act_keys
 from freefall.act.events import SCROLL_PX_PER_LINE, TYPE_CHUNK, HeldState, Mapping, plan_events
-from freefall.commands import MAX_STROKE_POINTS, MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
+from freefall.commands import (
+    MAX_STROKE_POINTS,
+    MAX_TYPE_CHARS,
+    MAX_WAIT_MS,
+    TIMED_KEYS_MAX_CONCURRENT,
+    TIMED_KEYS_MAX_KEY_MS,
+    TIMED_KEYS_MAX_SEGMENTS,
+    TIMED_KEYS_MAX_TOTAL_MS,
+    TIMED_KEYS_MIN_MS,
+    TIMED_KEYS_WHITELIST,
+    Command,
+    parse_line,
+)
+from freefall.stardive.dsl import COMBO_MAX_ACTIONS, COMBO_MAX_CLICKS, COMBO_MAX_WAIT_MS
 from freefall.config import (
     CWD_CONFIG_UNTRUSTED,
     LIVE_DEFAULT_CHECKPOINT_SECONDS,
@@ -278,6 +291,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "parity_matrix.json",
         "open_resolution.json",
         "plan_cases.json",
+        "timed_input_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
         "platform_forks_allowlist.json",
@@ -427,6 +441,8 @@ def _mutate_leaf_path(params: dict, dot_path: str) -> dict:
         node[leaf_key] = val + 1.5
     elif isinstance(val, str):
         node[leaf_key] = f"{val}_mutated"
+    elif isinstance(val, list):
+        node[leaf_key] = list(val) + ["__mutated__"]
     else:
         raise AssertionError(f"unsupported platform_params leaf type at {dot_path}: {type(val)}")
     return clone
@@ -469,6 +485,15 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert inv["scroll_px_per_line"] == SCROLL_PX_PER_LINE
     assert inv["focus_report_lag_s"] == FOCUS_REPORT_LAG_S
     assert inv["drag_polyline_max_points"] == MAX_STROKE_POINTS
+    assert inv["combo_max_actions"] == COMBO_MAX_ACTIONS
+    assert inv["combo_max_clicks"] == COMBO_MAX_CLICKS
+    assert inv["combo_max_wait_ms"] == COMBO_MAX_WAIT_MS
+    assert inv["timed_keys_min_ms"] == TIMED_KEYS_MIN_MS
+    assert inv["timed_keys_max_key_ms"] == TIMED_KEYS_MAX_KEY_MS
+    assert inv["timed_keys_max_total_ms"] == TIMED_KEYS_MAX_TOTAL_MS
+    assert inv["timed_keys_max_concurrent"] == TIMED_KEYS_MAX_CONCURRENT
+    assert inv["timed_keys_max_segments"] == TIMED_KEYS_MAX_SEGMENTS
+    assert list(inv["timed_keys_whitelist"]) == list(TIMED_KEYS_WHITELIST)
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
 
@@ -526,6 +551,18 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert f"<= {inv['confirm_point_tolerance_px']}" in swift_client_session
     assert f"points_within_px(point_f, d.point, {inv['confirm_point_tolerance_px']})" in rust_session
     assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
+    assert f"public static let timedKeysMinMs = {inv['timed_keys_min_ms']}" in swift_commands
+    assert f"public static let timedKeysMaxKeyMs = {inv['timed_keys_max_key_ms']:,}".replace(",", "_") in swift_commands
+    assert f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_") in swift_commands
+    assert f"public static let timedKeysMaxConcurrent = {inv['timed_keys_max_concurrent']}" in swift_commands
+    assert f"public static let timedKeysMaxSegments = {inv['timed_keys_max_segments']}" in swift_commands
+    assert f"TIMED_KEYS_MIN_MS: u64 = {inv['timed_keys_min_ms']}" in rust_lines
+    assert f"TIMED_KEYS_MAX_KEY_MS: u64 = {inv['timed_keys_max_key_ms']:,}".replace(",", "_") in rust_lines
+    assert f"TIMED_KEYS_MAX_TOTAL_MS: u64 = {inv['timed_keys_max_total_ms']:,}".replace(",", "_") in rust_lines
+    assert f"TIMED_KEYS_MAX_CONCURRENT: usize = {inv['timed_keys_max_concurrent']}" in rust_lines
+    assert f"TIMED_KEYS_MAX_SEGMENTS: usize = {inv['timed_keys_max_segments']}" in rust_lines
+    for wl_key in inv["timed_keys_whitelist"]:
+        assert f'"{wl_key}"' in swift_commands and f'"{wl_key}"' in rust_lines
     assert f"SCROLL_PX_PER_LINE: i64 = {inv['scroll_px_per_line']}" in rust_plan
     assert f"LINES_PER_NOTCH: i64 = {inv['lines_per_notch']}" in rust_plan
     assert f".clamp({inv['drag_min_steps']}, {inv['drag_max_steps']})" in rust_plan
@@ -1066,6 +1103,20 @@ def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
             if attr in exp and getattr(actual, attr) != exp[attr]:
                 return f"expected {attr}={exp[attr]!r}, got {getattr(actual, attr)!r}"
     return None
+
+
+def test_timed_input_cases_match_python_parser():
+    data = _load_json("timed_input_cases.json")
+    assert data["schema"] == 1
+    assert len(data["cases"]) >= 15
+    for case in data["cases"]:
+        parsed = parse_line(case["line"])
+        is_ok = isinstance(parsed, Command)
+        assert is_ok == case["expect_ok"], f"{case['id']}: line={case['line']!r} parsed={parsed!r}"
+        if is_ok and "expect_segments" in case:
+            assert parsed.verb == "timed_keys"
+            got = [[k, s, d] for k, s, d in parsed.args["segments"]]
+            assert got == case["expect_segments"], f"{case['id']}: got={got} want={case['expect_segments']}"
 
 
 def test_python_plan_cases_match_contract_with_bidirectional_pending():

@@ -65,7 +65,7 @@ def command_ack_timeout_s(verb: str, *, wait_ms: float | None = None) -> float:
         return 12.0
     if verb == "copy":
         return 10.0
-    if verb == "wait":
+    if verb in ("wait", "timed_keys"):
         ms = max(0.0, float(wait_ms or 0.0))
         return min(30.0, max(8.0, ms / 1000.0 + 5.0))
     return 8.0

@@ -258,6 +258,12 @@ struct SharedInvariants {
     scroll_px_per_line: i64,
     lines_per_notch: i64,
     roi_patch_radius_px: u32,
+    timed_keys_min_ms: u64,
+    timed_keys_max_key_ms: u64,
+    timed_keys_max_total_ms: u64,
+    timed_keys_max_concurrent: usize,
+    timed_keys_max_segments: usize,
+    timed_keys_whitelist: Vec<String>,
 }
 
 struct PendingTracker {
@@ -1142,6 +1148,22 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     assert_eq!(lines::MAX_TYPE_CHARS, params.shared_invariants.max_type_chars);
     assert_eq!(lines::MAX_WAIT_MS, params.shared_invariants.max_wait_ms);
     assert_eq!(lines::MAX_OPEN_CHARS, params.shared_invariants.max_open_chars);
+    assert_eq!(lines::TIMED_KEYS_MIN_MS, params.shared_invariants.timed_keys_min_ms);
+    assert_eq!(lines::TIMED_KEYS_MAX_KEY_MS, params.shared_invariants.timed_keys_max_key_ms);
+    assert_eq!(
+        lines::TIMED_KEYS_MAX_TOTAL_MS,
+        params.shared_invariants.timed_keys_max_total_ms
+    );
+    assert_eq!(
+        lines::TIMED_KEYS_MAX_CONCURRENT,
+        params.shared_invariants.timed_keys_max_concurrent
+    );
+    assert_eq!(
+        lines::TIMED_KEYS_MAX_SEGMENTS,
+        params.shared_invariants.timed_keys_max_segments
+    );
+    let wl: Vec<String> = lines::TIMED_KEYS_WHITELIST.iter().map(|s| s.to_string()).collect();
+    assert_eq!(wl, params.shared_invariants.timed_keys_whitelist);
     assert_eq!(plan::SCROLL_PX_PER_LINE, params.shared_invariants.scroll_px_per_line);
     assert_eq!(plan::LINES_PER_NOTCH, params.shared_invariants.lines_per_notch);
     assert_eq!(
@@ -2594,4 +2616,176 @@ fn cap_quit_01_rust_client_matches_self_quit_cases() {
     assert_eq!(cap["rule"], "R-QUIT-01");
     assert_eq!(cap["macos"]["status"], "implemented");
     assert_eq!(cap["windows"]["status"], "implemented");
+}
+
+#[test]
+fn timed_input_cases_and_windows_client_contract() {
+    #[derive(Deserialize)]
+    struct TimedCase {
+        id: String,
+        line: String,
+        expect_ok: bool,
+        expect_segments: Option<Vec<(String, u64, u64)>>,
+    }
+    #[derive(Deserialize)]
+    struct TimedFile {
+        schema: u32,
+        cases: Vec<TimedCase>,
+    }
+
+    let tf: TimedFile = load_contract_json("timed_input_cases.json");
+    assert_eq!(tf.schema, 1);
+    assert!(tf.cases.len() >= 15);
+    for c in &tf.cases {
+        let parsed = lines::parse(&c.line);
+        assert_eq!(parsed.is_ok(), c.expect_ok, "case {}: line={:?} parsed={parsed:?}", c.id, c.line);
+        if let (Ok(Line::TimedKeys { segments }), Some(want)) = (parsed, &c.expect_segments) {
+            let got: Vec<(String, u64, u64)> = segments
+                .into_iter()
+                .map(|s| (s.key, s.start_ms, s.duration_ms))
+                .collect();
+            assert_eq!(got, *want, "case {}", c.id);
+        }
+    }
+
+    // Verify CAP-INPUT-02 registered in parity_matrix.json on both macOS and Windows.
+    let matrix: Value = load_contract_json("parity_matrix.json");
+    let cap = matrix["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "CAP-INPUT-02")
+        .expect("parity_matrix.json missing CAP-INPUT-02");
+    assert_eq!(cap["macos"]["status"], "implemented");
+    assert_eq!(cap["windows"]["status"], "implemented");
+
+    // Verify session capability advertisement (Drive only) & timed_keys pre-dispatch guards.
+    let mut cfg_drive = ClientConfig::new("timed-keys-test");
+    cfg_drive.mode = Mode::Drive;
+    cfg_drive.platform = Some("windows".into());
+    cfg_drive.confirm_risky = false;
+    let (client_t, mut peer_t) = mem_pair();
+    let (backends, handles) = fakes::backends();
+    let mut client = Client::new(cfg_drive, client_t, backends);
+    let peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(raw)) = peer_t.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("missing session.create");
+        };
+        let env: Envelope = serde_json::from_str(&raw).unwrap();
+        let caps: Vec<String> = serde_json::from_value(env.data["capabilities"].clone()).unwrap();
+        assert!(caps.iter().any(|c| c == "input.timed_keys.v1"));
+        send_brain_event(
+            &mut peer_t,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_tk_1", "brain": "freefall/0.2" }),
+        );
+        peer_t
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+
+    // Send a valid timed_keys command in Drive mode and confirm ok + completed_at in observed.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "tk_ok", "line": "timed_keys right:0:400 d:0:400" }] }),
+    );
+    let _ = client.pump(Duration::from_millis(80)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    let (_, ok_r) = receipts
+        .iter()
+        .find(|(id, _)| id == "tk_ok")
+        .expect("missing tk_ok receipt");
+    assert_eq!(ok_r["ok"], true, "tk_ok receipt={ok_r}");
+    assert!(ok_r["observed"]["completed_at"].as_str().is_some());
+
+    // Held key conflict refused with zero delivery.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({
+            "cmds": [
+                { "cmd_id": "tk_hold", "line": "hold shift" },
+                { "cmd_id": "tk_conflict", "line": "timed_keys right:0:400" }
+            ]
+        }),
+    );
+    let _ = client.pump(Duration::from_millis(80)).unwrap();
+    let (receipts2, _) = drain_receipts_and_nacks(&mut peer);
+    let (_, conflict_r) = receipts2
+        .iter()
+        .find(|(id, _)| id == "tk_conflict")
+        .expect("missing tk_conflict receipt");
+    assert_eq!(conflict_r["ok"], false);
+    assert!(conflict_r["error"].as_str().unwrap_or("").starts_with("bad_command"));
+    // Last-command failure in batch (queue empty) must release held shift key cleanly!
+    assert!(
+        handles.held.borrow().is_empty(),
+        "held keys must be released on terminal last-command failure"
+    );
+
+    // Backend with supports_timed_keys() == false (e.g. Linux) must omit capability and refuse timed_keys zero-delivery.
+    struct NoTimedKeysInput(fakes::FakeInput);
+    impl freefall_client_core::backend::Input for NoTimedKeysInput {
+        fn name(&self) -> &'static str {
+            "no-timed-keys-fake"
+        }
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            target: Option<freefall_client_core::privacy::TargetBinding>,
+        ) -> Result<&'static str, String> {
+            self.0.post(events, mode, target)
+        }
+        fn held(&self) -> Vec<String> {
+            self.0.held()
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            self.0.release_all()
+        }
+        fn let_go(&mut self) -> Result<Vec<String>, String> {
+            self.0.let_go()
+        }
+    }
+    let mut cfg_linux = ClientConfig::new("timed-keys-linux-test");
+    cfg_linux.mode = Mode::Drive;
+    cfg_linux.platform = Some("linux".into());
+    let (client_l, mut peer_l) = mem_pair();
+    let (mut backends_l, _) = fakes::backends();
+    backends_l.input = Box::new(NoTimedKeysInput(fakes::FakeInput::default()));
+    let mut linux_client = Client::new(cfg_linux, client_l, backends_l);
+    let peer_l_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(raw)) = peer_l.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("missing session.create");
+        };
+        let env: Envelope = serde_json::from_str(&raw).unwrap();
+        let caps: Vec<String> = serde_json::from_value(env.data["capabilities"].clone()).unwrap();
+        assert!(
+            !caps.iter().any(|c| c == "input.timed_keys.v1"),
+            "backend without supports_timed_keys must not advertise input.timed_keys.v1: {caps:?}"
+        );
+        send_brain_event(
+            &mut peer_l,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_tk_linux", "brain": "freefall/0.2" }),
+        );
+        peer_l
+    });
+    linux_client.start(Duration::from_secs(2)).unwrap();
+    let mut peer_l = peer_l_handle.join().unwrap();
+    send_brain_event(
+        &mut peer_l,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "tk_linux_refused", "line": "timed_keys right:0:400" }] }),
+    );
+    let _ = linux_client.pump(Duration::from_millis(80)).unwrap();
+    let (receipts_l, _) = drain_receipts_and_nacks(&mut peer_l);
+    let (_, refused_r) = receipts_l
+        .iter()
+        .find(|(id, _)| id == "tk_linux_refused")
+        .expect("missing tk_linux_refused receipt");
+    assert_eq!(refused_r["ok"], false);
+    assert_eq!(refused_r["error"], "mode_unavailable");
+    assert_eq!(refused_r["observed"]["via"], "none");
 }

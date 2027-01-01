@@ -1131,6 +1131,16 @@ pub fn needs_focus_review(line: &Line, held: &[String]) -> bool {
             let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
             all.iter().any(|k| k == "space") && !has_mod
         }
+        Line::TimedKeys { segments } => {
+            let all: Vec<String> = segments
+                .iter()
+                .map(|s| s.key.as_str())
+                .chain(held.iter().map(String::as_str))
+                .map(normalize_key_name)
+                .collect();
+            let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
+            all.iter().any(|k| k == "space") && !has_mod
+        }
         _ => false,
     }
 }

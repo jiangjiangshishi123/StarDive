@@ -14,7 +14,7 @@ from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
-INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "timed_keys", "wait"}
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -69,6 +69,13 @@ class Executor:
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the StarDive app client"
             return res
+        if cmd.verb == "timed_keys":
+            if self.live:
+                res.error = "timed_keys needs the StarDive app client"
+                return res
+            if self.held.keys or self.held.button:
+                res.error = "bad_command: timed_keys refused while keys or mouse are held"
+                return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res

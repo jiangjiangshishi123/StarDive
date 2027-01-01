@@ -26,6 +26,13 @@ pub enum Button {
     Middle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedKeySegment {
+    pub key: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Line {
     Move {
@@ -67,6 +74,9 @@ pub enum Line {
     Release {
         key: String,
     },
+    TimedKeys {
+        segments: Vec<TimedKeySegment>,
+    },
     Wait {
         ms: u64,
     },
@@ -94,6 +104,16 @@ pub enum Line {
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
+pub const TIMED_KEYS_MIN_MS: u64 = 20;
+pub const TIMED_KEYS_MAX_KEY_MS: u64 = 3_000;
+pub const TIMED_KEYS_MAX_TOTAL_MS: u64 = 5_000;
+pub const TIMED_KEYS_MAX_CONCURRENT: usize = 4;
+pub const TIMED_KEYS_MAX_SEGMENTS: usize = 16;
+pub const TIMED_KEYS_WHITELIST: &[&str] = &[
+    "left", "right", "up", "down",
+    "w", "a", "s", "d",
+    "space", "j", "k", "l", "z", "x", "c",
+];
 
 /// Platform-aware classification of foreground close/quit shortcuts (`#632`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,6 +572,83 @@ pub fn parse(line: &str) -> Result<Line, String> {
             ms if (0..=MAX_WAIT_MS as i64).contains(&ms) => Line::Wait { ms: ms as u64 },
             _ => return Err("wait out of range".into()),
         },
+        "timed_keys" => {
+            let raw_tokens: Vec<&str> = rest.split_whitespace().collect();
+            if raw_tokens.is_empty() {
+                return Err("timed_keys needs KEY:START_MS:DURATION_MS".into());
+            }
+            if raw_tokens.len() > TIMED_KEYS_MAX_SEGMENTS {
+                return Err(format!("timed_keys accepts at most {TIMED_KEYS_MAX_SEGMENTS} segments"));
+            }
+            let mut segments: Vec<TimedKeySegment> = Vec::with_capacity(raw_tokens.len());
+            let mut per_key: std::collections::BTreeMap<String, Vec<(u64, u64)>> = std::collections::BTreeMap::new();
+            let mut events: Vec<(u64, i32)> = Vec::with_capacity(raw_tokens.len() * 2);
+            for tok in raw_tokens {
+                let mut parts = tok.split(':');
+                let (Some(raw_key), Some(raw_start), Some(raw_dur), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!("timed_keys segment {tok:?} must be KEY:START_MS:DURATION_MS"));
+                };
+                if raw_start.is_empty()
+                    || !raw_start.bytes().all(|b| b.is_ascii_digit())
+                    || raw_dur.is_empty()
+                    || !raw_dur.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(format!(
+                        "timed_keys segment {tok:?} needs integer START_MS and DURATION_MS"
+                    ));
+                }
+                let start_ms = raw_start
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid START_MS in {tok:?}"))?;
+                let duration_ms = raw_dur
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid DURATION_MS in {tok:?}"))?;
+                let key = normalize_key(raw_key).ok_or_else(|| format!("unknown key {raw_key:?}"))?;
+                if !TIMED_KEYS_WHITELIST.contains(&key.as_str()) {
+                    return Err(format!("timed_keys key {key:?} is not allowed"));
+                }
+                if !(TIMED_KEYS_MIN_MS..=TIMED_KEYS_MAX_KEY_MS).contains(&duration_ms) {
+                    return Err(format!(
+                        "timed_keys duration must be {TIMED_KEYS_MIN_MS}-{TIMED_KEYS_MAX_KEY_MS} ms"
+                    ));
+                }
+                let end_ms = start_ms
+                    .checked_add(duration_ms)
+                    .ok_or_else(|| "timed_keys total span overflow".to_string())?;
+                if end_ms > TIMED_KEYS_MAX_TOTAL_MS {
+                    return Err(format!("timed_keys total span must be <= {TIMED_KEYS_MAX_TOTAL_MS} ms"));
+                }
+                per_key.entry(key.clone()).or_default().push((start_ms, end_ms));
+                events.push((start_ms, 1));
+                events.push((end_ms, -1));
+                segments.push(TimedKeySegment {
+                    key,
+                    start_ms,
+                    duration_ms,
+                });
+            }
+            for (k, mut intervals) in per_key {
+                intervals.sort_unstable();
+                let mut prev_end: Option<u64> = None;
+                for (s, e) in intervals {
+                    if prev_end.is_some_and(|pe| s <= pe) {
+                        return Err(format!("timed_keys overlapping intervals for key {k:?}"));
+                    }
+                    prev_end = Some(e);
+                }
+            }
+            events.sort_unstable();
+            let mut active = 0_i32;
+            for (_, delta) in events {
+                active += delta;
+                if active as usize > TIMED_KEYS_MAX_CONCURRENT {
+                    return Err(format!("timed_keys exceeds {TIMED_KEYS_MAX_CONCURRENT} concurrent keys"));
+                }
+            }
+            Line::TimedKeys { segments }
+        }
         "open" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()

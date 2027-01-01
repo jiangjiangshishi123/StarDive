@@ -592,6 +592,26 @@ public final class Executor {
     /// Character ceiling for foreground `drive` AX text readback to avoid large-document IPC/copy stalls.
     static let driveTypeMaxAXChars = 32_768
     var readDriveFocusedText: (pid_t) -> DriveFocusedTextSnapshot?
+    /// Lightweight role-only AX inspection for foreground `timed_keys` safety guards
+    /// (editable text field / clickable control refusal for `space`). Zero value read.
+    public var readDriveFocusedRole: (pid_t) -> String?
+    /// Lightweight focused-window identity token for foreground `timed_keys` same-PID
+    /// window-switch detection (`CFEqual` against `kAXFocusedWindowAttribute`).
+    public var readDriveFocusedWindowToken: (pid_t) -> AnyObject?
+    static let timedKeysTerminalBundles: Set<String> = [
+        "com.apple.terminal", "com.apple.spotlight", "com.googlecode.iterm2",
+        "dev.warp.warp-stable", "dev.warp.warp", "net.kovidgoyal.kitty",
+        "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
+        "com.mitchellh.ghostty", "co.zeit.hyper", "org.tabby",
+        "com.raphaelamorim.rio", "com.termius-dmg.mac",
+    ]
+    static let timedKeysEditableRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField",
+    ]
+    static let timedKeysClickableRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXLink",
+        "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXDisclosureTriangle",
+    ]
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
     public var folderMenuSettleTimeout: Double = 0.8
@@ -614,6 +634,31 @@ public final class Executor {
         self.readDriveFocusedText = isLivePoster
             ? { pid in Self.defaultReadDriveFocusedText(pid: pid, isSecureInputEnabled: secureCheck) }
             : { _ in nil }
+        self.readDriveFocusedRole = isLivePoster
+            ? { pid in Self.defaultReadDriveFocusedRole(pid: pid, isSecureInputEnabled: secureCheck) }
+            : { _ in nil }
+        self.readDriveFocusedWindowToken = isLivePoster
+            ? { pid in Self.defaultReadDriveFocusedWindowToken(pid: pid) }
+            : { _ in nil }
+    }
+
+    private static func defaultReadDriveFocusedWindowToken(pid: pid_t) -> AnyObject? {
+        guard AXPermission.trusted else { return nil }
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.03)
+        return app.node(kAXFocusedWindowAttribute)?.element
+    }
+
+    private static func defaultReadDriveFocusedRole(
+        pid: pid_t,
+        isSecureInputEnabled: @escaping () -> Bool
+    ) -> String? {
+        guard AXPermission.trusted, !isSecureInputEnabled() else { return nil }
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        guard let focused = app.focused, focused.pid == pid else { return nil }
+        AXUIElementSetMessagingTimeout(focused.element, 0.05)
+        return focused.role
     }
 
     /// Reads ONLY role, subrole, and character count BEFORE ever touching `kAXValueAttribute`
@@ -918,6 +963,100 @@ public final class Executor {
         }
         switch mode {
         case .drive:
+            if case .timedKeys(let segments) = cmd {
+                guard held.isEmpty else {
+                    return ExecOutcome(ok: false, error: "bad_command: timed_keys refused while keys or mouse are held", via: "none", planned: planned)
+                }
+                if isSecureInputEnabled() {
+                    return ExecOutcome(ok: false, error: "post_permission_denied", via: "none",
+                                       observed: ["reason": "secure_input_active"], planned: planned)
+                }
+                let startPID = effectiveDriveFocusPID() ?? frontmostPID()
+                if let startPID, startPID == ownPID {
+                    return refuseOwnInput(planned, cursor: cursor)
+                }
+                if (sharedDisplay != nil || requireSharedDisplay), let startPID, !acceptsSharedDisplayKey(startPID) {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none", planned: planned)
+                }
+                if let bundle = frontmostBundleID()?.lowercased(), Self.timedKeysTerminalBundles.contains(bundle) {
+                    return ExecOutcome(ok: false, error: "bad_command: timed_keys refused in terminal or launcher", via: "none", planned: planned)
+                }
+                if let startPID, let role = readDriveFocusedRole(startPID) {
+                    if Self.timedKeysEditableRoles.contains(role) {
+                        return ExecOutcome(ok: false, error: "bad_command: timed_keys refused in editable text field", via: "none", planned: planned)
+                    }
+                    if segments.contains(where: { $0.key == "space" }) && Self.timedKeysClickableRoles.contains(role) {
+                        return ExecOutcome(ok: false, error: "bad_command: timed_keys space refused on clickable control", via: "none", planned: planned)
+                    }
+                }
+                let totalMs = segments.map(\.endMs).max() ?? 0
+                let hardDeadline = clock.now() + Double(totalMs) / 1000.0 + 0.25
+                let hasSpace = segments.contains(where: { $0.key == "space" })
+                let startWindow = startPID.flatMap { readDriveFocusedWindowToken($0) }
+                let focusAlive: () -> Bool = { [unowned self] in
+                    guard let startPID, startPID > 0 else { return true }
+                    guard (self.effectiveDriveFocusPID() ?? self.frontmostPID()) == startPID else { return false }
+                    if let startWindow {
+                        guard let curWindow = self.readDriveFocusedWindowToken(startPID),
+                              CFEqual(curWindow, startWindow) else { return false }
+                    }
+                    return true
+                }
+                let timedKeyPreDown: () -> Bool = { [unowned self] in
+                    if self.poster is CGEventPoster && self.clock.now() > hardDeadline { return false }
+                    if !focusAlive() { return false }
+                    // Re-check focused role before delayed keyDown (e.g. delayed `space` or newly focused text field).
+                    if let startPID, let role = self.readDriveFocusedRole(startPID) {
+                        if Self.timedKeysEditableRoles.contains(role) { return false }
+                        if hasSpace && Self.timedKeysClickableRoles.contains(role) { return false }
+                    }
+                    if self.poster is CGEventPoster && self.clock.now() > hardDeadline { return false }
+                    return true
+                }
+                let leaseCheck: () throws -> Void = { [unowned self] in
+                    if self.cancelled { throw CancellationError() }
+                    if let veto = self.activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
+                    if self.isSecureInputEnabled() { throw SecureInputActive() }
+                    if !focusAlive() { throw TargetLeftFront() }
+                    if self.poster is CGEventPoster && self.clock.now() > hardDeadline {
+                        throw CancellationError()
+                    }
+                }
+                let sentBefore = postedCount
+                let startAt = clock.now()
+                let completedAt: Double
+                do {
+                    completedAt = try postAll(
+                        planned,
+                        to: .system,
+                        beforeKey: timedKeyPreDown,
+                        sleepSliceMs: 10,
+                        duringSleep: leaseCheck,
+                        sleepDeadline: poster is CGEventPoster ? hardDeadline : nil,
+                        recordLastKeyUp: true
+                    ) ?? clock.now()
+                } catch is SecureInputActive {
+                    let count = postedCount - sentBefore
+                    return ExecOutcome(
+                        ok: false,
+                        error: "post_permission_denied",
+                        via: count > 0 ? "hid-events" : "none",
+                        postedAt: count > 0 ? clock.now() : nil,
+                        observed: count > 0 ? ["reason": "secure_input_active", "posted": String(count)] : ["reason": "secure_input_active"],
+                        planned: planned
+                    )
+                } catch {
+                    return postingFailure(error, since: sentBefore, via: "hid-events", at: clock.now(), planned: planned, cursor: cursor, targetError: Self.targetChanged)
+                }
+                let finalAt = max(startAt, completedAt)
+                return ExecOutcome(
+                    ok: true,
+                    via: "hid-events",
+                    postedAt: finalAt,
+                    observed: ["completed_at": String(format: "%.6f", finalAt), "posted": String(postedCount - sentBefore)],
+                    planned: planned
+                )
+            }
             // Drive retains the physical gesture. Never use the first click
             // of a bound directory request to activate another application.
             var beforeDown: (() -> Bool)?
@@ -1086,15 +1225,40 @@ public final class Executor {
         return !cancelled
     }
 
+    /// Sleeps up to `ms` milliseconds in `sliceMs` slices while polling `cancelled`
+    /// and a Deadman `check` closure so focus loss / secure input / cancel releases keys immediately.
+    @discardableResult
+    func waitCancelableChecked(ms: Int, sliceMs: Int = 10, deadline: Double? = nil, check: () throws -> Void) throws -> Bool {
+        var remaining = max(0, ms)
+        let stepMs = max(1, sliceMs)
+        while remaining > 0 {
+            if cancelled { return false }
+            try check()
+            var slice = min(stepMs, remaining)
+            if let deadline {
+                let leftMs = Int(((deadline - clock.now()) * 1000.0).rounded(.down))
+                if leftMs <= 0 { throw CancellationError() }
+                slice = min(slice, leftMs)
+            }
+            usleep(useconds_t(slice) * 1000)
+            remaining -= slice
+        }
+        if cancelled { return false }
+        try check()
+        return true
+    }
+
     /// `beforeKey`: checked before each key down and unicode chunk; false
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Drive scoped shortcuts: the frame recipient's pid).
-    /// Returns the drop timestamp for drags. A frame showing motion while
-    /// the button is still down cannot show the result of the drop.
+    /// Returns the drop timestamp for drags, or final `keyUp` timestamp when `recordLastKeyUp` is true.
     @discardableResult
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
-                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
+                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil,
+                 sleepSliceMs: Int = 20, duringSleep: (() throws -> Void)? = nil,
+                 sleepDeadline: Double? = nil,
+                 recordLastKeyUp: Bool = false) throws -> Double? {
         let typedText = evs.compactMap { $0.kind == .unicode ? $0.text : nil }.joined()
         let activePeriodGuard = (!typedText.isEmpty && PeriodSubstitutionGuard.needsGuard(for: typedText))
             ? periodSubstitutionGuard : nil
@@ -1102,6 +1266,7 @@ public final class Executor {
         defer { if periodGuardEntered { activePeriodGuard?.end() } }
 
         var droppedAt: Double?
+        var lastKeyUpAt: Double?
         var prevKind: OSEvent.Kind?
         var lastUnicodeScopeCheck: (pid: pid_t?, at: Double)?
         do {
@@ -1165,9 +1330,16 @@ public final class Executor {
                 }
                 if e.kind == .sleep {
                     if poster is CGEventPoster {
-                        guard waitCancelable(ms: e.ms) else { throw CancellationError() }
+                        if let duringSleep {
+                            guard try waitCancelableChecked(ms: e.ms, sliceMs: sleepSliceMs, deadline: sleepDeadline, check: duringSleep) else {
+                                throw CancellationError()
+                            }
+                        } else {
+                            guard waitCancelable(ms: e.ms) else { throw CancellationError() }
+                        }
                     } else {
                         if cancelled { throw CancellationError() }
+                        if let duringSleep { try duringSleep() }
                         try poster.post(e, to: target)
                     }
                     continue
@@ -1181,6 +1353,9 @@ public final class Executor {
                         droppedAt = clock.now()
                     }
                     try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
+                    if recordLastKeyUp, e.kind == .keyUp {
+                        lastKeyUpAt = clock.now()
+                    }
                     let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                     stateLock.withLock {
                         _postedCount += 1
@@ -1201,7 +1376,7 @@ public final class Executor {
                     }
                 }
             }
-            return droppedAt
+            return recordLastKeyUp ? (lastKeyUpAt ?? droppedAt) : droppedAt
         } catch {
             releaseAll()
             throw error
@@ -1233,6 +1408,8 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned)
             }
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
+        case .timedKeys:
+            return fail("mode_unavailable")
         case .inspect:
             guard let p = cursor else { return fail("no_target_app") }
             if sharedDisplay != nil || requireSharedDisplay {

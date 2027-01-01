@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§3.3 CAP-INPUT-02) & protocol/client-contract/platform_params.json,timed_input_cases.json — keep Brain/macOS/Windows symmetric
 """StarDive autoregressive plain-text line DSL and incremental stream parser.
 
 Design goals:
@@ -15,12 +16,43 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..act.keys import MODIFIERS, normalize_key, parse_combo
-from ..commands import _SMART, _unquote
-from ..draw import Bad, _quoted
-from ..draw import tokens as _draw_tokens
+from freefall.act.keys import MODIFIERS, normalize_key, parse_combo
+from freefall.commands import (
+    MAX_TYPE_CHARS,
+    TIMED_KEYS_MAX_CONCURRENT,
+    TIMED_KEYS_MAX_KEY_MS,
+    TIMED_KEYS_MAX_SEGMENTS,
+    TIMED_KEYS_MAX_TOTAL_MS,
+    TIMED_KEYS_MIN_MS,
+    TIMED_KEYS_WHITELIST_SET,
+    _SMART,
+    _unquote,
+)
+from freefall.draw import Bad, _quoted
+from freefall.draw import tokens as _draw_tokens
 
 StreamEventKind = Literal["begin", "delta", "ready", "cancelled"]
+
+COMBO_MAX_ACTIONS = 12
+COMBO_MAX_CLICKS = 6
+COMBO_MAX_WAIT_MS = 250
+
+_COMBO_CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
+_COMBO_ALLOWED_VERBS = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "move",
+        "drag",
+        "type",
+        "key",
+        "hold_key",
+        "release_key",
+        "timed_keys",
+        "wait",
+    }
+)
 
 VERBS = frozenset(
     {
@@ -35,6 +67,8 @@ VERBS = frozenset(
         "key",
         "hold_key",
         "release_key",
+        "timed_keys",
+        "combo",
         "copy",
         "wait",
         "inspect",
@@ -469,6 +503,206 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
     return f"{first}\n{body}"
 
 
+def _validate_timed_key_segments(segments: list[tuple[str, int, int]]) -> tuple[tuple[str, int, int], ...] | None:
+    """Validate canonical `(key, start_ms, dur_ms)` segments against shared timed-key invariants."""
+    if not segments or len(segments) > TIMED_KEYS_MAX_SEGMENTS:
+        return None
+    per_key: dict[str, list[tuple[int, int]]] = {}
+    sweep: list[tuple[int, int]] = []
+    out: list[tuple[str, int, int]] = []
+    for raw_key, start_ms, dur_ms in segments:
+        norm = normalize_key(raw_key)
+        if not norm or norm in MODIFIERS or norm not in TIMED_KEYS_WHITELIST_SET:
+            return None
+        if start_ms < 0 or dur_ms < TIMED_KEYS_MIN_MS or dur_ms > TIMED_KEYS_MAX_KEY_MS:
+            return None
+        end_ms = start_ms + dur_ms
+        if end_ms > TIMED_KEYS_MAX_TOTAL_MS:
+            return None
+        out.append((norm, start_ms, dur_ms))
+        per_key.setdefault(norm, []).append((start_ms, end_ms))
+        sweep.append((start_ms, 1))
+        sweep.append((end_ms, -1))
+    for intervals in per_key.values():
+        intervals.sort()
+        prev_end = -1
+        for s, e in intervals:
+            if s <= prev_end:
+                return None
+            prev_end = e
+    sweep.sort()
+    active = 0
+    for _t, delta in sweep:
+        active += delta
+        if active > TIMED_KEYS_MAX_CONCURRENT:
+            return None
+    return tuple(out)
+
+
+def _format_timed_keys_raw(segments: tuple[tuple[str, int, int], ...]) -> str:
+    return "timed_keys " + " ".join(f"{k}:{s}:{d}" for k, s, d in segments)
+
+
+def _parse_timed_key_group(token: str) -> list[str] | None:
+    """Parse `KEY` or `K1+K2[+...]` for timed keyboard holds against Option A whitelist."""
+    parts = [p.strip() for p in token.split("+")]
+    if not parts or any(not p for p in parts) or len(parts) > TIMED_KEYS_MAX_CONCURRENT:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        norm = normalize_key(part)
+        if not norm or norm in MODIFIERS or norm not in TIMED_KEYS_WHITELIST_SET or norm in seen:
+            return None
+        seen.add(norm)
+        out.append(norm)
+    return out
+
+
+def _compile_combo_keys(lines: list[str]) -> tuple[ActionCommand | None, str]:
+    """Compile a closed `combo keys ... end` timeline into one canonical `timed_keys` command."""
+    cursor = 0
+    press_seq = 0
+    open_keys: dict[str, tuple[int, int]] = {}
+    ordered_segments: list[tuple[int, int, str, int]] = []  # (start_ms, press_seq, key, dur_ms)
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        verb, rest, _ = _command_parts(stripped)
+        if verb == "wait":
+            if not re.fullmatch(r"[0-9]+", rest.strip()):
+                return None, "invalid_combo_keys_wait"
+            ms = int(rest.strip())
+            if ms <= 0 or cursor + ms > TIMED_KEYS_MAX_TOTAL_MS:
+                return None, "combo_keys_span_exceeded"
+            cursor += ms
+            continue
+        if verb == "hold_key":
+            toks = rest.strip().rstrip(".").split()
+            if len(toks) == 1:
+                keys = _parse_timed_key_group(toks[0])
+                if keys is None:
+                    return None, "invalid_timed_key"
+                for k in keys:
+                    if k in open_keys:
+                        return None, "overlapping_timed_key"
+                    open_keys[k] = (cursor, press_seq)
+                    press_seq += 1
+                if len(open_keys) > TIMED_KEYS_MAX_CONCURRENT:
+                    return None, "timed_keys_concurrency_exceeded"
+                continue
+            if len(toks) == 2 and re.fullmatch(r"[0-9]+", toks[1]):
+                keys = _parse_timed_key_group(toks[0])
+                dur_ms = int(toks[1])
+                if keys is None:
+                    return None, "invalid_timed_key"
+                if any(k in open_keys for k in keys):
+                    return None, "overlapping_timed_key"
+                if dur_ms < TIMED_KEYS_MIN_MS or dur_ms > TIMED_KEYS_MAX_KEY_MS:
+                    return None, "timed_keys_duration_out_of_range"
+                if cursor + dur_ms > TIMED_KEYS_MAX_TOTAL_MS:
+                    return None, "combo_keys_span_exceeded"
+                for k in keys:
+                    ordered_segments.append((cursor, press_seq, k, dur_ms))
+                    press_seq += 1
+                cursor += dur_ms
+                continue
+            return None, "invalid_combo_keys_line"
+        if verb == "release_key":
+            toks = rest.strip().rstrip(".").split()
+            if len(toks) != 1:
+                return None, "invalid_combo_keys_line"
+            keys = _parse_timed_key_group(toks[0])
+            if keys is None:
+                return None, "invalid_timed_key"
+            for k in keys:
+                if k not in open_keys:
+                    return None, "unopened_timed_key_release"
+                start_ms, seq = open_keys.pop(k)
+                dur_ms = cursor - start_ms
+                if dur_ms < TIMED_KEYS_MIN_MS or dur_ms > TIMED_KEYS_MAX_KEY_MS:
+                    return None, "timed_keys_duration_out_of_range"
+                ordered_segments.append((start_ms, seq, k, dur_ms))
+            continue
+        return None, "disallowed_combo_keys_verb"
+    if open_keys:
+        return None, "unclosed_timed_key"
+    ordered_segments.sort(key=lambda item: (item[0], item[1]))
+    segments = [(k, start_ms, dur_ms) for start_ms, _seq, k, dur_ms in ordered_segments]
+    validated = _validate_timed_key_segments(segments)
+    if validated is None:
+        return None, "invalid_timed_keys"
+    total_ms = max(s + d for _k, s, d in validated)
+    return ActionCommand(
+        "timed_keys", {"segments": validated, "total_ms": total_ms}, raw=_format_timed_keys_raw(validated)
+    ), ""
+
+
+def _compile_combo_block(lines: list[str]) -> tuple[ActionCommand | None, str]:
+    """Compile and pre-validate a closed `combo ... end` action batch strictly."""
+    actions: list[ActionCommand] = []
+    click_count = 0
+    open_mods: list[str] = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cmd = parse_dsl_line(stripped)
+        if cmd is None:
+            return None, "invalid_combo_line"
+        if cmd.verb not in _COMBO_ALLOWED_VERBS:
+            return None, "disallowed_combo_verb"
+        if cmd.verb == "key":
+            if open_mods:
+                return None, "combo_held_modifier_with_key"
+            raw_combo = str(cmd.args.get("combo", "")).strip()
+            compact = "".join(raw_combo.split())
+            if not compact:
+                return None, "invalid_combo_key"
+            if (
+                compact.lower() not in ("+", "plus")
+                and parse_combo(compact) is None
+                and not (len(raw_combo) == 1 and raw_combo.isprintable() and not raw_combo.isspace())
+            ):
+                return None, "invalid_combo_key"
+        elif cmd.verb == "wait":
+            _v, rest, _ = _command_parts(stripped)
+            if not re.fullmatch(r"[0-9]+", rest.strip()):
+                return None, "invalid_combo_wait"
+            ms = int(rest.strip())
+            if ms > COMBO_MAX_WAIT_MS:
+                return None, "combo_wait_exceeded"
+            cmd = ActionCommand("wait", {"ms": ms}, raw=stripped)
+        elif cmd.verb in _COMBO_CLICK_VERBS:
+            click_count += 1
+            if click_count > COMBO_MAX_CLICKS:
+                return None, "combo_clicks_exceeded"
+        elif cmd.verb == "type":
+            text = str(cmd.args.get("text", ""))
+            if not text or len(text) > MAX_TYPE_CHARS:
+                return None, "combo_type_too_long"
+        elif cmd.verb == "hold_key":
+            mod = str(cmd.args.get("key", ""))
+            if mod in open_mods:
+                return None, "duplicate_combo_modifier_hold"
+            open_mods.append(mod)
+        elif cmd.verb == "release_key":
+            mod = str(cmd.args.get("key", ""))
+            if mod not in open_mods:
+                return None, "unmatched_combo_modifier_release"
+            open_mods.remove(mod)
+        actions.append(cmd)
+        if len(actions) > COMBO_MAX_ACTIONS:
+            return None, "combo_actions_exceeded"
+    if not actions:
+        return None, "empty_combo"
+    if open_mods:
+        return None, "unclosed_combo_modifier"
+    raw = "combo\n" + "\n".join(a.raw for a in actions) + "\nend"
+    return ActionCommand("combo", {"actions": tuple(actions)}, raw=raw), ""
+
+
 def parse_dsl_line(line: str) -> ActionCommand | None:
     """Parse one plain-text StarDive DSL line into a normalized ActionCommand.
 
@@ -598,12 +832,37 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if raw_key[:1].translate(_SMART) in "\"'":
             raw_key = _parse_single_quoted(raw_key) or ""
         toks = raw_key.split()
+        if verb == "hold_key" and len(toks) == 2 and re.fullmatch(r"[0-9]+", toks[1]):
+            keys = _parse_timed_key_group(toks[0])
+            dur_ms = int(toks[1])
+            if keys is None:
+                return None
+            segs = _validate_timed_key_segments([(k, 0, dur_ms) for k in keys])
+            if segs is None:
+                return None
+            return ActionCommand("timed_keys", {"segments": segs, "total_ms": dur_ms}, raw=raw)
         if len(toks) != 1:
             return None
         norm = normalize_key(toks[0])
         if norm not in MODIFIERS:
             return None
         return ActionCommand(verb, {"key": norm}, raw=raw)
+
+    if verb == "timed_keys":
+        toks = rest.strip().split()
+        if not toks or len(toks) > TIMED_KEYS_MAX_SEGMENTS:
+            return None
+        raw_segs: list[tuple[str, int, int]] = []
+        for tok in toks:
+            parts = tok.split(":")
+            if len(parts) != 3 or not re.fullmatch(r"[0-9]+", parts[1]) or not re.fullmatch(r"[0-9]+", parts[2]):
+                return None
+            raw_segs.append((parts[0], int(parts[1]), int(parts[2])))
+        segs = _validate_timed_key_segments(raw_segs)
+        if segs is None:
+            return None
+        total_ms = max(s + d for _k, s, d in segs)
+        return ActionCommand("timed_keys", {"segments": segs, "total_ms": total_ms}, raw=raw)
 
     if verb == "wait":
         nums = _NUM_RE.search(rest)
@@ -806,6 +1065,11 @@ class DSLStreamParser:
         self._active_verb: str | None = None
         self._emitted_len = 0
         self._unclosed_quote: str | None = None
+        self._in_combo = False
+        self._combo_keys_mode = False
+        self._combo_lines: list[str] = []
+        self._combo_id: int | None = None
+        self._combo_error: str | None = None
 
     def feed(self, chunk: str) -> list[StreamActionEvent]:
         events: list[StreamActionEvent] = []
@@ -835,6 +1099,17 @@ class DSLStreamParser:
                 )
             )
             self._reset_active()
+        if self._in_combo:
+            cid = self._combo_id or self._next_id
+            events.append(
+                StreamActionEvent(
+                    kind="cancelled",
+                    action_id=cid,
+                    verb="combo",
+                    reason=self._combo_error or "truncated_combo",
+                )
+            )
+            self._reset_combo()
         self._buf = ""
         self._unclosed_quote = None
         return events
@@ -850,6 +1125,17 @@ class DSLStreamParser:
                     reason=reason,
                 )
             )
+        if self._in_combo:
+            cid = self._combo_id or self._next_id
+            events.append(
+                StreamActionEvent(
+                    kind="cancelled",
+                    action_id=cid,
+                    verb="combo",
+                    reason=reason,
+                )
+            )
+            self._reset_combo()
         self._reset_active()
         self._buf = ""
         self._unclosed_quote = None
@@ -860,9 +1146,16 @@ class DSLStreamParser:
         self._active_verb = None
         self._emitted_len = 0
 
+    def _reset_combo(self) -> None:
+        self._in_combo = False
+        self._combo_keys_mode = False
+        self._combo_lines = []
+        self._combo_id = None
+        self._combo_error = None
+
     def _inspect_partial(self, partial: str) -> list[StreamActionEvent]:
         events: list[StreamActionEvent] = []
-        if self._unclosed_quote is not None:
+        if self._unclosed_quote is not None or self._in_combo:
             return events
         stripped = partial.lstrip()
         if not stripped or stripped.startswith("#") or stripped.startswith("```"):
@@ -898,6 +1191,65 @@ class DSLStreamParser:
         events: list[StreamActionEvent] = []
         if self._unclosed_quote is not None:
             self._unclosed_quote = _scan_quote_state(line, self._unclosed_quote)
+            return events
+
+        raw_stripped = line.strip()
+        if self._in_combo:
+            low = raw_stripped.strip("`").strip().lower()
+            if low == "end":
+                cid = self._combo_id or self._next_id
+                keys_mode = self._combo_keys_mode
+                buffered = list(self._combo_lines)
+                err = self._combo_error
+                self._reset_combo()
+                if err:
+                    events.append(StreamActionEvent("cancelled", cid, "combo", reason=err))
+                    return events
+                compiled, reason = _compile_combo_keys(buffered) if keys_mode else _compile_combo_block(buffered)
+                if compiled is None:
+                    events.append(StreamActionEvent("cancelled", cid, "combo", reason=reason or "invalid_combo"))
+                    return events
+                events.append(StreamActionEvent(kind="begin", action_id=cid, verb=compiled.verb))
+                events.append(StreamActionEvent(kind="ready", action_id=cid, verb=compiled.verb, command=compiled))
+                return events
+            if low == "combo" or low.startswith("combo "):
+                self._combo_error = "nested_combo"
+                return events
+            if raw_stripped.startswith("```"):
+                return events
+            self._combo_lines.append(line)
+            return events
+
+        verb_peek, rest_peek, _ = _command_parts(raw_stripped)
+        if verb_peek == "combo":
+            if self._active_id is not None:
+                events.append(
+                    StreamActionEvent(
+                        kind="cancelled",
+                        action_id=self._active_id,
+                        verb=self._active_verb or "",
+                        reason="parse_rejected",
+                    )
+                )
+                self._reset_active()
+            cid = self._next_id
+            self._next_id += 1
+            rest_low = rest_peek.strip().lower()
+            if rest_low == "":
+                self._in_combo = True
+                self._combo_keys_mode = False
+                self._combo_lines = []
+                self._combo_id = cid
+                self._combo_error = None
+                return events
+            if rest_low == "keys":
+                self._in_combo = True
+                self._combo_keys_mode = True
+                self._combo_lines = []
+                self._combo_id = cid
+                self._combo_error = None
+                return events
+            events.append(StreamActionEvent("cancelled", cid, "combo", reason="invalid_combo_header"))
             return events
 
         cmd = parse_dsl_line(line)

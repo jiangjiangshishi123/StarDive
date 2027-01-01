@@ -30,6 +30,18 @@ public struct DragPoint: Equatable, Sendable {
     public init(x: Int, y: Int) { self.x = x; self.y = y }
 }
 
+public struct TimedKeySegment: Equatable, Sendable {
+    public let key: String
+    public let startMs: Int
+    public let durationMs: Int
+    public init(key: String, startMs: Int, durationMs: Int) {
+        self.key = key
+        self.startMs = startMs
+        self.durationMs = durationMs
+    }
+    public var endMs: Int { startMs + durationMs }
+}
+
 public enum Command: Equatable, Sendable {
     case move(x: Int, y: Int)
     case click(x: Int, y: Int, button: MouseButton, count: Int)
@@ -42,6 +54,7 @@ public enum Command: Equatable, Sendable {
     case release(key: String)  // "all" releases everything
     case holdMouse(button: MouseButton)
     case releaseMouse
+    case timedKeys(segments: [TimedKeySegment])
     case wait(ms: Int)
     case inspect(x: Int, y: Int, w: Int, h: Int)
     case say(text: String)
@@ -95,6 +108,7 @@ public enum Command: Equatable, Sendable {
         case .press: return "press"
         case .hold, .holdMouse: return "hold"
         case .release, .releaseMouse: return "release"
+        case .timedKeys: return "timed_keys"
         case .wait: return "wait"
         case .inspect: return "inspect"
         case .say: return "say"
@@ -113,7 +127,7 @@ public enum Command: Equatable, Sendable {
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "copy"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "timed_keys", "scroll", "focus", "open", "copy"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -142,9 +156,20 @@ public struct ParsedLine: Equatable, Sendable {
 public enum CommandParser {
     public static let maxWaitMs = 10_000
     public static let maxTypeChars = 2_000
+    public static let timedKeysMinMs = 20
+    public static let timedKeysMaxKeyMs = 3_000
+    public static let timedKeysMaxTotalMs = 5_000
+    public static let timedKeysMaxConcurrent = 4
+    public static let timedKeysMaxSegments = 16
+    public static let timedKeysWhitelist: [String] = [
+        "left", "right", "up", "down",
+        "w", "a", "s", "d",
+        "space", "j", "k", "l", "z", "x", "c",
+    ]
+    public static let timedKeysWhitelistSet: Set<String> = Set(timedKeysWhitelist)
     static let inkVerbs: Set<String> = DrawParser.verbs
     static let verbs: Set<String> = Set([
-        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
+        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "timed_keys",
         "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
@@ -411,6 +436,63 @@ public enum CommandParser {
             if verb == "release", first.lowercased() == "all" { return ok(.release(key: "all")) }
             guard let key = Keys.normalize(first) else { return bad("unknown key '\(first)'") }
             return ok(verb == "hold" ? .hold(key: key) : .release(key: key))
+        case "timed_keys":
+            let rawTokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard !rawTokens.isEmpty else { return bad("timed_keys needs KEY:START_MS:DURATION_MS") }
+            if rawTokens.count > timedKeysMaxSegments {
+                return bad("timed_keys accepts at most \(timedKeysMaxSegments) segments")
+            }
+            var segments: [TimedKeySegment] = []
+            var perKey: [String: [(Int, Int)]] = [:]
+            var events: [(Int, Int)] = []
+            for tok in rawTokens {
+                let parts = tok.split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.count == 3 else {
+                    return bad("timed_keys segment '\(tok)' must be KEY:START_MS:DURATION_MS")
+                }
+                let rawKey = String(parts[0])
+                let rawStart = String(parts[1])
+                let rawDur = String(parts[2])
+                guard !rawStart.isEmpty, rawStart.allSatisfy(\.isASCII), rawStart.allSatisfy(\.isNumber),
+                      !rawDur.isEmpty, rawDur.allSatisfy(\.isASCII), rawDur.allSatisfy(\.isNumber),
+                      let startMs = Int(rawStart), let durationMs = Int(rawDur) else {
+                    return bad("timed_keys segment '\(tok)' needs integer START_MS and DURATION_MS")
+                }
+                guard let key = Keys.normalize(rawKey) else { return bad("unknown key '\(rawKey)'") }
+                if Keys.isModifier(key) || !timedKeysWhitelistSet.contains(key) {
+                    return bad("timed_keys key '\(key)' is not allowed")
+                }
+                if durationMs < timedKeysMinMs || durationMs > timedKeysMaxKeyMs {
+                    return bad("timed_keys duration must be \(timedKeysMinMs)-\(timedKeysMaxKeyMs) ms")
+                }
+                let (endMs, overflow) = startMs.addingReportingOverflow(durationMs)
+                if overflow || endMs > timedKeysMaxTotalMs {
+                    return bad("timed_keys total span must be <= \(timedKeysMaxTotalMs) ms")
+                }
+                segments.append(TimedKeySegment(key: key, startMs: startMs, durationMs: durationMs))
+                perKey[key, default: []].append((startMs, endMs))
+                events.append((startMs, 1))
+                events.append((endMs, -1))
+            }
+            for (k, intervals) in perKey {
+                let sorted = intervals.sorted { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+                var prevEnd = -1
+                for (s, e) in sorted {
+                    if s <= prevEnd {
+                        return bad("timed_keys overlapping intervals for key '\(k)'")
+                    }
+                    prevEnd = e
+                }
+            }
+            events.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+            var active = 0
+            for (_, delta) in events {
+                active += delta
+                if active > timedKeysMaxConcurrent {
+                    return bad("timed_keys exceeds \(timedKeysMaxConcurrent) concurrent keys")
+                }
+            }
+            return ok(.timedKeys(segments: segments))
         case "wait":
             guard let v = nums(tokens, 1) else { return bad("wait needs MS") }
             if !(0...maxWaitMs).contains(v[0]) { return bad("wait must be 0-\(maxWaitMs) ms") }

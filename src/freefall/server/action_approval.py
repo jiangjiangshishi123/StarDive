@@ -99,7 +99,7 @@ def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None
     elif cmd.verb == "open":
         text = cmd.args["text"]
         return text.strip().lower().startswith(("https://", "http://")) and sensitive(text)
-    elif cmd.verb in ("press", "hold", "release"):
+    elif cmd.verb in ("press", "hold", "release", "timed_keys"):
         if not keys & {"return", "space"} and cmd.args.get("key") != "mouse":
             return False
     elif cmd.verb not in ("click", "double", "drag", "el_press"):

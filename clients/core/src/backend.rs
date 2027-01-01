@@ -278,6 +278,12 @@ pub struct Inspection {
 }
 
 pub trait Input {
+    /// Can execute bounded timed keyboard holds (`input.timed_keys.v1`) with <= 10 ms
+    /// cancelable sleep slices and Deadman focus/secure-input release guarantees.
+    fn supports_timed_keys(&self) -> bool {
+        false
+    }
+
     /// Can activate an installed display name and recheck its foreground window.
     fn supports_open_app(&self) -> bool {
         false
