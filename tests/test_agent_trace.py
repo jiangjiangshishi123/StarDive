@@ -11,9 +11,11 @@ from typing import AsyncIterator
 from PIL import Image
 
 from freefall.agent_trace import (
+    DEFAULT_REPORT_CHAR_BUDGET,
     MAX_LINE_LEN,
     filter_diagnostic_log_lines,
     format_agent_trace,
+    format_diagnostic_log_sections,
     normalize_receipt,
     sanitize_agent_trace_line,
 )
@@ -648,3 +650,143 @@ def test_agent_trace_supports_roi_combo_timed_keys_cancel_why_and_barge_counters
         "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_coa=abc",
     ):
         assert sanitize_agent_trace_line(bad) is None, bad
+
+
+def _load_windows_bridge_module(monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    fake_native = types.ModuleType("native")
+    for fn in (
+        "apps",
+        "dismissible_dialog",
+        "focus_bound_app",
+        "prepare_bound_app",
+        "screens",
+        "u",
+        "unhide_window",
+        "windows",
+    ):
+        setattr(fake_native, fn, lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "native", fake_native)
+
+    bridge_path = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "bridge.py"
+    spec = importlib.util.spec_from_file_location("stardive_win_bridge_budget_test", bridge_path)
+    assert spec and spec.loader
+    bridge = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
+    spec.loader.exec_module(bridge)
+    return bridge
+
+
+def test_format_diagnostic_log_sections_active_session_budget_and_client_early_errors():
+    brain_lines = [
+        format_agent_trace(
+            ts="2026-12-29T08:00:00Z",
+            agent="stardive",
+            sid="a1b2c3d4",
+            turn=1,
+            step=i,
+            idx=i,
+            ev="step",
+            **{"in": "voice"},
+            mode="drive",
+            tier="inspect",
+            inspect_src="model",
+            hires="ok",
+            src="2048x1280",
+            sent="1792x1120",
+            tiles=1960,
+            wire_b=210000,
+            verbs=["click"],
+            ctrl="observe",
+            rcpt=["dispatched"],
+            ttft_ms=24,
+            dur_ms=145,
+            in_tok=1800,
+            out_tok=16,
+        )
+        for i in range(1, 301)
+    ]
+    rotated_brain = [f"ERROR old_brain1_line_{i} " + ("b" * 90) for i in range(1, 181)]
+    client_lines = []
+    for i in range(1, 201):
+        if i == 12:
+            client_lines.append("ERROR stardive early_client_err_12 hook_failed=1")
+        elif i == 35:
+            client_lines.append("WARNING stardive early_client_warn_35 audio_reset=1")
+        else:
+            client_lines.append(f"stardive client_info_seq_{i} " + ("x" * 70))
+    rotated_client = [f"stardive old_client1_seq_{i} " + ("y" * 70) for i in range(1, 121)]
+
+    header = "StarDive Diagnostic Report (Windows)\nmode: drive"
+    extra = format_diagnostic_log_sections(
+        [
+            ("stardive-brain.log", "\n".join(brain_lines) + "\n"),
+            ("stardive-brain.1.log", "\n".join(rotated_brain) + "\n"),
+            ("desktop-client.log", "\n".join(client_lines) + "\n"),
+            ("desktop-client.1.log", "\n".join(rotated_client) + "\n"),
+        ],
+        header_chars=len(header),
+        max_chars=DEFAULT_REPORT_CHAR_BUDGET,
+    )
+    report = "\n".join([header, *extra])
+
+    assert len(report) <= DEFAULT_REPORT_CHAR_BUDGET
+    assert "--- stardive-brain.log: " in report
+    assert "left out (newest tail) ---" in report
+    assert "step=300 idx=300" in report
+    assert "step=299 idx=299" in report
+    assert "step=1 idx=1" not in report
+    assert report.index("step=299 idx=299") < report.index("step=300 idx=300")
+
+    assert "--- desktop-client.log: " in report
+    assert "early_client_err_12" in report
+    assert "early_client_warn_35" in report
+    assert "…(earlier info lines omitted)…" in report
+    assert "client_info_seq_200" in report
+    assert report.index("early_client_err_12") < report.index("early_client_warn_35") < report.index("client_info_seq_200")
+
+    assert "--- stardive-brain.1.log:" not in report
+    assert "--- desktop-client.1.log:" not in report
+    assert "old_brain1_line_" not in report
+    assert "--- omitted older logs (size cap): stardive-brain.1.log, desktop-client.1.log ---" in report
+
+
+def test_windows_build_diagnostic_report_budget_active_and_crash_restart(monkeypatch, tmp_path):
+    bridge = _load_windows_bridge_module(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(bridge, "_saved_secrets_for_redaction", lambda: [])
+
+    log_dir = tmp_path / ".stardive" / "logs"
+    log_dir.mkdir(parents=True)
+
+    # 1. Crash & restart: 1-line stardive-brain.log + 200-line stardive-brain.1.log with Traceback + 200-line desktop-client.log.
+    (log_dir / "stardive-brain.log").write_text("brain listening on ws://127.0.0.1:8765/v1/session\n", encoding="utf-8")
+    crash_lines = [f"ERROR pre_crash_event_{i} " + ("p" * 80) for i in range(1, 196)] + [
+        "Traceback (most recent call last):",
+        f'  File "{tmp_path}/brain/session.py", line 211, in step',
+        "    raise RuntimeError()",
+        "RuntimeError: win_brain_crash_traceback_marker",
+    ]
+    (log_dir / "stardive-brain.1.log").write_text("\n".join(crash_lines) + "\n", encoding="utf-8")
+    client_lines = [f"stardive win_client_hb_{i} " + ("z" * 70) for i in range(1, 201)]
+    (log_dir / "desktop-client.log").write_text("\n".join(client_lines) + "\n", encoding="utf-8")
+
+    report = bridge.build_diagnostic_report({"mode": "drive", "provider": "raixis", "scope": "screen"})["report"]
+    assert len(report) <= DEFAULT_REPORT_CHAR_BUDGET
+    assert "StarDive Diagnostic Report (Windows)" in report
+    assert "--- stardive-brain.log: 1 lines kept, 0 left out ---" in report
+    assert "--- stardive-brain.1.log: " in report
+    assert "Traceback (most recent call last):" in report
+    assert "RuntimeError: win_brain_crash_traceback_marker" in report
+    assert report.index("Traceback (most recent call last):") < report.index("RuntimeError: win_brain_crash_traceback_marker")
+    assert "--- desktop-client.log: " in report
+    assert "win_client_hb_200" in report
+    assert str(tmp_path) not in report
+
+    compact = bridge.compact_diagnostic_report(report, max_chars=1900)
+    assert len(compact) <= 1900
+    assert "StarDive Diagnostic Report (Windows)" in compact
+    assert "RuntimeError: win_brain_crash_traceback_marker" in compact

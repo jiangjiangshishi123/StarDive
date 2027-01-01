@@ -812,6 +812,21 @@ class TaskProgress:
                     return True
         return False
 
+    def _has_seen_fine_state_this_rev(
+        self,
+        grid: bytes | None,
+        page_key: tuple[str, str],
+        *,
+        fine_hash: str,
+    ) -> bool:
+        if not fine_hash:
+            return False
+        sig = self._visit_signature(grid, page_key, fine_hash=fine_hash, small_local_change=True)
+        if not sig:
+            return False
+        visits = self._page_visits.get(sig)
+        return bool(visits and self.artifact_rev in visits)
+
     def _record_visit_and_check_revisit_loop(
         self,
         grid: bytes | None,
@@ -874,8 +889,9 @@ class TaskProgress:
 
         Full-screen JPEG hashes vary on every live desktop frame due to cursor position,
         clock ticks, or overlay animations; tracking the click trajectory catches both
-        single-point repeat hammering (k=1: >=3 consecutive clicks on the same spot,
-        while allowing 2 legitimate clicks) and multi-button misclick-and-clear loops (k=2..4).
+        single-point repeat hammering (k=1: >=4 consecutive clicks on the same spot,
+        while allowing up to 3 legitimate stepper clicks such as zoom/volume x3) and
+        multi-button misclick-and-clear loops (k=2..4).
         When frame dimensions are known, physical `AVOID_RADIUS_PX` prevents adjacent dense
         high-DPI controls from being merged as the same button.
         """
@@ -887,8 +903,8 @@ class TaskProgress:
         n = len(trail)
         if len(sizes) != n:
             sizes = [None] * max(0, n - len(sizes)) + sizes[-n:]
-        # Period k=1: >=3 consecutive clicks on the exact same spot without coarse screen progress.
-        if n >= 3 and all(_click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in (n - 3, n - 2)):
+        # Period k=1: >=4 consecutive clicks on the exact same spot without coarse screen progress.
+        if n >= 4 and all(_click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in (n - 4, n - 3, n - 2)):
             return True
         # Period k=2..4: a multi-button sequence repeated twice back-to-back.
         for period in (2, 3, 4):
@@ -1302,11 +1318,12 @@ class TaskProgress:
             local_grid_changed = _local_grid_delta(
                 resolved_before_luma, resolved_after_luma, before_rgb, after_rgb
             )
-            fine_jpeg_changed = bool(fine_hash and before_fine_hash and fine_hash != before_fine_hash)
-            has_distinct_local_delta = local_grid_changed or (
-                fine_jpeg_changed
-                and not _only_clock_corner_changed(resolved_before_luma, resolved_after_luma, before_rgb, after_rgb)
+            only_clock_corner = _only_clock_corner_changed(
+                resolved_before_luma, resolved_after_luma, before_rgb, after_rgb
             )
+            fine_jpeg_changed = bool(fine_hash and before_fine_hash and fine_hash != before_fine_hash)
+            novel_fine_hash = bool(fine_hash and (not before_fine_hash or fine_hash != before_fine_hash))
+            has_distinct_local_delta = local_grid_changed or (fine_jpeg_changed and not only_clock_corner)
             interactive_local_delta = bool(
                 is_interactive_control
                 and verified_pixel_change
@@ -1354,8 +1371,42 @@ class TaskProgress:
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             no_progress = not changed and not page_changed and not novel_note_written
+            pure_click_reverted = bool(
+                is_pure_click_step
+                and small_local_change
+                and not no_visual_change
+                and has_distinct_local_delta
+                and (
+                    self._matches_earlier_interactive_revert(
+                        resolved_after_luma,
+                        after_rgb,
+                        pkey,
+                        fine_hash=fine_hash,
+                        grid_tracks_motion=local_grid_changed,
+                    )
+                    or self._has_seen_fine_state_this_rev(
+                        after_rgb or resolved_after_luma,
+                        pkey,
+                        fine_hash=fine_hash,
+                    )
+                )
+            )
+            progressive_click_step = bool(
+                is_pure_click_step
+                and small_local_change
+                and verified_pixel_change
+                and not no_visual_change
+                and not background_animation
+                and not no_progress
+                and not only_clock_corner
+                and has_distinct_local_delta
+                and novel_fine_hash
+                and not pure_click_reverted
+            )
             stalled_or_local = (
-                False if interactive_active_progress else (no_progress or background_animation or small_local_change)
+                False
+                if (interactive_active_progress or progressive_click_step)
+                else (no_progress or background_animation or small_local_change)
             )
             if action_sig and self.consecutive_same_action > 0:
                 if stalled_or_local:
@@ -1576,7 +1627,7 @@ class TaskProgress:
                             if self._pending_inspect is None:
                                 self._pending_inspect = ("watchdog", None)
                             self._pending_watchdog_hint = msg
-                if resolved_after_luma is not None or pkey[0] or (interactive_local_delta and fine_hash):
+                if resolved_after_luma is not None or pkey[0] or fine_hash:
                     self._state_ring.append(
                         StateFingerprint(
                             step_id=self._ring_step_seq,
@@ -1942,8 +1993,12 @@ class TaskProgress:
                 zone.prompted = True
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
-                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}。"
-                    "请在全屏高清图上核对目标和状态；若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，否则改用更小范围 inspect X Y W H 精确定位或换路径。"
+                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}；"
+                    "请在全屏高清图上核对目标和状态。"
+                )
+                hints.append(
+                    f"提示：同一位置已连续点击 {zone.hits} 次未生效{reason}，若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，"
+                    "否则改用更小范围 inspect X Y W H 精确定位或换路径。"
                 )
         if self._pending_watchdog_hint:
             hints.append(self._pending_watchdog_hint)
