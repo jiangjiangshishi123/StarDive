@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from freefall.live.qwen_readonly import ReadonlyView
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.base import TurnTelemetry
@@ -25,6 +26,7 @@ class _Commit:
     frame: ScaledFrame | None
     user_text: str
     on_delta: Callable[[str], Awaitable[None] | None] | None
+    readonly_view: ReadonlyView | None = None
 
 
 @dataclass
@@ -420,6 +422,7 @@ class LazyTransport:
         frame: ScaledFrame | None = None,
         user_text: str = "",
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        readonly_view: ReadonlyView | None = None,
     ) -> TurnTelemetry:
         await self._wait_clear_done(epoch)
         key = (epoch, utterance_id)
@@ -440,7 +443,7 @@ class LazyTransport:
             if not t or t.key != key or t.committing:
                 raise ValueError("inactive turn")
             t.committing = True
-            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta))
+            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta, readonly_view))
         try:
             result = await t.task
             if t.failure:
@@ -464,6 +467,7 @@ class LazyTransport:
             user_text=request.user_text,
             audio_pcm=audio_pcm,
             required_prefix_bytes=t.size,
+            **({"readonly_view": request.readonly_view} if request.readonly_view is not None else {}),
         ):
             self._check(t)
             if request.on_delta:
