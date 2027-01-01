@@ -240,6 +240,10 @@ def test_qwen_direct_emits_per_step_inspect_and_2048_traces_without_private_text
     assert "caps=frame_inspect,tile_grid" in session_start[0]
     assert "model=raixis:qwen3.8-omni-flash-realtime" in session_start[0]
 
+    timing_lines = [ln for ln in trace_lines if "ev=timing" in ln]
+    assert "step_cause=initial" in timing_lines[0]
+    assert "step_cause=inspect" in timing_lines[1]
+    assert all("step_cause=" not in ln for ln in step_lines)
     assert len(step_lines) == 4
     # Step 1: cruise frame, model outputs inspect
     assert "tier=cruise" in step_lines[0]
@@ -370,6 +374,8 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
                 "brain listening on ws://127.0.0.1:8765/v1/session",
                 "private line with Dana and " + secret,
                 valid_trace,
+                "agent.trace agent=stardive ev=timing step_cause=verify_done",
+                "agent.trace agent=stardive ev=timing step_cause=leaked",
                 'agent.trace ts=2026-12-25T06:40:01Z agent=stardive ev=step note="leaked"',
                 f"ERROR provider refused key {secret}",
                 "task 3 done: Paid Dana 999 dollars",
@@ -383,7 +389,8 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
     res = bridge.build_diagnostic_report({"mode": "drive", "provider": "raixis", "scope": "screen"})
     report = res["report"]
     assert "StarDive Diagnostic Report (Windows)" in report
-    assert "--- desktop-service.log: 4 lines kept, 2 left out ---" in report
+    assert "--- desktop-service.log: 5 lines kept, 3 left out ---" in report
+    assert "agent.trace agent=stardive ev=timing step_cause=verify_done" in report
     assert valid_trace in report
     assert "ERROR provider refused key [redacted]" in report
     assert "task 3 done" in report

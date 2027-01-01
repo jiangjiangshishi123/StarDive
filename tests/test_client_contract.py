@@ -680,6 +680,21 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     return accessed
 
 
+def test_live_step_causes_are_optional_closed_and_content_free():
+    from freefall.agent_trace import STEP_CAUSES, format_agent_trace, sanitize_agent_trace_line
+
+    fixture = _load_json("live_step_cause_cases.json")
+    allowed = fixture["accepted"]
+    assert STEP_CAUSES == {line.split("step_cause=")[1] for line in allowed if "step_cause=" in line}
+    for line in allowed:
+        assert sanitize_agent_trace_line(line) == line
+    for line in fixture["rejected"]:
+        assert sanitize_agent_trace_line(line) is None
+    for value in ("private_label", "10,20", {"args": "private_label"}):
+        line = format_agent_trace(agent="stardive", ev="timing", step_cause=value)
+        assert "private_label" not in line and "10,20" not in line and "step_cause=" not in line
+
+
 def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     params = _load_json("platform_params.json")
     sources = _load_platform_param_sources()

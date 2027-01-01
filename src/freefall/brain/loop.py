@@ -2218,11 +2218,8 @@ class Brain:
         async def local_stream():
             yield "\n".join(local_lines or self._directory_lines) + "\n"
 
-        stream = (
-            local_stream()
-            if local_lines or self._directory_lines
-            else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
-        )
+        turn_task = asyncio.current_task()
+        stream = None
         replan_task = None
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else True
         if replan:
@@ -2289,7 +2286,17 @@ class Brain:
         guard = StreamGuard()
 
         async def read_stream() -> None:
-            nonlocal cut, stopped
+            nonlocal cut, stopped, stream
+            # A verdict can cancel _turn after this reader was queued but before
+            # _turn resumes to cancel its children. Don't open a stream in that gap.
+            if (turn_task is not None and turn_task.cancelling()) or self._stopping():
+                stopped = True
+                return
+            stream = (
+                local_stream()
+                if local_lines or self._directory_lines
+                else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+            )
             line_start: float | None = None
             async for raw_chunk in stream:
                 now = self.clock.now()
@@ -2819,10 +2826,10 @@ class Brain:
             for _, el in sorted(t.elements.items())
         )
 
-    def _app_window_signature(self, frame: Frame | None) -> tuple | None:
+    def _app_window_signature(self, frame: Frame | None, *, include_front: bool = True) -> tuple | None:
         if frame is None:
             return None
-        front = self.frontmost_app()
+        front = self.frontmost_app() if include_front else None
         wins = frame.meta.get("windows")
         if isinstance(wins, list):
             wins = tuple(tuple(w) if isinstance(w, list) else w for w in wins)
@@ -3443,7 +3450,75 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
-    async def _early_done(self, *, accept_frame: Callable[[Frame], bool] | None = None) -> float | None:
+    def _early_target(self, frame: Frame | None) -> tuple | None:
+        if frame is None:
+            return None
+        # The app client already reports its foreground target. A fixed-budget
+        # CLI run must not add an OS lookup or decode the screen for this check.
+        include_front = self.cfg.app_client or self._opened is not None
+        return (
+            self._app_window_signature(frame, include_front=include_front),
+            frame.display,
+            frame.meta.get("display"),
+            frame.meta.get("crop_region"),
+        )
+
+    def _early_view_current(
+        self,
+        source: Frame | None,
+        target: tuple | None,
+        evidence: Frame | None,
+        points: list[tuple[float, float] | None],
+    ) -> bool:
+        """A score covers the frame actually judged. A held plan still needs its original view."""
+        if source is None or evidence is None or self._frames_held_now():
+            return False
+        frames = self.ring.latest(1 << 16)
+        start = next((i for i, frame in enumerate(frames) if frame is source), None)
+        if start is None:
+            return False
+        previous = None
+        for frame in frames[start:]:
+            if (
+                frame.meta.get("discarded")
+                or not self._shows_input(frame)
+                or (self.frame_ready and not self.frame_ready(frame))
+                or self._early_target(frame) != target
+            ):
+                return False
+            if frame is evidence:
+                previous = frame
+            elif previous is not None and frame.jpeg != previous.jpeg:
+                # An unrelated clock may tick. Never exempt an unknown change
+                # or one near a click, even when its total area is small.
+                rect = frame.meta.get("changed_rect")
+                if not isinstance(rect, list) or len(rect) != 4 or not all(type(v) is int for v in rect):
+                    return False
+                x, y, w, h = rect
+                if not (0 <= x < x + w <= frame.width and 0 <= y < y + h <= frame.height):
+                    return False
+                if not self._small_change(frame, source) or not points:
+                    return False
+                near = REPEAT_NEAR_PX
+                for point in points:
+                    if point is None or (x - near <= point[0] <= x + w + near and y - near <= point[1] <= y + h + near):
+                        return False
+                previous = frame
+        return previous is not None
+
+    async def _discard_held_turn(self, task: asyncio.Task[tuple[int, bool]]) -> None:
+        task.cancel()
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            self._hold = None
+
+    async def _early_done(
+        self,
+        *,
+        accept_frame: Callable[[Frame], bool] | None = None,
+        on_score: Callable[[Frame], None] | None = None,
+    ) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
@@ -3470,6 +3545,8 @@ class Brain:
             )
             if not answers or answers[0].probability is None:
                 return None
+            if on_score is not None:
+                on_score(target_frame)
             self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
             return answers[0].probability
 
@@ -3740,7 +3817,7 @@ class Brain:
             result.turns = turn
             self._trace_turn = turn
             self._progress(phase="plan", frame=getattr(self.ring.newest(), "seq", None))
-            early = None
+            early_points = None
             early_verified_p: float | None = None
             if (
                 self._turn_mutated
@@ -3754,7 +3831,7 @@ class Brain:
                 # judges it; the planner's commands wait for the answer.
                 self._held_reply = False
                 self._hold = asyncio.Event()
-                early = asyncio.create_task(self._early_done())
+                early_points = self._turn_points
             self._copied_this_turn = False
             self._turn_mutated = False
             self._refused_turn = False
@@ -3784,29 +3861,56 @@ class Brain:
                 step_attempt = 0
             with step_request_context(step_request_id, step_attempt):
                 turn_task = asyncio.create_task(self._turn(turn))
-            if early is not None:
+            if early_points is not None:
+                evidence = first
+                target = self._early_target(first)
+
+                def eligible(frame: Frame, expected=target) -> bool:
+                    # A replacement window must not even enter a visual recheck.
+                    return (
+                        not frame.meta.get("discarded")
+                        and (self.frame_ready is None or self.frame_ready(frame))
+                        and self._early_target(frame) == expected
+                    )
+
+                def scored(frame: Frame) -> None:
+                    nonlocal evidence
+                    evidence = frame
+
                 try:
-                    p = await early
+                    # The planner is runnable as soon as verification suspends.
+                    # An immediate verdict can cancel it before its first instruction.
+                    p = await self._early_done(accept_frame=eligible, on_score=scored)
+                    self._progress(check="early", score=p, threshold=self.cfg.early_done_threshold)
+                    verified = p is not None and p >= self.cfg.early_done_threshold
+                    discard = verified and not self._held_reply
+                    current = self._early_view_current(first, target, evidence if discard else first, early_points)
                 except BaseException:
-                    turn_task.cancel()
-                    await asyncio.gather(turn_task, return_exceptions=True)
+                    await self._discard_held_turn(turn_task)
                     raise
-                self._progress(check="early", score=p, threshold=self.cfg.early_done_threshold)
-                if p is not None and p >= self.cfg.early_done_threshold:
-                    if not self._held_reply or self._stopping():
-                        turn_task.cancel()
-                        await asyncio.gather(turn_task, return_exceptions=True)
-                        self._hold = None
-                        if self.killswitch.stopped:
-                            result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
-                            break
-                        if self.interrupted.is_set():
-                            continue  # let the normal takeover path re-check the screen
-                        self._log("early_done", turn=turn, p=p)
-                        result.status, result.verified_p = "done", p
-                        result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                        result.turns -= 1  # that planner turn was abandoned before it acted
+                if discard or not current or self._stopping():
+                    await self._discard_held_turn(turn_task)
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                         break
+                    if self.interrupted.is_set():
+                        continue  # let the normal takeover path re-check the screen
+                    if self._out_of_time():
+                        break
+                    result.turns -= 1  # that planner turn was abandoned before it acted
+                    if (
+                        not discard
+                        or not current
+                        or not self._early_view_current(first, target, evidence, early_points)
+                    ):
+                        result.status = "unverified"
+                        result.error = "The view changed during verification. Check the result before retrying."
+                        break
+                    self._log("early_done", turn=turn, p=p)
+                    result.status, result.verified_p = "done", p
+                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                    break
+                if verified:
                     early_verified_p = p
                 self._hold.set()
                 self._hold = None

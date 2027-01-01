@@ -46,6 +46,8 @@ PARITY_MATRIX_REL = "protocol/client-contract/parity_matrix.json"
 CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
+        "src/freefall/agent_trace.py",
+        "src/freefall/brain/loop.py",
         "src/freefall/commands.py",
         "src/freefall/open_links.py",
         "src/freefall/config.py",
@@ -78,6 +80,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "app/Sources/FreefallCore/Safety.swift",
         "app/Sources/FreefallCore/EndpointIntegrity.swift",
         "app/Sources/FreefallCore/Disclosure.swift",
+        "app/Sources/FreefallCore/DiagnosticReport.swift",
         "app/Sources/FreefallCore/BrainLaunch.swift",
         "app/Sources/FreefallCore/OpenTarget.swift",
         "app/Sources/FreefallClient/ClientSession.swift",
@@ -101,6 +104,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/core/src/disclosure.rs",
         "clients/core/src/session.rs",
         "clients/core/src/cursor_aura.rs",
+        "clients/windows-app/bridge.py",
         "clients/windows/src/catalog.rs",
         "clients/windows/src/win/catalog.rs",
         "clients/windows/src/win/launch.rs",
