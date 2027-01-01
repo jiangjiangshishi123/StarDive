@@ -293,54 +293,39 @@ def test_page_revisit_beyond_short_ring_tolerates_low_bit_and_clock_noise(channe
     assert progress.consume_inspect_flag() == ("watchdog", None)
 
 
-def test_single_point_repeat_small_clicks_allow_two_and_intercept_on_third():
-    """Two consecutive clicks on the same spot with small local updates are allowed
-    (e.g. typing '00' or pressing backspace twice), while the 3rd triggers click_cycle Watchdog
+def test_single_point_repeat_small_clicks_allow_three_and_intercept_on_fourth():
+    """Up to 3 consecutive clicks on the same spot with small local updates are allowed
+    (e.g. zoom in 3x / volume +3), while the 4th triggers click_cycle Watchdog
     even if an intervening click had no_visual_change."""
     same_luma = bytes([120] * 1024)
-    jpegs = [_jpeg(320, 200, (120, 120, 120 + i)) for i in range(6)]
+    jpegs = [_jpeg(320, 200, (120, 120, 120 + i)) for i in range(7)]
 
-    # Case 1: 3 consecutive small-change clicks on the same spot -> 1st & 2nd pass, 3rd intercepts.
+    # Case 1: 4 consecutive small-change clicks on the same spot -> 1st..3rd pass, 4th intercepts.
     progress = TaskProgress()
     progress.seed_initial_state(jpegs[0], frame_luma=same_luma, page_key=("App", "Main"))
-    v1 = progress.evaluate_step(
-        verbs=["click"],
-        before_jpeg=jpegs[0],
-        after_jpeg=jpegs[1],
-        before_luma=same_luma,
-        after_luma=same_luma,
-        page_key=("App", "Main"),
-        verified_pixel_change=True,
-        click_points=[(500, 600)],
-    )
-    v2 = progress.evaluate_step(
-        verbs=["click"],
-        before_jpeg=jpegs[1],
-        after_jpeg=jpegs[2],
-        before_luma=same_luma,
-        after_luma=same_luma,
-        page_key=("App", "Main"),
-        verified_pixel_change=True,
-        click_points=[(504, 598)],
-    )
-    v3 = progress.evaluate_step(
-        verbs=["click"],
-        before_jpeg=jpegs[2],
-        after_jpeg=jpegs[3],
-        before_luma=same_luma,
-        after_luma=same_luma,
-        page_key=("App", "Main"),
-        verified_pixel_change=True,
-        click_points=[(502, 601)],
-    )
-    assert v1.progressed and not v1.is_cycle
-    assert v2.progressed and not v2.is_cycle
-    assert v3.is_cycle and v3.stall_reason == "click_cycle"
-    assert "[Watchdog]" in v3.watchdog_hint
+    verdicts = []
+    for idx, pt in enumerate([(500, 600), (504, 598), (502, 601), (501, 599)]):
+        verdicts.append(
+            progress.evaluate_step(
+                verbs=["click"],
+                before_jpeg=jpegs[idx],
+                after_jpeg=jpegs[idx + 1],
+                before_luma=same_luma,
+                after_luma=same_luma,
+                page_key=("App", "Main"),
+                verified_pixel_change=True,
+                click_points=[pt],
+            )
+        )
+    assert verdicts[0].progressed and not verdicts[0].is_cycle
+    assert verdicts[1].progressed and not verdicts[1].is_cycle
+    assert verdicts[2].progressed and not verdicts[2].is_cycle
+    assert verdicts[3].is_cycle and verdicts[3].stall_reason == "click_cycle"
+    assert "[Watchdog]" in verdicts[3].watchdog_hint
     assert progress.consume_inspect_flag() == ("watchdog", None)
 
-    # Case 2: Alternating small-change -> no_visual_change -> small-change on same spot
-    # must still catch on the 3rd total same-spot click.
+    # Case 2: Alternating small-change -> no_visual_change -> small-change -> small-change on same spot
+    # must still catch on the 4th total same-spot click.
     alt = TaskProgress()
     alt.seed_initial_state(jpegs[0], frame_luma=same_luma, page_key=("App", "Main"))
     a1 = alt.evaluate_step(
@@ -374,10 +359,77 @@ def test_single_point_repeat_small_clicks_allow_two_and_intercept_on_third():
         verified_pixel_change=True,
         click_points=[(500, 600)],
     )
+    a4 = alt.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[2],
+        after_jpeg=jpegs[3],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(500, 600)],
+    )
     assert a1.progressed and not a1.is_cycle
     assert not a2.is_cycle
-    assert a3.is_cycle and a3.stall_reason == "click_cycle"
+    assert a3.progressed and not a3.is_cycle
+    assert a4.is_cycle and a4.stall_reason == "click_cycle"
     assert alt.consume_inspect_flag() == ("watchdog", None)
+
+
+def test_same_zone_click_hint_keeps_roi_recovery_line_after_fullscreen_strip():
+    """`same_zone_click` hint separates global-coord guidance from ROI-safe shortcut/inspect guidance."""
+    from freefall.live.qwen_direct import _strip_fullscreen_review_lines
+
+    progress = TaskProgress()
+    frame = _jpeg(1000, 1000, (120, 120, 120))
+    cmd = ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500")
+    progress.observe_click(cmd, frame_jpeg=frame, frame_w=1000, frame_h=1000, receipt="effect_unknown", failed=True)
+    progress.observe_click(cmd, frame_jpeg=frame, frame_w=1000, frame_h=1000, receipt="effect_unknown", failed=True)
+    full_hint = progress.next_hint(frame)
+    assert "(500, 500)" in full_hint and "全屏高清图" in full_hint and "同一区域" in full_hint
+    assert "effect_unknown" in full_hint and "px" not in full_hint
+
+    roi_hint = _strip_fullscreen_review_lines(full_hint)
+    assert roi_hint != ""
+    assert "整屏坐标" not in roi_hint and "全屏高清图" not in roi_hint
+    assert "inspect X Y W H" in roi_hint and "key" in roi_hint
+
+
+def test_funnel_drill_region_norm_avoids_tiny_4k_retina_crop_while_preserving_strict_narrowing():
+    """4K/4.5K/5K Retina L1->L2 drill keeps >=330 norm context on roomy parents while shrinking compact parents."""
+    from freefall.stardive.vision import compute_funnel_drill_region_norm
+
+    # Roomy L1 (500x500) on 4.5K iMac / 4K UHD / 5K Studio Display -> lifted to 330x330 (~2x context vs old 242x242).
+    l1_parent = (250.0, 250.0, 500.0, 500.0)
+    for w, h in ((4480, 2520), (3840, 2160), (5120, 2880)):
+        x, y, rw, rh = compute_funnel_drill_region_norm(w, h, (500, 500), l1_parent)
+        assert rw == rh == 330, f"{w}x{h} got {(x, y, rw, rh)}"
+        assert rw < 450 and rw < l1_parent[2] and rh < l1_parent[3]
+        assert x >= 250 and x + rw <= 750 and y >= 250 and y + rh <= 750
+
+    # Compact parent (<= 360) still narrows proportionally rather than pinning at 330.
+    compact_parent = (300.0, 300.0, 360.0, 360.0)
+    cx, cy, cw, ch = compute_funnel_drill_region_norm(4480, 2520, (480, 480), compact_parent)
+    assert cw == ch < 300
+    assert cx >= 300 and cx + cw <= 660 and cy >= 300 and cy + ch <= 660
+
+    tiny_parent = (300.0, 300.0, 330.0, 330.0)
+    tx, ty, tw, th = compute_funnel_drill_region_norm(3840, 2160, (465, 465), tiny_parent)
+    assert tw == th < 260
+    assert tx >= 300 and tx + tw <= 630 and ty >= 300 and ty + th <= 630
+
+
+def test_default_system_prompt_rule1_silences_ambient_noise_with_bare_done():
+    """Rule 1 instructs returning only a bare `done` line for ambient noise, coughing, fillers, or side chatter."""
+    import re
+
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+
+    m = re.search(r"(?m)^1\.\s+(.*?)(?=^2\.\s|\Z)", DEFAULT_SYSTEM_PROMPT, re.S)
+    assert m is not None
+    rule1 = m.group(1)
+    assert "ambient noise" in rule1 and "coughing" in rule1 and "StarDive" in rule1
+    assert "bare `done`" in rule1
 
 
 def test_bare_verb_receipts_never_false_trip_repeat_action_loop():

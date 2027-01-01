@@ -297,11 +297,12 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
         adapter = _ScriptedRealtimeAdapter(
             [
                 "click 160 120\n",  # step 0 (cruise) -> intercepted by pre_click_roi
-                "type linqinghe\n",  # step 1 (roi=1) -> allowed contact lookup in 收件人
-                "click 300 260\n",  # step 2 (roi=1) -> select autocomplete contact (focus stays in 收件人)
-                "type 测试一下\n",  # step 3 (roi=1) -> MUST BE BLOCKED (focus_in_recipient_field) & exit ROI!
-                "click 500 650\n",  # step 4 (full-screen inspect!) -> click Body area (focus moves to 正文)
-                "type 测试一下\n",  # step 5 -> now in 正文, MUST SUCCEED!
+                "click 300 220\n",  # step 1 (roi=1) -> real click into 收件人 input box
+                "type linqinghe\n",  # step 2 (roi=1) -> allowed contact lookup in 收件人
+                "click 300 260\n",  # step 3 (roi=1) -> select autocomplete contact (focus stays in 收件人)
+                "type 测试一下\n",  # step 4 (roi=1) -> MUST BE BLOCKED (focus_in_recipient_field) & exit ROI!
+                "click 500 650\n",  # step 5 (full-screen inspect!) -> click Body area (focus moves to 正文)
+                "type 测试一下\n",  # step 6 -> now in 正文, MUST SUCCEED!
                 "done 已填好收件人与正文\n",
             ]
         )
@@ -328,9 +329,9 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
     # Focus note surfaced on step 0 and sticky ROI carried region summary on step 2/3
     assert any('label="收件人"' in t for t in adapter.texts)
     assert any("当前仅含整屏" in t for t in adapter.texts)
-    # Step 3's premature body `type 测试一下` was blocked BEFORE OS dispatch and exited ROI to full-screen!
+    # Step 4's premature body `type 测试一下` was blocked BEFORE OS dispatch and exited ROI to full-screen!
     assert any("防误填拦截" in t for t in adapter.texts)
-    assert adapter.crop_regions[4] is None, (
+    assert adapter.crop_regions[5] is None, (
         f"expected full-screen frame after recipient guard, got {adapter.crop_regions}"
     )
     # Exact OS commands: typed contact once, clicked autocomplete, clicked body, typed body ONCE (never into 收件人!)
@@ -3037,3 +3038,851 @@ def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscre
     px_x, px_y = [int(v) for v in clicks[0].split()[1:3]]
     assert abs(px_x - round(0.15 * 1376)) <= 4
     assert abs(px_y - round(0.15 * 896)) <= 4
+
+
+def test_hollow_action_done_refusal_desktop_intent_history_and_context_dialogue():
+    from freefall.stardive.context import ContextManager, DEFAULT_SYSTEM_PROMPT
+    from freefall.stardive.focus_policy import (
+        looks_like_done_refusal_or_blocker,
+        looks_like_hollow_action_done,
+        looks_like_hollow_deliverable_done,
+        looks_like_hollow_promise_done,
+    )
+    from freefall.stardive.intent import has_desktop_action_intent, references_history
+
+    # 1. Relaxed hollow deliverable done (optional 为您/为你/帮您/帮你, < 160 chars, <= 1 newline)
+    assert looks_like_hollow_deliverable_done("已制定好5天4晚的成都行程。") is True
+    assert looks_like_hollow_deliverable_done("已经整理好全部会议纪要。\n请查看。") is True
+    assert looks_like_hollow_deliverable_done("已整理好行程。\nDay 1: 抵达。\nDay 2: 游玩。") is False
+    assert looks_like_hollow_deliverable_done("已为您制定好行程：" + "详" * 160) is False
+    assert looks_like_hollow_deliverable_done("已完成") is False
+    assert looks_like_hollow_promise_done("已完成") is False
+
+    # 2. Honest refusal / blocker detection
+    for refusal in (
+        "无法切换到3D视图，请先打开地图应用。",
+        "未能打开目标窗口，需要手动操作。",
+        "找不到保存按钮，尚未执行保存。",
+        "没有打开该页面，请自行登录。",
+        "Couldn't switch to 3D view; button not found.",
+        "Unable to complete this automatically, please do it manually.",
+        "I haven't executed the click because the dialog is missing.",
+    ):
+        assert looks_like_done_refusal_or_blocker(refusal) is True, refusal
+        assert looks_like_hollow_action_done(refusal) is False, refusal
+    assert looks_like_done_refusal_or_blocker("已为您打开浏览器并切换到3D视图") is False
+
+    # 3. Hollow action done claims on 0-action turns
+    for claim in (
+        "已为您打开浏览器并切到3D卫星视图，然后放大了三下。",
+        "已经定位到富士山，切3D卫星视图并放大三下。",
+        "已切3D卫星视图。",
+        "好的，帮你点击了保存并关闭窗口。",
+        "打开了设置并开启该选项。",
+        "Switched to 3D satellite view and zoomed in three times.",
+        "Opened the app and clicked Submit.",
+    ):
+        assert looks_like_hollow_action_done(claim) is True, claim
+
+    for safe_reply in (
+        "",
+        "已完成",
+        "点击右上角图层图标即可切换到3D视图。",
+        "请问您要打开哪个窗口？",
+        "当前画面显示天气晴朗，22度。",
+        "已为您打开页面。\n\n详细说明如下。",
+        "已打开页面并完成全部操作。" + "详情" * 95,
+    ):
+        assert looks_like_hollow_action_done(safe_reply) is False, safe_reply
+
+    # 4. Generic desktop action intent classification
+    for positive in (
+        "去日本富士山，切3D卫星视图，然后放大三下看山顶",
+        "打开浏览器",
+        "退出飞书",
+        "放大三下",
+        "切回上一个窗口",
+        "全屏显示",
+        "刷新一下页面",
+        "展开左侧列表",
+        "不要放大，缩小一下",
+        "zoom in three times",
+        "switch to satellite view",
+        "navigate to settings",
+    ):
+        assert has_desktop_action_intent(positive) is True, positive
+
+    for negative in (
+        "怎么切3D卫星视图",
+        "帮我制定5天4晚成都行程",
+        "去玩黄金矿工并通关",
+        "圈一下放大按钮",
+        "退出 StarDive",
+        "放大镜在哪",
+        "第二点展开说说",
+        "how to zoom in",
+        "don't refresh the page",
+    ):
+        assert has_desktop_action_intent(negative) is False, negative
+
+    # 5. Expanded history reference patterns
+    for hist in (
+        "继续执行这个指令",
+        "重新执行刚才的任务",
+        "再执行上次操作",
+        "继续执行任务",
+        "再执行操作",
+    ):
+        assert references_history(hist) is True, hist
+    assert references_history("告诉我昨天的天气") is False
+
+    # 6. DEFAULT_SYSTEM_PROMPT combo wording & recent_dialogue_block explicit 0-action marker
+    assert (
+        "(one action per line, or a closed combo ... end / combo keys ... end block for deterministic multi-step sequences)"
+        in DEFAULT_SYSTEM_PROMPT
+    )
+    ctx = ContextManager(store=None)
+    ctx.record_dialogue_turn(
+        user_text="去富士山切3D视图",
+        assistant_text="已切3D视图",
+        actions=(),
+        persist=False,
+    )
+    ctx.record_dialogue_turn(
+        user_text="打开浏览器",
+        assistant_text="已打开浏览器",
+        actions=("open 浏览器",),
+        persist=False,
+    )
+    block = ctx.recent_dialogue_block()
+    assert "历史操作：无（仅文字回复）" in block
+    assert "历史操作：open 浏览器" in block
+
+
+def test_ambient_tiles_roi_guard_midturn_frame_held_checkpoint_and_vad_telemetry(capsys):
+    """Verify Wave-2 wiring across vision, ROI guard, mid-turn frame_held checkpointing,
+    native_vad preload/owner RMS calibration, and session_end/turn_end diagnostic traces."""
+    from types import SimpleNamespace
+
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+    from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_RGB_BYTES, PixelDiffTracker
+    from freefall.types import Frame
+
+    # 1. PixelDiffTracker.active_ambient_coords maps tile idx -> (col, row) and filters pre_click ROI guard.
+    tracker = PixelDiffTracker(min_ambient_hits=2, ambient_cooldown_s=0.0)
+    # Click center at (500, 500) -> tile (16, 16). Neighbor ambient tile at (17, 16) -> idx = 16*32 + 17 = 529.
+    neighbor_idx = 16 * TILE_GRID_COLS + 17
+    f_amb = Frame(
+        seq=1,
+        t=1.0,
+        jpeg=b"\xff\xd8\xff\xd9",
+        width=1024,
+        height=640,
+        meta={"diff_tiles": [(neighbor_idx, 40, 80, 16, 16)], "diff_tile_overflow": False},
+    )
+    tracker.record_ambient(f_amb, 1.0)
+    tracker.record_ambient(f_amb, 2.0)
+    assert tracker.active_ambient_coords(2.5) == frozenset({(17, 16)})
+
+    async def run():
+        # 1b. `_dispatch_dsl` passes `ambient_tiles` into pre_click ROI guard -> neighbor animation passes,
+        # while center-tile mutation still blocks!
+        dispatched: list[str] = []
+
+        class _AmbientWS:
+            def __init__(self, holder: list[Session | None]) -> None:
+                self.holder = holder
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = self.holder[0]
+                assert s is not None
+                if msg.get("type") == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        dispatched.append(item["line"])
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                                }
+                            )
+                        )
+
+        holder_a: list[Session | None] = [None]
+        ws_a = _AmbientWS(holder_a)
+        s_a = Session(Config(stt="none"), ws_a)
+        holder_a[0] = s_a
+        s_a.mode = "drive"
+        s_a.modes.add("drive")
+        s_a.capture_mode = "screen"
+        ag_a = QwenDirectLiveAgent(s_a, adapter=_ScriptedRealtimeAdapter([]), db_path=":memory:", enable_roi_guard=True, heartbeat_s=0.05)
+        ag_a.pixel_diff = tracker
+        grid_before = bytearray(TILE_GRID_RGB_BYTES)
+        grid_neighbor_anim = bytearray(grid_before)
+        off_nb = neighbor_idx * 3
+        grid_neighbor_anim[off_nb : off_nb + 3] = bytes([240, 20, 20])
+        base_jpg = _solid_frame((30, 30, 30))
+        f1 = Frame(
+            seq=1,
+            t=2.1,
+            jpeg=base_jpg,
+            width=1024,
+            height=640,
+            meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(grid_before)},
+        )
+        f2 = Frame(
+            seq=2,
+            t=2.2,
+            jpeg=base_jpg,
+            width=1024,
+            height=640,
+            meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(grid_neighbor_anim)},
+        )
+        s_a.ring.push(f1)
+        s_a.ring.push(f2)
+        s_a.clock.now = lambda: 2.5  # type: ignore[method-assign]
+        try:
+            rcpt, _ = await ag_a._dispatch_dsl(
+                ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+                f1,
+                2.5,
+            )
+            assert not rcpt.startswith("skipped_roi_mutated"), rcpt
+            assert len(dispatched) == 1
+
+            # Center tile (16, 16) mutation is NEVER ignored even if in ambient set.
+            grid_center = bytearray(grid_before)
+            off_c = (16 * TILE_GRID_COLS + 16) * 3
+            grid_center[off_c : off_c + 3] = bytes([240, 20, 20])
+            f3 = Frame(
+                seq=3,
+                t=2.6,
+                jpeg=base_jpg,
+                width=1024,
+                height=640,
+                meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(grid_center)},
+            )
+            s_a.ring.push(f3)
+            rcpt_c, _ = await ag_a._dispatch_dsl(
+                ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+                f1,
+                2.6,
+            )
+            assert rcpt_c.startswith("skipped_roi_mutated"), rcpt_c
+        finally:
+            await ag_a.close()
+
+        # 2. Mid-turn `frame_held` preserves checkpoint (`_checkpoint_paused=True`, does not retire active goal)
+        #    and allows resuming cleanly with "继续" after hold clears.
+        class _MidTurnHeldWS:
+            def __init__(self, holder: list[Session | None]) -> None:
+                self.holder = holder
+                self.dispatched: list[str] = []
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = self.holder[0]
+                assert s is not None
+                if msg.get("type") == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        self.dispatched.append(item["line"])
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                                }
+                            )
+                        )
+                    # Push a changed post-click frame so step 0 completes (`action_steps == 1`).
+                    nseq = s.ring.seq + 1
+                    s.ring.push(
+                        Frame(
+                            seq=nseq,
+                            t=s.clock.now() + 0.05,
+                            jpeg=_solid_frame((90 + len(self.dispatched) * 25, 120, 150)),
+                            width=1024,
+                            height=640,
+                            meta={"display": 1, "scale": 2, "meta_received": True},
+                        )
+                    )
+
+        class _TrackingRealtimeAdapter(_ScriptedRealtimeAdapter):
+            def __init__(self, replies: list[str], *, hold_session: Session | None = None) -> None:
+                super().__init__(replies)
+                self.retire_goal_calls = 0
+                self._hold_session = hold_session
+                self._held_once = False
+
+            async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+                if self._hold_session is not None and len(self.texts) == 1 and not self._held_once:
+                    self._held_once = True
+                    self._hold_session.note_frames_held("secure_field")
+                    yield "click 600 600\n"
+                    return
+                async for delta in super().stream_turn(context, frame, user_text, **kwargs):
+                    yield delta
+
+            async def open(self, system_prompt: str = "") -> None:
+                self._ws = object()
+
+            async def close(self, *, abort: bool = False) -> None:
+                self._ws = None
+
+            def retire_active_goal(self) -> None:
+                self.retire_goal_calls += 1
+                super().retire_active_goal()
+
+        holder_h: list[Session | None] = [None]
+        ws_h = _MidTurnHeldWS(holder_h)
+        s_h = Session(Config(stt="none"), ws_h)
+        holder_h[0] = s_h
+        s_h.mode = "drive"
+        s_h.modes.add("drive")
+        s_h.capture_mode = "screen"
+        ad_h = _TrackingRealtimeAdapter(
+            ["click 400 400\n", "click 600 600\n", "done 已从断点完成\n"],
+            hold_session=s_h,
+        )
+        ag_h = QwenDirectLiveAgent(s_h, adapter=ad_h, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.05)
+        ag_h.duplex = None
+        s_h.live = ag_h
+        await ag_h.start()
+        s_h.ring.push(
+            Frame(
+                seq=1,
+                t=s_h.clock.now(),
+                jpeg=_solid_frame((30, 40, 50)),
+                width=1024,
+                height=640,
+                meta={"display": 1, "scale": 2, "meta_received": True},
+            )
+        )
+        try:
+            await ag_h._run_utterance(None, "帮我点击提交表单", text_input=True)
+            assert ag_h.stats["last_error"] == "frame_held"
+            assert ag_h._checkpoint_paused is True
+            assert ad_h.retire_goal_calls == 0
+            assert ag_h.context.active_primary_goal_text == "帮我点击提交表单"
+
+            # Clear hold, deliver a fresh frame via media ingress, and resume with "继续".
+            s_h.note_frames_held(None)
+            f3_seq = s_h.ring.seq + 1
+            f3_ts = s_h.clock.now() + 0.05
+            s_h.media(HEADER.pack(1, f3_ts, f3_seq) + _solid_frame((60, 70, 80)))
+            await s_h.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{f3_seq}",
+                        "session": s_h.id,
+                        "ts": f3_ts,
+                        "data": {"seq": f3_seq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                    }
+                )
+            )
+            await ag_h._run_utterance(None, "继续", text_input=True)
+            assert len(ws_h.dispatched) == 2
+            assert any("帮我点击提交表单" in t for t in ad_h.texts[1:])
+        finally:
+            await ag_h.close()
+
+        # 3. `start()` calls `native_vad.preload_busy_probe()`, `finally` calibrates owner RMS on clean voice turns
+        #    (skipping filler/barge turns), and `session_end` / `turn_end` emit `barge_*` and `cancel_why`.
+        preload_hits: list[int] = []
+        recorded_rms: list[float] = []
+
+        class _StubNativeVad:
+            active = None
+            current = None
+            takeover = False
+            cleanup: tuple = ()
+
+            def preload_busy_probe(self) -> None:
+                preload_hits.append(1)
+
+            def _candidate_median_rms(self, turn) -> float:
+                return float(turn.onset_rms)
+
+            def _record_owner_speech_rms(self, rms: float) -> None:
+                recorded_rms.append(float(rms))
+
+            def arm_idle_disconnect(self) -> None:
+                return None
+
+            def reset(self, **_kw) -> None:
+                return None
+
+            def reset_gate(self) -> None:
+                return None
+
+            def reset_candidate(self, _reason: str = "") -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        holder_v: list[Session | None] = [None]
+        ws_v = _AmbientWS(holder_v)
+        s_v = Session(Config(stt="none"), ws_v)
+        holder_v[0] = s_v
+        s_v.mode = "drive"
+        s_v.modes.add("drive")
+        s_v.capture_mode = "screen"
+        ad_v = _TrackingRealtimeAdapter([])
+        ag_v = QwenDirectLiveAgent(s_v, adapter=ad_v, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.05)
+        ag_v.native_vad = _StubNativeVad()  # type: ignore[assignment]
+        ag_v.duplex = None
+        ag_v._resolve_slow_brain = lambda: None  # type: ignore[method-assign]
+        await ag_v.start()
+        assert preload_hits == [1]
+
+        frame_v = Frame(
+            seq=1,
+            t=s_v.clock.now(),
+            jpeg=_solid_frame((40, 50, 60)),
+            width=1024,
+            height=640,
+            meta={"display": 1, "scale": 2, "meta_received": True},
+        )
+        s_v.ring.push(frame_v)
+        try:
+            # 3a. Clean read-only voice turn updates owner RMS baseline.
+            nt_ok = NativeVoiceTurn(
+                authority=ag_v._capture_authority(),
+                key=(1, "1"),
+                onset_ts=1.0,
+                barge_in=False,
+                onset_rms=1850.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=frame_v,
+            )
+            nt_ok.delta_queue.put_nowait("done 当前屏幕显示一片深色背景。\n")
+            nt_ok.delta_queue.put_nowait(None)
+            await ag_v._run_utterance(bytes(640), native_vad_turn=nt_ok)
+            assert recorded_rms == [1850.0]
+
+            # 3b. Filler transcript and busy barge-in turns do NOT pollute owner RMS baseline.
+            nt_filler = NativeVoiceTurn(
+                authority=ag_v._capture_authority(),
+                key=(1, "2"),
+                onset_ts=2.0,
+                barge_in=False,
+                onset_rms=420.0,
+                transcript="嗯嗯",
+                raw_frame=frame_v,
+            )
+            nt_filler.delta_queue.put_nowait("done 好的\n")
+            nt_filler.delta_queue.put_nowait(None)
+            await ag_v._run_utterance(bytes(640), native_vad_turn=nt_filler)
+            assert recorded_rms == [1850.0]
+
+            nt_barge = NativeVoiceTurn(
+                authority=ag_v._capture_authority(),
+                key=(1, "3"),
+                onset_ts=3.0,
+                barge_in=True,
+                onset_rms=500.0,
+                transcript="屏幕现在显示什么",
+                raw_frame=frame_v,
+            )
+            nt_barge.delta_queue.put_nowait("done 好的\n")
+            nt_barge.delta_queue.put_nowait(None)
+            await ag_v._run_utterance(bytes(640), native_vad_turn=nt_barge)
+            assert recorded_rms == [1850.0]
+
+            # 3c. Cancelled turn emits `cancel_why` and `session_end` emits `barge_abs`/`barge_abt`/`barge_coa`.
+            ag_v.stats["barge_absorbed"] = 2
+            ag_v.stats["barge_aborts"] = 1
+            ag_v.stats["barge_coalesced"] = 3
+
+            async def _cancel_stream(*_a, **_kw):
+                ag_v._interrupt_reason = "voice_barge_in"
+                ag_v._cancel_event.set()
+                yield ""
+
+            ad_v.stream_turn = _cancel_stream  # type: ignore[method-assign]
+            await ag_v._run_utterance(None, "测试取消", text_input=True)
+        finally:
+            await ag_v.close()
+
+    capsys.readouterr()
+    asyncio.run(run())
+    trace_err = capsys.readouterr().err
+    assert "ev=turn_end" in trace_err and "outcome=cancelled cancel_why=voice_barge_in" in trace_err
+    assert "ev=session_end" in trace_err and "barge_abs=2 barge_abt=1 barge_coa=3" in trace_err
+
+
+# ---------------------------------------------------------------------------
+# 0.99.5 Wave-2 Group 1 regressions:
+# - pre_click_type_retries blocks direct `type` AND type-first `combo` even with old text AX focus
+# - voice-turn `recipient_type_guard` receives full 5-way `goal_text`
+# - `own_floating_window` recovery covers invisible island + coords + send shortcuts + `combo`
+# - generic 50% `sticky_roi` no-change & L2 exhaustion exit to full-screen high-res `inspect`
+# ---------------------------------------------------------------------------
+
+
+def test_0995_pre_click_type_blocks_old_text_focus_and_combo_and_voice_recipient_guard():
+    """Old AXTextField focus on step 0 must NOT exempt skipping click after pre_click_roi:
+    both direct `type` and type-first `combo` are blocked by `pre_click_not_executed`,
+    while click-first `combo` proceeds. Also verifies voice-turn `recipient_type_guard`
+    uses full `native_vad_turn.transcript` goal_text and mail send prompt guidance."""
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+    from freefall.types import Frame
+
+    class _ComposeWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.dispatched: list[str] = []
+            self._step = 0
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                self._step += 1
+                size = (992, 640) if reg else (1376, 896)
+                img = _solid_frame((35 + self._step * 9, 55, 75), size=size)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    self.dispatched.append(line)
+                    if line.startswith("click ") and int(line.split()[2]) >= 360:
+                        s.state["ax_focus"] = {"role": "AXTextArea", "title": "正文", "context": "新邮件"}
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "ax" if line.startswith("type ") else "cg",
+                                    "effect": "verified" if line.startswith("type ") else "dispatched",
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                    self._step += 1
+
+                    async def _push_changed(st: int = self._step) -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now() + 0.01
+                        s.media(HEADER.pack(1, ts, nseq) + _solid_frame((60 + st * 13, 95, 130)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {"seq": nseq, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": ts},
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_changed())
+
+    async def run():
+        # Part A: Old AXTextField focus + 0 dispatched commands still blocks direct `type` AND type-first `combo`.
+        holder_a: list[Session | None] = [None]
+        ws_a = _ComposeWS(holder_a)
+        s_a = Session(Config(stt="none"), ws_a)
+        holder_a[0] = s_a
+        s_a.mode = "drive"
+        s_a.modes.add("drive")
+        s_a.capture_mode = "screen"
+        s_a.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s_a.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        # Old focus is already a text field ("主题") before the turn even starts!
+        s_a.state = {"frontmost_app": "Mail", "ax_focus": {"role": "AXTextField", "title": "主题", "context": "新邮件"}}
+        adapter_a = _ScriptedRealtimeAdapter(
+            [
+                "click 400 700\n",  # step 0 (cruise, dispatched=0) -> pre_click_roi
+                "type 误输进旧主题栏\n",  # step 1 (roi=1) -> MUST BE BLOCKED even though AX focus is AXTextField!
+                "click 400 700\n",  # step 2 (roi=1) -> click body -> moves focus to 正文
+                "type 真正写进正文\n",  # step 3 -> succeeds in 正文
+                "done 已写入正文\n",
+            ]
+        )
+        ag_a = QwenDirectLiveAgent(s_a, adapter=adapter_a, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s_a.live = ag_a
+        await ag_a.start()
+        # Verify mail send prompt guidance & ROI pre-click confirm hint distinguish chat vs mail.
+        prompt_mac = ag_a._effective_base_prompt(user_hint="给同事发一封邮件")
+        assert "key cmd+shift+d" in prompt_mac and "仅换行不会发送" in prompt_mac
+        from freefall.live.qwen_direct import _ROI_PRE_CLICK_CONFIRM_HINT
+
+        assert "聊天框" in _ROI_PRE_CLICK_CONFIRM_HINT and "邮件/表单" in _ROI_PRE_CLICK_CONFIRM_HINT
+        s_a.media(HEADER.pack(1, 0.1, 1) + _solid_frame((20, 30, 40)))
+        await s_a.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s_a.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag_a._run_utterance(None, "点正文写真正写进正文", text_input=True)
+        await ag_a.close()
+        assert [c for c in ws_a.dispatched if c.startswith("type ")] == ['type "真正写进正文"']
+        assert any("尚未真正点击" in t for t in adapter_a.texts)
+
+        # Part B: Type-first `combo` right after `click->scheduled_inspect` is also blocked by `pre_click_not_executed`.
+        holder_b: list[Session | None] = [None]
+        ws_b = _ComposeWS(holder_b)
+        s_b = Session(Config(stt="none"), ws_b)
+        holder_b[0] = s_b
+        s_b.mode = "drive"
+        s_b.modes.add("drive")
+        s_b.capture_mode = "screen"
+        s_b.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s_b.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        s_b.state = {"frontmost_app": "Mail", "ax_focus": {"role": "AXTextField", "title": "主题", "context": "新邮件"}}
+        adapter_b = _ScriptedRealtimeAdapter(
+            [
+                "click 400 700\n",  # step 0 -> pre_click_roi
+                "combo\ntype 偷跑正文\nkey enter\nend\n",  # step 1 -> type-first combo MUST BE BLOCKED!
+                "combo\nclick 500 850\ntype 合法连招正文\nend\n",  # step 2 -> click-first combo allowed!
+                "done 完成\n",
+            ]
+        )
+        ag_b = QwenDirectLiveAgent(s_b, adapter=adapter_b, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s_b.live = ag_b
+        await ag_b.start()
+        s_b.media(HEADER.pack(1, 0.1, 1) + _solid_frame((20, 30, 40)))
+        await s_b.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s_b.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag_b._run_utterance(None, "点正文输入合法连招正文", text_input=True)
+        await ag_b.close()
+        assert all("偷跑正文" not in c for c in ws_b.dispatched), ws_b.dispatched
+        assert any("合法连招正文" in c for c in ws_b.dispatched), ws_b.dispatched
+        assert any("尚未真正点击" in t for t in adapter_b.texts)
+
+        # Part C: Voice-turn `recipient_type_guard` gets full `native_vad_turn.transcript` goal_text
+        # (even when voice_goal="" and user_note="") and blocks body text into 收件人!
+        holder_c: list[Session | None] = [None]
+        ws_c = _ComposeWS(holder_c)
+        s_c = Session(Config(stt="none"), ws_c)
+        holder_c[0] = s_c
+        s_c.mode = "drive"
+        s_c.modes.add("drive")
+        s_c.capture_mode = "screen"
+        s_c.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s_c.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        s_c.state = {"frontmost_app": "Mail", "ax_focus": {"role": "AXTextField", "title": "收件人", "context": "新邮件"}}
+        adapter_c = _ScriptedRealtimeAdapter(
+            [
+                "click 500 650\n",  # step 1 (full-screen inspect after recipient guard) -> move focus to 正文
+                "type 祝你新年快乐\n",  # step 2 -> succeeds in 正文
+                "done 已填好\n",
+            ]
+        )
+        ag_c = QwenDirectLiveAgent(s_c, adapter=adapter_c, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        ag_c.duplex = None
+        s_c.live = ag_c
+        await ag_c.start()
+        frame_c = Frame(
+            seq=1,
+            t=s_c.clock.now(),
+            jpeg=_solid_frame((25, 35, 45)),
+            width=1024,
+            height=640,
+            meta={"display": 1, "scale": 2, "meta_received": True},
+        )
+        s_c.ring.push(frame_c)
+        nt_voice = NativeVoiceTurn(
+            authority=ag_c._capture_authority(),
+            key=(1, "11"),
+            onset_ts=1.0,
+            barge_in=False,
+            onset_rms=1800.0,
+            transcript="给林清河发邮件写正文祝你新年快乐",
+            raw_frame=frame_c,
+        )
+        # Step 0 voice turn attempts to type the body sentence straight into 收件人!
+        nt_voice.delta_queue.put_nowait("type 祝你新年快乐\n")
+        nt_voice.delta_queue.put_nowait(None)
+        await ag_c._run_utterance(bytes(640), native_vad_turn=nt_voice)
+        await ag_c.close()
+        assert any("防误填拦截" in t for t in adapter_c.texts), adapter_c.texts
+        # Body was NEVER typed while focus was in 收件人; only typed once after clicking 正文!
+        assert [c for c in ws_c.dispatched if c.startswith("type ")] == ['type "祝你新年快乐"']
+
+    asyncio.run(run())
+
+
+def test_0995_own_floating_window_hint_invisible_island_coords_and_combo_recovery(monkeypatch):
+    """`own_floating_window` recovery (both single click and inside `combo`) must mention the
+    invisible StarDive floating island, blocked (x, y) coords, ±120 exclusion radius, and send
+    shortcuts, while clearing ROI to full-screen inspect."""
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    class _FloatingComboWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype in ("live.transcript", "say"):
+                txt = msg["data"].get("text", "")
+                if txt:
+                    self.replies.append(txt)
+            elif mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                size = (992, 640) if reg else (1376, 896)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((60, 70, 80), size=size))
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    self.cmds.append(line)
+                    if line.startswith("click "):
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": False,
+                                        "error": "off_target_window",
+                                        "via": "none",
+                                        "observed": {"via": "none", "posted": "0", "reason": "own_floating_window"},
+                                    }
+                                ]
+                            },
+                        }
+                    else:
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": True,
+                                        "via": "hid-events",
+                                        "observed": {"via": "hid-events", "posted": "1"},
+                                    }
+                                ]
+                            },
+                        }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _FloatingComboWS(holder)
+        s = Session(Config(stt="none", safety_profile="payment_only"), ws)
+        holder[0] = s
+        s.platform = "macos"
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 505 42\n",  # step 0 (cruise) -> pre_click_roi
+                "combo\nclick 512 88\nkey enter\nend\n",  # step 1 (roi=1) -> hits floating island inside combo!
+                "key cmd+shift+d\n",  # step 2 (full-screen inspect) -> recovers using send shortcut!
+                "done 邮件已发送\n",
+                "done 邮件已发送\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((45, 55, 65)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "点击发送邮件", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    hint_step2 = adapter.texts[2]
+    assert "截图中不可见" in hint_step2
+    assert "±120" in hint_step2
+    assert "key cmd+shift+d" in hint_step2
+    assert "坐标 (" in hint_step2
+    assert adapter.crop_regions[2] is None
+    assert any("邮件已发送" in r for r in ws.replies)
+    assert any(c == "press cmd+shift+d" for c in ws.cmds)

@@ -393,12 +393,20 @@ class SpeechOnsetGate:
         self.speaking = False
 
 
+_FILLER_CHARS = frozenset("嗯呃啊哦唔哈哎呀哟呵嘻嘿咳")
+_FILLER_EXACT_TOKENS = frozenset(
+    {"对对", "对对对", "对对对对", "haha", "hahaha", "hehe", "hmm", "hmmm", "uh", "uhh", "um", "umm"}
+)
+
+
 def is_filler_transcript(text: str) -> bool:
     """Return True if a barge-in transcript contains only backchannel noise."""
-    cleaned = "".join(ch for ch in text.strip() if ch not in " ，。！？、,.!?…~\n\t")
+    cleaned = "".join(ch for ch in text.strip() if ch not in " ，。！？、,.!?…~\n\t\r")
     if not cleaned:
         return True
-    return all(ch in "嗯呃啊哦唔哈哎" for ch in cleaned) and len(cleaned) <= 2
+    if cleaned.lower() in _FILLER_EXACT_TOKENS:
+        return True
+    return len(cleaned) <= 4 and all(ch in _FILLER_CHARS for ch in cleaned)
 
 
 def _find_ffmpeg() -> str:

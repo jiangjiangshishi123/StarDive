@@ -551,3 +551,76 @@ def test_qwen_combo_batch_runner_ledger_and_timed_keys_capability():
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_prompt_promotes_combo_and_timed_keys_examples_and_no_visual_change_hint():
+    from types import SimpleNamespace
+
+    from freefall.live.qwen_direct import QwenDirectLiveAgent, _no_visual_change_hint
+    from freefall.stardive.dsl import ActionCommand, parse_dsl_text
+
+    # 1. Stub session without `mode` attribute works cleanly and exposes combo in Available commands.
+    stub_no_mode = SimpleNamespace(
+        platform="macos",
+        capabilities=("frame.inspect",),
+        cfg=SimpleNamespace(data_dir=""),
+        can_open=True,
+    )
+    ag_no_mode = QwenDirectLiveAgent(stub_no_mode, adapter=SimpleNamespace(), db_path=":memory:")
+    try:
+        prompt_no_mode = ag_no_mode._effective_base_prompt()
+        cmds_section = prompt_no_mode.split("Operating rules:", 1)[0]
+        assert "- combo ... end" in cmds_section
+        assert "click 380 860" in cmds_section
+        assert "hold_key KEY MS" not in cmds_section
+        assert "timed_keys" not in ag_no_mode._diag_caps()
+        # Literal combo example in prompt parses cleanly into 3-click combo.
+        combo_sample = "combo\nclick 380 860\nclick 460 860\nclick 620 740\nend\n"
+        assert combo_sample.strip() in "\n".join(ln.strip() for ln in cmds_section.splitlines())
+        parsed_combo = parse_dsl_text(combo_sample)
+        assert len(parsed_combo) == 1 and parsed_combo[0].verb == "combo"
+        assert len(parsed_combo[0].args["actions"]) == 3
+    finally:
+        ag_no_mode.context.store.close()
+
+    # 2. Drive mode + `input.timed_keys.v1` promotes timed hold_key & `combo keys ... end` timeline example.
+    stub_timed = SimpleNamespace(
+        platform="macos",
+        mode="drive",
+        capabilities=("frame.inspect", "input.timed_keys.v1"),
+        cfg=SimpleNamespace(data_dir=""),
+        can_open=True,
+    )
+    ag_timed = QwenDirectLiveAgent(stub_timed, adapter=SimpleNamespace(), db_path=":memory:")
+    try:
+        prompt_timed = ag_timed._effective_base_prompt()
+        cmds_section = prompt_timed.split("Operating rules:", 1)[0]
+        assert "hold_key KEY MS" in cmds_section
+        assert "hold_key K1+K2 MS" in cmds_section
+        assert "- combo keys ... end" in cmds_section
+        assert "timed_keys" in ag_timed._diag_caps()
+        timeline_sample = (
+            "combo keys\nhold_key right\nwait 200\nhold_key up\nwait 150\n"
+            "release_key up\nwait 250\nrelease_key right\nend\n"
+        )
+        assert timeline_sample.strip() in "\n".join(ln.strip() for ln in cmds_section.splitlines())
+        parsed_tl = parse_dsl_text(timeline_sample)
+        assert len(parsed_tl) == 1 and parsed_tl[0].verb == "timed_keys"
+        assert parsed_tl[0].args["segments"] == (("right", 0, 600), ("up", 200, 150))
+    finally:
+        ag_timed.context.store.close()
+
+    # 3. `_no_visual_change_hint` guides timed hold_key only when enabled & whitelisted.
+    right_cmd = ActionCommand("key", {"combo": "right"}, raw="key right")
+    d_cmd = ActionCommand("key", {"combo": "d"}, raw="key d")
+    up_cmd = ActionCommand("key", {"combo": "up"}, raw="key up")
+    tab_cmd = ActionCommand("key", {"combo": "tab"}, raw="key tab")
+
+    assert "hold_key" not in _no_visual_change_hint(right_cmd, timed_keys_enabled=False)
+    h_right = _no_visual_change_hint(right_cmd, timed_keys_enabled=True)
+    assert "hold_key right 400" in h_right and "hold_key right+d 500" in h_right and "hold_key right+up 350" in h_right
+    h_d = _no_visual_change_hint(d_cmd, timed_keys_enabled=True)
+    assert "hold_key d 400" in h_d and "hold_key d+up 350" in h_d
+    h_up = _no_visual_change_hint(up_cmd, timed_keys_enabled=True)
+    assert "hold_key up 400" in h_up and "up+up" not in h_up
+    assert "hold_key" not in _no_visual_change_hint(tab_cmd, timed_keys_enabled=True)

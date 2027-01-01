@@ -50,6 +50,7 @@ from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.ark import ArkConversation
+from freefall.live.clarification import focus_identity
 from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
 from ..providers import ProviderError, get_provider
@@ -2235,7 +2236,7 @@ class Session:
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
                 # A switch away and back still invalidates an outstanding choice.
-                if any(self.state.get(k) != d.get(k) for k in ("frontmost_app", "frontmost_bundle", "ax_focus")):
+                if focus_identity(self.state) != focus_identity(d):
                     self.focus_generation += 1
                 self.state.pop("ax_focus", None)
                 # Omitting frontmost_app or frontmost_bundle (e.g. focus moved to an
@@ -4531,7 +4532,7 @@ class Session:
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
-                            eou_default_silence_ms=450,
+                            eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
                     candidate_agent = QwenDirectLiveAgent(

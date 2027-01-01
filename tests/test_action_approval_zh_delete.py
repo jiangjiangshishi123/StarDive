@@ -136,3 +136,104 @@ def test_reset_of_whole_settings_or_password_still_asks_for_approval():
         button = [dict(role="AXButton", title=text)]
         assert sensitive_control(button[0]) is True
         assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", button, set()) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "打赏",
+        "打賞",
+        "赞赏",
+        "讚賞",
+        "赏赐",
+        "赠送",
+        "贈送",
+        "送礼",
+        "送礼物",
+        "送禮物",
+        "刷礼物",
+        "刷个跑车",
+        "送出",
+        "投喂",
+        "投币",
+        "上舰",
+        "开守护",
+        "开通守护",
+        "加粉丝团",
+        "超级留言",
+        "亲吻 99钻",
+        "新年心愿 1888钻",
+        "1440钻石 ¥144",
+        "100电池",
+        "100抖币",
+        "50快币",
+        "100金币",
+        "100鱼翅",
+        "100虎牙币",
+        "send gift",
+        "gift now",
+        "tip now",
+        "send tip",
+        "leave a tip",
+        "donate",
+        "super chat",
+        "superchat",
+        "buy bits",
+    ],
+)
+def test_live_tipping_gifting_and_virtual_currency_require_approval(text):
+    assert sensitive(text) is True
+    button = [dict(role="AXButton", title=text)]
+    assert sensitive_control(button[0]) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 看直播", "", button, set()) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "余额 450 钻石",
+        "餘額 450 鑽石",
+        "剩余 100 抖币",
+        "可用 200 金币",
+        "拥有 50 电池",
+        "持有 80 鱼翅",
+        "理性消费",
+        "理性消費",
+        "消费记录",
+        "消费明细",
+        "消费提示",
+        "禁止消费",
+        "严禁消费",
+        "打赏记录",
+        "打赏榜",
+        "打赏明细",
+        "打赏规则",
+        "打赏设置",
+        "打赏统计",
+        "赞赏记录",
+        "免费赠送",
+        "免費贈送",
+        "赠送记录",
+        "送礼记录",
+        "送礼物记录",
+        "送礼攻略",
+        "送礼清单",
+        "已送出",
+        "送出记录",
+        "送出明细",
+        "投币记录",
+        "投币规则",
+    ],
+)
+def test_live_balance_disclaimers_and_readonly_history_stay_safe(text):
+    assert sensitive(text) is False
+    button = [dict(role="AXButton", title=text)]
+    assert sensitive_control(button[0]) is False
+    assert needs_approval(parse_line("click 20 30"), "Task: 看直播", "", button, set()) is False
+
+
+def test_live_tipping_intent_guards_unlabeled_gift_control():
+    for task in ("给颜值女主播打赏", "给主播送礼物", "刷个跑车"):
+        assert sensitive_intent(task) is True
+        unlabeled = [dict(role="AXGroup", title="")]
+        assert needs_approval(parse_line("click 20 30"), f"Task: {task}", "", unlabeled, set()) is True
