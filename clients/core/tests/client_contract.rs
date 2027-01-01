@@ -2224,6 +2224,53 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
 }
 
 #[test]
+fn memory_suspend_and_clear_are_distinct_on_the_wire() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("memory_lifecycle_cases.json");
+    for (key, enabled, clear) in [
+        ("pause", Some(false), None),
+        ("resume", Some(true), None),
+        ("erase", Some(true), Some(true)),
+        ("legacy_erase", None, None),
+    ] {
+        assert_eq!(file[key]["type"], ev::MEMORY_SET);
+        let setting: brain::MemorySet = serde_json::from_value(file[key]["data"].clone()).unwrap();
+        assert!(setting.text.is_empty());
+        assert_eq!((setting.enabled, setting.clear), (enabled, clear));
+        assert_eq!(serde_json::to_value(setting).unwrap(), file[key]["data"]);
+    }
+    let BrainEvent::Error(error) = BrainEvent::parse(&file["failure"].to_string()).unwrap() else {
+        panic!("expected a terminal task error");
+    };
+    assert_eq!(error.code, "task");
+    assert_eq!(error.category.as_deref(), Some("task"));
+    assert_eq!(error.terminal, Some(true));
+    assert!(!error.message.is_empty());
+}
+
+#[test]
+fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("file_fallback_cases.json");
+    let BrainEvent::Error(text) = BrainEvent::parse(&file["text"].to_string()).unwrap() else {
+        panic!("expected a standalone task failure");
+    };
+    let BrainEvent::LiveTranscript(live) = BrainEvent::parse(&file["live"].to_string()).unwrap() else {
+        panic!("expected a non-final Live notice");
+    };
+    assert_eq!(text.code, "task");
+    assert_eq!(text.category.as_deref(), Some("task"));
+    assert_eq!(text.terminal, Some(true));
+    assert_eq!(text.message, "未能确认文件已生成。");
+    assert_eq!(live.role, brain::Speaker::Agent);
+    assert_eq!(live.is_final, Some(false));
+    assert_eq!(live.text, text.message);
+    assert!(live.kind.is_none());
+}
+
+#[test]
 fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
 

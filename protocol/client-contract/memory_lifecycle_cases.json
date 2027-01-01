@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-08",
+  "pause": {"type": "memory.set", "data": {"text": "", "enabled": false}},
+  "resume": {"type": "memory.set", "data": {"text": "", "enabled": true}},
+  "erase": {"type": "memory.set", "data": {"text": "", "enabled": true, "clear": true}},
+  "legacy_erase": {"type": "memory.set", "data": {"text": ""}},
+  "failure": {"type": "error", "data": {"code": "task", "message": "本地对话存储不可用，本次操作已停止。请检查存储空间和访问权限。", "terminal": true, "category": "task"}}
+}

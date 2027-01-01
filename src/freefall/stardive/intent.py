@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from ..audio.utterance import clean_transcript
+from freefall.audio.utterance import clean_transcript
 
 # A bare 别 starts a request or follows a request prefix. It can also end a noun such as 类别.
 _DONT = r"(?:不要|不用|不需要|无需|请勿|(?<!\w)(?:请|你|先|千万|暂时|也|就|可){0,3}别)"
@@ -25,11 +25,14 @@ _NEGATED_OR_HOWTO = re.compile(
     rf"(?:(?:把|让)[^，,。；;！？!?\n]{{0,12}}?)?"
     rf"(?:{_CLICK}(?:一下)?(?:这个|那个)?\s*[“\"‘']?)?"
     rf"(?:彻底|直接|完全)?"
-    rf"(?:{_CLICK}|打开|启动|切换|输入|写[进入到]|填[写进入到]|复制|导出|粘贴|滚动|拖[动拽]|移动|发送|发给|"
+    rf"(?:{_CLICK}|打开|启动|切换|切[到回成为]|切(?=\s*(?:2d|3d|[\u4e00-\u9fff]{{0,4}}(?:视图|模式|图层|标签|窗口|页面)))|"
+    r"放大|缩小|缩放|全屏|最小化|最大化|刷新|勾选|取消勾选|展开|收起|折叠|导航[到至]?|定位[到至]?|前往|跳转到?|"
+    r"输入|写[进入到]|填[写进入到]|复制|导出|粘贴|滚动|拖[动拽]|移动|发送|发给|"
     r"提交|保存|删除|删掉|关闭|关掉|关了|退出|退掉|退了|新建|操作|换成|改成|改一下|选择?)"
     r"|\b(?:don'?t|do\s+not|how\s+(?:to|do\s+i|can\s+i))\s+"
     rf"(?:{_EN_CLICK}\s+(?:the\s+)?[“\"‘']?)?"
-    rf"(?:{_EN_CLICK}|open|launch|switch|type|write|fill|paste|scroll|drag|move|send|submit|delete|close|quit|exit|shut\s*down|terminate|select)\b",
+    rf"(?:{_EN_CLICK}|open|launch|switch|zoom(?:\s+(?:in|out))?|maximize|minimize|refresh|reload|navigate(?:\s+to)?|"
+    r"type|write|fill|paste|scroll|drag|move|send|submit|delete|close|quit|exit|shut\s*down|terminate|select)\b",
     re.I,
 )
 
@@ -66,6 +69,15 @@ _WRITE_INTENT = re.compile(
 )
 _QUIT_WRITE_INTENT = re.compile(
     rf"(?:退出|退掉)(?!{_UI_OR_ERR})|\b(?:quit|exit|shut\s*down|terminate)\b(?!\s+{_EN_UI_OR_ERR}\b)",
+    re.I,
+)
+_DESKTOP_VIEW_ACTION_INTENT = re.compile(
+    rf"(?:切[到回成为]|切\s*(?:2d|3d|[\u4e00-\u9fff]{{0,4}}(?:视图|模式|图层|标签|窗口|页面))|"
+    rf"(?:放大|缩小|缩放)(?!{_UI_OR_ERR}|镜)|"
+    rf"(?:全屏|最小化|最大化|刷新|勾选|取消勾选|展开(?!说说?|讲讲?|解释|介绍|说明|分析|聊聊?)|收起|折叠|"
+    rf"导航[到至]|定位[到至]|前往|跳转到)(?!{_UI_OR_ERR})|"
+    rf"\b(?:zoom\s+(?:in|out)|switch\s+(?:to|view|mode)|maximize|minimize|refresh|reload|navigate\s+to)\b"
+    rf"(?!\s+{_EN_UI_OR_ERR}\b))",
     re.I,
 )
 
@@ -117,12 +129,30 @@ def is_readonly_intent(text: str | None) -> bool:
         excluded
         and not _NO_TOUCH.search(cleaned)
         and not _READONLY_INTENT.search(cleaned)
-        and _QUIT_WRITE_INTENT.search(remaining)
+        and (_QUIT_WRITE_INTENT.search(remaining) or _DESKTOP_VIEW_ACTION_INTENT.search(remaining))
     ):
         return False
     return bool(
         excluded or _NO_TOUCH.search(cleaned) or _OBSERVATION.fullmatch(cleaned) or _READONLY_INTENT.search(cleaned)
     )
+
+
+_HISTORY_QUERY_RE = re.compile(
+    r"(?:(?:上次|之前|刚才|刚刚|前面|先前).{0,10}(?:打开|点|点击|发|写|查|做|执行)了?(?:什么|啥|哪)|"
+    r"\bwhat\s+did\s+(?:i|you)\s+(?:open|click|ask|do|send|say)\b)",
+    re.I,
+)
+
+
+def has_desktop_action_intent(text: str | None) -> bool:
+    """Return True when the utterance explicitly requests a desktop/UI manipulation action."""
+    cleaned = clean_transcript(text or "").strip()
+    if not cleaned:
+        return False
+    if is_readonly_intent(cleaned) or is_self_quit_intent(cleaned) or _HISTORY_QUERY_RE.search(cleaned):
+        return False
+    s = _NEGATED_OR_HOWTO.sub(" ", cleaned)
+    return bool(_WRITE_INTENT.search(s) or _QUIT_WRITE_INTENT.search(s) or _DESKTOP_VIEW_ACTION_INTENT.search(s))
 
 
 _SELF_QUIT_QUESTION_END = re.compile(r"(?:[?？]|(?:吗|么|嘛)[。！!.\s]*)$")
@@ -199,6 +229,7 @@ def is_self_quit_intent(text: str | None) -> bool:
 _HISTORY_REFERENCE = re.compile(
     r"(?:(?:刚才|之前|上次|昨天|前天|上回).{0,8}(?:我让|你|任务|操作|那个|那份|那条|做过|打开过|说过)|"
     r"(?:上一个|上一条|最近的?|历史)(?:任务|指令|请求)|再来一次|再做一遍|"
+    r"(?:继续|重新|再)执行(?:(?:这个|那个|刚才|之前|上次)的?)?(?:指令|任务|操作)|"
     r"\b(?:previous (?:task|request)|last time|recent tasks?|do that again|you (?:did|said) earlier)\b)",
     re.I,
 )
@@ -312,7 +343,7 @@ _APP_NOUN_ENDING = re.compile(r"(?:软件|应用|程序|工具|客户端|助手|
 
 
 def _known_app_prefixes() -> tuple[str, ...]:
-    from .. import instant
+    from freefall import instant
 
     names = set(_APP_CANONICAL.keys()) | {_normalize_app_name(n) for n in instant._ZH_KNOWN_APPS} | {"浏览器"}
     return tuple(sorted((n for n in names if len(n) >= 2), key=len, reverse=True))
@@ -340,8 +371,8 @@ def voice_clarification(
     text: str, *, open_target: str = "", weak_audio: bool = False, other_action: bool = False
 ) -> str:
     """Check the current utterance against a proposed action, without inferring a missing target."""
-    from .. import instant
-    from .eou import evaluate_semantic_closure
+    from freefall import instant
+    from freefall.stardive.eou import evaluate_semantic_closure
 
     words = clean_transcript(text).strip()
     if not words:

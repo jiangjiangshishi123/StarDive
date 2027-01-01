@@ -572,9 +572,8 @@ class ConversationCoordinator:
             return True
 
     def purge_all_memory(self, *, purge_cold_store: bool = True) -> int:
-        epoch = self.store.purge_all(purge_cold_store=purge_cold_store)
         self.invalidate_memory()
-        return epoch
+        return self.store.purge_all(purge_cold_store=purge_cold_store)
 
     def invalidate_memory(self) -> None:
         """Revoke in-process authority even when the disk purge is queued."""

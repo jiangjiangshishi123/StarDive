@@ -6,12 +6,13 @@ import asyncio
 import sqlite3
 import threading
 from contextlib import closing
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.live.qwen_native_vad import NativeVoiceTurn
 from freefall.server.session import Session
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.store import AgentOSStore
@@ -28,6 +29,56 @@ def _agent(monkeypatch, **kwargs):
 
 def _events(coord):
     return coord.store.list_events(conversation_id=coord.conversation_id, kinds=("user_input",))
+
+
+@pytest.mark.parametrize("transcript, writes", [("停", 0), ("嗯嗯", 0), ("屏幕上有什么", 1)])
+def test_native_final_transcript_only_enters_memory_once_after_filtering(monkeypatch, transcript, writes):
+    async def run():
+        agent, _, ws = _agent(monkeypatch)
+        coord, views = agent.s.coordinator, agent.s.context_views
+        build = Mock(wraps=views.build_fast_brain_view)
+        monkeypatch.setattr(views, "build_fast_brain_view", build)
+        turn = NativeVoiceTurn(
+            authority=agent._capture_authority(),
+            key=(1, "1"),
+            onset_ts=1.0,
+            barge_in=False,
+            transcript=transcript,
+            raw_frame=agent.s.ring.newest(),
+        )
+        turn.delta_queue.put_nowait("done 屏幕为空。\n")
+        turn.delta_queue.put_nowait(None)
+        try:
+            await agent._run_utterance(bytes(640), native_vad_turn=turn)
+            assert len(_events(coord)) == build.call_count == writes
+            assert not agent._busy
+            assert not any(m["type"] in {"error", "computer.commands"} for m in ws.messages)
+        finally:
+            await agent.close()
+            await agent.s.close()
+
+    asyncio.run(run())
+
+
+def test_voice_store_failure_stops_before_input_and_allows_explicit_retry(monkeypatch):
+    async def run():
+        agent, adapter, ws = _agent(monkeypatch)
+        coord = agent.s.coordinator
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(coord, "ingest_user_input", Mock(side_effect=sqlite3.OperationalError("synthetic")))
+                await agent._run_utterance(bytes(640), local_transcript="屏幕上有什么")
+            assert not agent._busy and not _events(coord) and not adapter.turn_texts
+            assert not any(m["type"] == "computer.commands" for m in ws.messages)
+            errors = [m["data"] for m in ws.messages if m["type"] == "error"]
+            assert len(errors) == 1 and errors[0]["code"] == "task" and "存储" in errors[0]["message"]
+            await agent._run_utterance(bytes(640), local_transcript="屏幕上有什么")
+            assert len(_events(coord)) == len(adapter.turn_texts) == 1
+        finally:
+            await agent.close()
+            await agent.s.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("failure", [sqlite3.OperationalError, PermissionError, asyncio.CancelledError])
@@ -647,6 +698,7 @@ def test_sync_purge_failure_before_writer_starts_keeps_memory_disabled(tmp_path,
 
 @pytest.mark.parametrize("initially_enabled", [False, True])
 def test_history_off_keeps_current_rules_resume_cancellation_and_file_route(tmp_path, monkeypatch, initially_enabled):
+    from freefall.stardive.agent_os.models import EvidenceState
     from freefall.stardive.engines.base import EngineProbeResult, EngineTaskResult
 
     async def run():
@@ -674,14 +726,18 @@ def test_history_off_keeps_current_rules_resume_cancellation_and_file_route(tmp_
             s._codex_probe_result = EngineProbeResult("codex", True, True)
 
             async def deliver(task, view, **kwargs):
-                return EngineTaskResult(task.task_id, task.run_id, "thread", "failed", "未完成")
+                return EngineTaskResult(
+                    task.task_id, task.run_id, "thread", "interrupted", evidence_state=EvidenceState.NOT_EXECUTED
+                )
 
             engine.start_task = AsyncMock(side_effect=deliver)
+            engine.resume_task = AsyncMock()
             with monkeypatch.context() as patch:
                 qa = AsyncMock(return_value=(None, "none"))
                 patch.setattr(agent, "_try_slow_brain_qa", qa)
                 await agent.run_text_once("帮我做一份年度总结 PPT")
                 engine.start_task.assert_awaited_once()
+                engine.resume_task.assert_not_awaited()
                 brief = engine.start_task.await_args.args[1].brief_text
                 assert "本轮约束" in brief and "旧库约束" not in brief
                 qa.assert_not_awaited()

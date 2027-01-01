@@ -33,7 +33,9 @@ from freefall.stardive.context import (
     redact_memory_text,
 )
 from freefall.stardive.long_term_memory import _INJECTION_RE
+from freefall.stardive.memory_exports import MemoryExports
 
+_CONVERSATION_TABLES = ("os_events", "os_tasks", "os_artifacts", "os_memory_rules", "os_engine_runs", "os_matters")
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff._-]+")
 _MD_RULE_LINE_RE = re.compile(
     r"^\s*[-*]\s*`(?P<rule_id>[A-Za-z0-9_-]+)`\s*\[(?P<key>[^\]]+)\]"
@@ -100,8 +102,18 @@ class AgentOSStore:
         self.markdown_dir = Path(markdown_dir).expanduser() if markdown_dir is not None else None
         self._reader = threading.local()
         self._file = os.stat(self.cold_store.path, follow_symlinks=False) if self.cold_store._read_uri else None
-        self._init_schema()
-        self._complete_pending_purge_if_needed()
+        try:
+            self._init_schema()
+            if self.markdown_dir is not None:
+                exports = MemoryExports(self.cold_store.path, self.markdown_dir)
+                with self._lock:
+                    row = self.db.execute("SELECT value FROM os_meta WHERE key='export_identity'").fetchone()
+                    exports.owner = row[0] if row else ""
+                    self.cold_store.exports = exports
+            self._complete_pending_purge_if_needed()
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def db(self):
@@ -122,30 +134,52 @@ class AgentOSStore:
         """
         cold = self.cold_store
 
-        def check_file():
-            if (
-                cold.closed
-                or self._file is None
-                or not os.path.samestat(self._file, os.stat(cold.path, follow_symlinks=False))
-            ):
+        def check_file() -> None:
+            try:
+                same = self._file is not None and os.path.samestat(
+                    self._file, os.stat(cold.path, follow_symlinks=False)
+                )
+            except OSError as exc:
+                raise sqlite3.OperationalError("conversation store unavailable") from exc
+            if cold.closed or not same:
                 raise sqlite3.OperationalError("conversation store unavailable")
+
+        def revision(db: sqlite3.Connection) -> tuple[str, str]:
+            values = dict(
+                db.execute(
+                    "SELECT key, value FROM os_meta WHERE key IN "
+                    "('pending_purge_epoch', 'privacy_epoch', 'conversation_revision')"
+                )
+            )
+            if values.get("pending_purge_epoch") != "0":
+                raise sqlite3.OperationalError("memory clear pending")
+            if "privacy_epoch" not in values or "conversation_revision" not in values:
+                raise sqlite3.OperationalError("incomplete conversation metadata")
+            return values["privacy_epoch"], values["conversation_revision"]
 
         check_file()
         with closing(sqlite3.connect(cold._read_uri, uri=True, timeout=0)) as db:
             check_file()
-            version = db.execute("PRAGMA data_version").fetchone()
             db.execute("BEGIN")
-            if db.execute("SELECT value FROM os_meta WHERE key='pending_purge_epoch'").fetchone() != ("0",):
-                raise sqlite3.OperationalError("memory clear pending")
+            before = revision(db)
+            rule_files: dict[Path, str] = {}
             self._reader.db = db
+            self._reader.rule_files = rule_files
             try:
                 yield
             finally:
-                del self._reader.db
+                del self._reader.db, self._reader.rule_files
             db.rollback()
-            check_file()
-            if db.execute("PRAGMA data_version").fetchone() != version:
+            for path, digest in rule_files.items():
+                try:
+                    current = path.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise sqlite3.OperationalError("matter rules unavailable") from exc
+                if hashlib.sha256(current.encode()).hexdigest()[:24] != digest:
+                    raise sqlite3.OperationalError("matter rule edit pending")
+            if revision(db) != before:
                 raise sqlite3.OperationalError("conversation changed during read")
+            check_file()
 
     def close(self) -> None:
         if self._owns_cold_store:
@@ -265,9 +299,19 @@ class AgentOSStore:
             )
             # INSERT OR IGNORE still requests a write lock on a fully initialized
             # database, which can stall a stream restart behind its own archive.
-            for key, default in (("privacy_epoch", "1"), ("pending_purge_epoch", "0")):
+            for key, default in (("privacy_epoch", "1"), ("pending_purge_epoch", "0"), ("conversation_revision", "0")):
                 if self.db.execute("SELECT 1 FROM os_meta WHERE key = ?", (key,)).fetchone() is None:
                     self.db.execute("INSERT OR IGNORE INTO os_meta (key, value) VALUES (?, ?)", (key, default))
+
+            # PRAGMA data_version also advances for unrelated archive commits.
+            # Count only transactions changing Agent OS rows, including changes
+            # from other connections and writers that bypass the Python methods.
+            for table in _CONVERSATION_TABLES:
+                for action in ("INSERT", "UPDATE", "DELETE"):
+                    self.db.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS {table}_revision_{action} AFTER {action} ON {table} "
+                        "BEGIN UPDATE os_meta SET value = value + 1 WHERE key = 'conversation_revision'; END"
+                    )
 
     def privacy_epoch(self) -> int:
         with self._lock:
@@ -295,8 +339,12 @@ class AgentOSStore:
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'pending_purge_epoch'").fetchone()
             pending = int(row[0]) if row else 0
-        if pending > 0:
-            self.purge_all(purge_cold_store=False)
+            if pending > 0:
+                if self.db.execute("SELECT 1 FROM os_meta WHERE key='export_identity'").fetchone():
+                    self.cold_store.finish_export_clear(pending)
+                else:
+                    # Legacy interrupted delete, before the atomic database purge.
+                    self.purge_all(purge_cold_store=False)
 
     # ------------------------------------------------------------------
     # Matters
@@ -1243,6 +1291,7 @@ class AgentOSStore:
         """Render readable/editable `background.md` and `rules.md` for a matter."""
         if self.markdown_dir is None:
             return None
+        epoch = self.privacy_epoch()
         matter = self.get_matter(matter_id)
         if matter is None or matter.status != "active":
             return None
@@ -1282,10 +1331,16 @@ class AgentOSStore:
             rule_lines.append(f"- `{rule.rule_id}` [{rule.rule_key}]{cond_part}: {rule.value}")
         rules_text = "\n".join(rule_lines).rstrip() + "\n"
 
-        _atomic_write_text(mdir / "background.md", bg_text)
-        _atomic_write_text(mdir / "rules.md", rules_text)
-        digest = hashlib.sha256(rules_text.encode("utf-8")).hexdigest()[:24]
-        with self._lock, self.db:
+        with self.cold_store._write_txn():
+            if not self._epoch_valid_locked(epoch) or self.get_matter(matter_id) is None:
+                return None
+            if self.db.execute("SELECT value FROM os_meta WHERE key='pending_purge_epoch'").fetchone() != ("0",):
+                raise sqlite3.OperationalError("memory export cleanup pending")
+            assert self.cold_store.exports is not None
+            self.cold_store.exports.bind(self.db)
+            _atomic_write_text(mdir / "background.md", bg_text)
+            _atomic_write_text(mdir / "rules.md", rules_text)
+            digest = hashlib.sha256(rules_text.encode("utf-8")).hexdigest()[:24]
             self.db.execute("UPDATE os_matters SET md_hash = ? WHERE matter_id = ?", (digest, matter_id))
         return mdir
 
@@ -1306,6 +1361,8 @@ class AgentOSStore:
             return []
         raw = rules_file.read_text(encoding="utf-8")
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        if hasattr(self._reader, "db"):
+            self._reader.rule_files[rules_file] = digest
         if digest == matter.md_hash:
             return []
         if hasattr(self._reader, "db"):
@@ -1392,36 +1449,16 @@ class AgentOSStore:
         return new_epoch
 
     def purge_all(self, *, purge_cold_store: bool = True) -> int:
-        """Crash-safe full memory purge across all Agent OS tables, Markdown exports, and ColdMemoryStore."""
-        with self._lock, self.db:
-            new_epoch = self._bump_privacy_epoch_locked()
-            self.db.execute(
-                "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(new_epoch),),
-            )
-        with self._lock, self.db:
-            for tbl in (
-                "os_events",
-                "os_tasks",
-                "os_artifacts",
-                "os_memory_rules",
-                "os_engine_runs",
-                "os_matters",
-            ):
-                self.db.execute(f"DELETE FROM {tbl}")
-            self.db.execute(
-                "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
-                "ON CONFLICT(key) DO UPDATE SET value = '0'"
-            )
-        self.clear_exports()
-        if purge_cold_store:
-            self.cold_store.purge_scope("", vacuum=False)
-        return new_epoch
+        """Commit the requested tables first. Leave a durable marker until exports are gone."""
+        with self._lock:
+            if purge_cold_store:
+                self.cold_store.purge_scope("", vacuum=False)
+                return self.privacy_epoch()
+            with self.cold_store._write_txn():
+                epoch = self.cold_store._clear_conversation_locked({})
+            self.cold_store.finish_export_clear(epoch)
+            return epoch
 
     def clear_exports(self) -> None:
-        """Remove only the readable views belonging to this store."""
-        if self.markdown_dir is not None:
-            matters_root = self.markdown_dir / "matters"
-            if matters_root.exists():
-                shutil.rmtree(matters_root)
+        """Retry the original export cleanup without touching a newer workspace."""
+        self.cold_store.finish_export_clear(self.privacy_epoch())

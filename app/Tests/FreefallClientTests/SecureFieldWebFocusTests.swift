@@ -23,6 +23,8 @@ import FreefallCore
         var caret: [Int: Read<Int>] = [:]
         var parent: [Int: Read<Int>] = [:]
         var children: [Int: Read<Int>] = [:]  // unset: one child
+        var loaded: [Int: Read<Bool>] = [:]
+        var editable: [Int: Read<Bool>] = [:]
         var kids: [Int: Read<[Int]>] = [:]  // the page walk; unset: none
         var search: [Int: Read<[Int]>] = [:]  // unset: not supported
         var focusedApp: Read<Int> = .value(1)
@@ -46,6 +48,8 @@ import FreefallCore
                 caret: { self.log.append("caret \($0)"); return self.caret[$0] ?? .absent },
                 parent: { self.parent[$0] ?? .absent },
                 childCount: { self.children[$0] ?? .value(1) },
+                loaded: { self.loaded[$0] ?? .absent },
+                editable: { self.editable[$0] ?? .absent },
                 same: { $0 == $1 },
                 identity: { $0 },
                 onPage: { self.log.append("page \($0)") },
@@ -424,6 +428,148 @@ import FreefallCore
         #expect(text.contains("can't see this page's content") && !text.contains("Click into"))
     }
 
+    @Test func emptyEditableLoadedWebAreaDoesNotFalseHold() {
+        // Blank Mail / Webmail compose body: childCount == 0, loaded == true, editable == true, secureInput == false.
+        let t = page()
+        t.children[2] = .value(0)
+        t.loaded[2] = .value(true)
+        t.editable[2] = .value(true)
+        t.secureInput = false
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .none)
+        #expect(!t.log.contains("emptyPage 42"))
+
+        // Nested <iframe contenteditable> compose body also resolves to .none.
+        let nested = page()
+        nested.focused[2] = .value(3)
+        nested.role[3] = .value("AXWebArea")
+        nested.children[3] = .value(0)
+        nested.loaded[3] = .value(true)
+        nested.editable[3] = .value(true)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), nested.ops) == .none)
+        #expect(!nested.log.contains("emptyPage 42"))
+
+        // End-to-end verdict still flows and keeps background window password scan active.
+        let (m, c) = mask()
+        m.focused = { SecureFieldMask.focusedField($0, t.ops) }
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
+        #expect(c.queued.count == 1)
+        runAll(c)
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
+    }
+
+    @Test func emptyWebAreaStaysFailClosedUnlessAllFourGuardsHold() {
+        func readyEmpty() -> Tree {
+            let t = page()
+            t.children[2] = .value(0)
+            t.loaded[2] = .value(true)
+            t.editable[2] = .value(true)
+            t.secureInput = false
+            return t
+        }
+        // Baseline passes when all four guards hold.
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), readyEmpty().ops) == .none)
+
+        // Breaking any of the four guards with false/absent keeps returning .hiddenPage (.webPageHidden).
+        let hiddenCases: [(String, (Tree) -> Void)] = [
+            ("childCount absent", { $0.children[2] = .absent }),
+            ("childCount negative", { $0.children[2] = .value(-1) }),
+            ("loaded false", { $0.loaded[2] = .value(false) }),
+            ("loaded absent", { $0.loaded[2] = .absent }),
+            ("editable false", { $0.editable[2] = .value(false) }),
+            ("editable absent", { $0.editable[2] = .absent }),
+            ("secureInput active", { $0.secureInput = true }),
+        ]
+        for (label, mutate) in hiddenCases {
+            let t = readyEmpty()
+            mutate(t)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .hiddenPage, "\(label)")
+            #expect(t.log.contains("emptyPage 42"), "\(label) should still request manual AX")
+        }
+
+        // Any AX read failure stays fail-closed via WebReadFailed (.unknown or .noAccess).
+        let failedCases: [(String, (Tree) -> Void, SecureFieldMask.FocusedField)] = [
+            ("childCount failed", { $0.children[2] = .failed(.cannotComplete) }, .unknown),
+            ("loaded failed", { $0.loaded[2] = .failed(.cannotComplete) }, .unknown),
+            ("editable failed", { $0.editable[2] = .failed(.cannotComplete) }, .unknown),
+            ("loaded apiDisabled", { $0.loaded[2] = .failed(.apiDisabled) }, .noAccess),
+            ("editable apiDisabled", { $0.editable[2] = .failed(.apiDisabled) }, .noAccess),
+        ]
+        for (label, mutate, want) in failedCases {
+            let t = readyEmpty()
+            mutate(t)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == want, "\(label)")
+        }
+    }
+
+    @Test func perElementApiDisabledWhileTrustedHoldsAsFocusedUnknownWithoutNoAccess() {
+        // When AXIsProcessTrusted() is still true, a per-element kAXErrorAPIDisabled must hold
+        // fail-closed as .focusedUnknown (0 ms hold) without falsely claiming global .noAccess.
+        let (m, c) = mask()
+        var trustChecks = 0
+        m.trusted = {
+            trustChecks += 1
+            return true
+        }
+        m.focused = { _ in .noAccess }
+        #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
+        #expect(trustChecks == 2)  // initial guard + fresh re-check bypassing the 1s cache
+        #expect(c.queued.isEmpty)  // 0 ms hold; no background scan launched
+
+        // When global Accessibility permission truly drops mid-cache (< 1s), fresh re-check catches it.
+        let (revoked, rc) = mask()
+        var revokedChecks = 0
+        var trustedNow = true
+        revoked.trusted = {
+            revokedChecks += 1
+            return trustedNow
+        }
+        revoked.focused = { _ in .none }
+        #expect(revoked.verdict(.screen(front: 42)) == .mask([]))
+        #expect(revokedChecks == 1)
+
+        rc.t = 0.2  // still inside the 1s trust cache window
+        trustedNow = false
+        var focusedCalls = 0
+        revoked.focused = { _ in focusedCalls += 1; return .noAccess }
+        #expect(revoked.verdict(.screen(front: 42)) == .hold(.noAccess))
+        #expect(revokedChecks == 2 && focusedCalls == 1)
+
+        // Updated false cache immediately holds subsequent frames as .noAccess without probing.
+        rc.t = 0.3
+        #expect(revoked.verdict(.screen(front: 42)) == .hold(.noAccess))
+        #expect(revokedChecks == 2 && focusedCalls == 1)
+    }
+
+    @Test func caretParameterizedAttributeUnsupportedFallsBackToPageCheck() {
+        // caretRead maps .parameterizedAttributeUnsupported to .absent while keeping real failures fail-closed.
+        if case .absent = SecureFieldMask.caretRead(.parameterizedAttributeUnsupported, nil as Int?) {
+            // expected
+        } else {
+            Issue.record("expected .parameterizedAttributeUnsupported to map to .absent")
+        }
+        for err in [AXError.cannotComplete, .illegalArgument, .apiDisabled, .failure] {
+            if case .failed(let got) = SecureFieldMask.caretRead(err, nil as Int?) {
+                #expect(got == err)
+            } else {
+                Issue.record("expected \(err.rawValue) to remain .failed")
+            }
+        }
+
+        // In webFocus, a WebView rejecting AXUIElementForTextMarker falls back cleanly to .page(area) -> checkPage.
+        let t = page()
+        t.focused[2] = .absent
+        t.caret[2] = SecureFieldMask.caretRead(.parameterizedAttributeUnsupported, nil)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .webArea(page: 2))
+        #expect(t.log.contains("page 2"))
+
+        let (m, c) = mask()
+        m.focused = { SecureFieldMask.focusedField($0, t.ops) }
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        runAll(c)
+        #expect(c.checked == [2])
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
+    }
+
     @Test func framesNestedPastTheLimitAreUnknown() {
         let t = page()
         for id in 2..<8 {
@@ -479,23 +625,25 @@ import FreefallCore
         let (m, c) = mask()
         _ = m.verdict(.screen(front: 42))
         runAll(c)
-        c.t = 0.3
+        c.t = 0.6
         _ = m.verdict(.screen(front: 42))
         runAll(c)
-        #expect(c.checked == [2])  // fresh: not checked again
-        c.t = 0.6
+        #expect(c.checked == [2])  // fresh (< pageRefresh 1.0s): not checked again
+        c.t = 1.1
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held while re-checked"); return }
         #expect(c.checked == [2])
         runAll(c)
         #expect(c.checked == [2, 2])  // checked again in the background
-        // A check older than a second no longer counts (none came back).
+        // A verified-clean check stays valid through pageTTL (3.0s) and holds once older than pageTTL.
         let (late, lc) = mask()
         _ = late.verdict(.screen(front: 42))
         runAll(lc)
-        lc.t = 0.6
+        lc.t = 1.1
         _ = late.verdict(.screen(front: 42))
         lc.queued.removeAll()  // the re-check never comes back
-        lc.t = 1.1
+        lc.t = 2.5
+        guard case .mask = late.verdict(.screen(front: 42)) else { Issue.record("held before pageTTL expiry"); return }
+        lc.t = 3.1
         #expect(late.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
     }
 

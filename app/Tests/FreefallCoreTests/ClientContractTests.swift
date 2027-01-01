@@ -802,6 +802,35 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences[0].contains("case_unlisted_bug"))
     }
 
+    @Test("Memory suspension and explicit erasure have distinct wire payloads and a shared task error")
+    func memoryLifecycle() throws {
+        struct Fixture: Decodable {
+            struct Event<Payload: Decodable>: Decodable {
+                let type: String
+                let data: Payload
+            }
+            struct Setting: Decodable {
+                let text: String
+                let enabled: Bool?
+                let clear: Bool?
+            }
+            let pause, resume, erase, legacy_erase: Event<Setting>
+            let failure: Event<ErrorEvent>
+        }
+        let file = try Self.load("memory_lifecycle_cases.json", as: Fixture.self)
+        for event in [file.pause, file.resume, file.erase, file.legacy_erase] {
+            #expect(event.type == EventType.memorySet)
+            #expect(event.data.text.isEmpty)
+        }
+        #expect(file.pause.data.enabled == false && file.pause.data.clear == nil)
+        #expect(file.resume.data.enabled == true && file.resume.data.clear == nil)
+        #expect(file.erase.data.enabled == true && file.erase.data.clear == true)
+        #expect(file.legacy_erase.data.enabled == nil && file.legacy_erase.data.clear == nil)
+        #expect(file.failure.type == EventType.error)
+        #expect(file.failure.data.code == "task" && file.failure.data.category == "task")
+        #expect(file.failure.data.terminal == true && !file.failure.data.message.isEmpty)
+    }
+
     private struct ErrorFeedbackFile: Decodable {
         struct Case: Decodable {
             let id: String
@@ -843,6 +872,25 @@ struct ClientContractTests {
                         "\(c.id): bare-code fallback must produce localized guidance without bare code")
             }
         }
+    }
+
+    @Test("Unverified files end a standalone task or display a non-final Live notice")
+    func unverifiedFileReply() throws {
+        struct Fixture: Decodable {
+            struct Event<Payload: Decodable>: Decodable {
+                let type: String
+                let data: Payload
+            }
+            let text: Event<ErrorEvent>
+            let live: Event<LiveTranscript>
+        }
+        let file = try Self.load("file_fallback_cases.json", as: Fixture.self)
+        #expect(file.text.type == EventType.error)
+        #expect(file.text.data.code == "task" && file.text.data.category == "task")
+        #expect(file.text.data.terminal == true && file.text.data.message == "未能确认文件已生成。")
+        #expect(file.live.type == EventType.liveTranscript)
+        #expect(file.live.data.role == "agent" && file.live.data.final == false)
+        #expect(file.live.data.text == file.text.data.message && file.live.data.kind == nil)
     }
 
     private struct TimedInputFile: Decodable {

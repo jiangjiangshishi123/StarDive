@@ -370,6 +370,12 @@ public final class Executor {
         get { stateLock.withLock { _postedCount } }
         set { stateLock.withLock { _postedCount = newValue } }
     }
+    /// Posted OS events that press, release, drag, scroll, or type (everything except pure `.mouseMove`).
+    private var _postedPressCount = 0
+    private var postedPressCount: Int {
+        get { stateLock.withLock { _postedPressCount } }
+        set { stateLock.withLock { _postedPressCount = newValue } }
+    }
     /// Only the next command can use a verified background Cmd+A.
     private var _selectedAll: SelectedAll?
     private(set) var selectedAll: SelectedAll? {
@@ -1022,7 +1028,7 @@ public final class Executor {
                         throw CancellationError()
                     }
                 }
-                let sentBefore = postedCount
+                let (sentBefore, pressBefore) = stateLock.withLock { (_postedCount, _postedPressCount) }
                 let startAt = clock.now()
                 let completedAt: Double
                 do {
@@ -1046,7 +1052,7 @@ public final class Executor {
                         planned: planned
                     )
                 } catch {
-                    return postingFailure(error, since: sentBefore, via: "hid-events", at: clock.now(), planned: planned, cursor: cursor, targetError: Self.targetChanged)
+                    return postingFailure(error, since: sentBefore, pressStart: pressBefore, via: "hid-events", at: clock.now(), planned: planned, cursor: cursor, targetError: Self.targetChanged)
                 }
                 let finalAt = max(startAt, completedAt)
                 return ExecOutcome(
@@ -1137,7 +1143,7 @@ public final class Executor {
             } else {
                 driveTextSnapshot = nil
             }
-            let sentBefore = postedCount
+            let (sentBefore, pressBefore) = stateLock.withLock { (_postedCount, _postedPressCount) }
             var secondTap: String?
             var t = clock.now()
             do {
@@ -1153,7 +1159,7 @@ public final class Executor {
                                                            "posted": String(postedCount - sentBefore)],
                                    planned: planned, cursor: cursor)
             } catch {
-                return postingFailure(error, since: sentBefore, via: via, at: t, planned: planned, cursor: cursor,
+                return postingFailure(error, since: sentBefore, pressStart: pressBefore, via: via, at: t, planned: planned, cursor: cursor,
                                       targetError: keyGuardError)
             }
             if let quitTarget {
@@ -1186,7 +1192,7 @@ public final class Executor {
 
     /// Any event that left the process rules out a zero-delivery refusal,
     /// including cancellation and errors that occur between two events.
-    private func postingFailure(_ error: Error, since start: Int, via: String, at time: Double,
+    private func postingFailure(_ error: Error, since start: Int, pressStart: Int? = nil, via: String, at time: Double,
                                 planned: [OSEvent], cursor: CGPoint?, observed: [String: String] = [:],
                                 targetError: String = "stale_target") -> ExecOutcome {
         let reason: String
@@ -1202,10 +1208,17 @@ public final class Executor {
         case is CancellationError: reason = "stale_context"
         default: reason = String(describing: error)
         }
-        guard postedCount > start else {
+        let (postedNow, pressNow) = stateLock.withLock { (_postedCount, _postedPressCount) }
+        guard postedNow > start else {
             return ExecOutcome(ok: false, error: reason, via: "none", observed: extraObserved, planned: planned, cursor: cursor)
         }
-        extraObserved["posted"] = String(postedCount - start)
+        extraObserved["posted"] = String(postedNow - start)
+        if let pressStart,
+           let veto = error as? FinalReviewVetoed,
+           veto.error == "stale_target",
+           pressNow == pressStart {
+            extraObserved["pre_press_veto"] = "1"
+        }
         return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: extraObserved,
                            planned: planned, cursor: cursor)
     }
@@ -1359,6 +1372,9 @@ public final class Executor {
                     let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                     stateLock.withLock {
                         _postedCount += 1
+                        if e.kind != .mouseMove {
+                            _postedPressCount += 1
+                        }
                         // Track only events actually posted, including partial chords and drags.
                         switch e.kind {
                         case .keyDown:
@@ -1536,12 +1552,12 @@ public final class Executor {
         var observed = ["pid": String(pid)]
         observed.merge(backgroundTargetMetadata(for: pid), uniquingKeysWith: { a, _ in a })
         if !directPixels && reviewedProcess == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
-        let sentBefore = postedCount
+        let (sentBefore, pressBefore) = stateLock.withLock { (_postedCount, _postedPressCount) }
         var t = clock.now()
         do {
             t = try postAll(planned, to: .process(pid), beforeKey: beforeKey) ?? t
         } catch {
-            return postingFailure(error, since: sentBefore, via: "pid-events", at: t,
+            return postingFailure(error, since: sentBefore, pressStart: pressBefore, via: "pid-events", at: t,
                                   planned: planned, cursor: cursor, observed: observed,
                                   targetError: beforeKeyError)
         }
@@ -2511,6 +2527,7 @@ public final class Executor {
             }
             do {
                 try poster.post(event, to: target)
+                stateLock.withLock { _postedPressCount += 1 }
                 if event.kind == .keyUp, let key = event.key { posted.insert(key) }
                 if event.kind == .mouseUp { posted.insert("mouse_\(event.button.rawValue)") }
             } catch {

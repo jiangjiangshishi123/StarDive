@@ -19,12 +19,13 @@ function island(prefs,reply,official=true,media={}){
         tasks.push(payload.req);
         return reply ? reply() : new Promise(()=>{});
       }
+      return media.invoke?.(name,payload);
     }},
     event:{listen(name,fn){events[name]=fn;}}
   };
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
-    window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
+    window:{__TAURI__:tauri,createIslandView:media.createIslandView},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
   return {events,ids,tasks,focusCalls,panels};
@@ -1030,6 +1031,64 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(enabled.tasks[0].externalControl,true);
   }
   console.log("PASS external MCP control preference normalization");
+
+  // Unverified file delivery is neither a completed task nor a final Live answer.
+  {
+    const fixture=require("../../../protocol/client-contract/file_fallback_cases.json");
+    const cards=[], typed=[];
+    let marks=0, completions=0, standalone=true;
+    const {events,ids,tasks}=island({...p,speech:"raixis-live"},()=>
+      standalone?Promise.reject(fixture.text.data.message):new Promise(()=>{}),true,{
+      createIslandView:()=>({
+        render(){},status(){},volume(){},wake(){},
+        markDone(){marks++;},completed(){completions++;}
+      }),
+      invoke(name,args){
+        if(name==="answer_available")return true;
+        if(name==="answer_publish")cards.push(args.card);
+        if(name==="live_text")typed.push(args.text);
+        if(name==="native_mic_start")return Promise.resolve({ok:true});
+        return Promise.resolve();
+      },
+      AudioContext:class{async resume(){} close(){}},
+      navigator:{mediaDevices:{}},
+    });
+    const submit=async()=>{
+      ids.keyboard.onclick();
+      ids.prompt.value=fixture.request;
+      ids.prompt.onkeydown(enter);
+      await new Promise(resolve=>setImmediate(resolve));
+    };
+    await submit();
+    assert.equal(cards.at(-1)?.kind,"problem");
+    assert.equal(cards.at(-1).text,fixture.text.data.message);
+    assert.deepEqual([marks,completions],[0,0]);
+    standalone=false;
+    ids.mic.classList.toggle=()=>{};
+    ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    const stream=tasks.at(-1).stream;
+    assert.ok(stream);
+    const emit=(kind,data={})=>events.live({payload:{stream,kind,...data}});
+    emit("route",{hosted:true,nativePlayback:false});
+    emit("state",{on:true});
+    for(const manual of [false,true]){
+      if(manual)await submit();
+      else emit("user_turn");
+      if(!manual)emit("status",{label:"Working"});
+      emit("transcript",fixture.live.data);
+      emit("status",{label:"Listening"});
+      assert.equal(cards.at(-1)?.text,fixture.live.data.text);
+      assert.deepEqual([marks,completions],[0,0]);
+    }
+    assert.deepEqual(typed,[fixture.request]);
+    emit("user_turn");
+    emit("transcript",fixture.next_answer);
+    emit("status",{label:"Listening"});
+    assert.equal(cards.at(-1)?.text,fixture.next_answer.text);
+    assert.deepEqual([marks,completions],[1,1]);
+  }
+  console.log("PASS unverified file notices preserve the next Live answer");
 
   // Silent self-quit (app_quit: true) skips markDone, completed, state(false), raixisBalanceRefresh, and error/reply UI.
   {
