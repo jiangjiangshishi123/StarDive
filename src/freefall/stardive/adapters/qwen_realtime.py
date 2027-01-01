@@ -481,15 +481,15 @@ def _vad_candidates(
         vads: tuple[dict[str, object], ...] = (
             {"type": "semantic_vad_ec"},
             {"type": "semantic_vad"},
-            {"type": "server_vad", "silence_duration_ms": 800},
+            {"type": "server_vad", "silence_duration_ms": 1000},
         )
     elif vad_type == "semantic_vad":
         vads = (
             {"type": "semantic_vad"},
-            {"type": "server_vad", "silence_duration_ms": 800},
+            {"type": "server_vad", "silence_duration_ms": 1000},
         )
     else:
-        vads = ({"type": "server_vad", "silence_duration_ms": 800},)
+        vads = ({"type": "server_vad", "silence_duration_ms": 1000},)
     out: list[tuple[dict[str, object], dict[str, object] | None]] = []
     for vad in vads:
         if enable_transcription:

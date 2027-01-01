@@ -815,3 +815,114 @@ def test_interactive_game_still_halts_on_static_wall_clock_only_noise_and_ab_pin
             halted_mod = v
             break
     assert halted_mod is not None and halted_mod.halt_reason == "repeat_action_loop"
+
+
+def test_progressive_stepper_clicks_avoid_false_repeat_action_loop_while_stalls_still_halt():
+    """Progressive pure-click steps with genuine non-clock-corner pixel changes and novel `fine_hash`
+    (e.g. zoom + x3 or 6-step view/stepper clicks inside one `// 16` signature cell) must not
+    inflate `consecutive_stalled_same_action`, while clock-only ticks, zero-change dead clicks,
+    and reverting `fine_hash` oscillations still halt promptly."""
+    # 1. 3 consecutive zoom `+` clicks at exact same spot -> all 3 progress cleanly, zero stalled repeats.
+    prog_zoom3 = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(4, 16)
+    prog_zoom3.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    for step in range(1, 4):
+        cur_j, cur_l = _sprite_frame_and_grid(4 + step, 16, clock_tick=step)
+        v = prog_zoom3.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@56,50"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(900, 800)],
+            click_frame_size=(3840, 2160),
+        )
+        assert v.progressed is True and not v.is_cycle and not v.should_halt, f"zoom step {step}: {v}"
+        assert prog_zoom3.consecutive_stalled_same_action == 0
+        prev_j, prev_l = cur_j, cur_l
+
+    # 2. 6 consecutive progressive stepper clicks in the same `// 16` action_sig bucket (distinct controls
+    #    >16px apart on 4K) with novel fine_hash and non-clock tile deltas -> no false repeat_action_loop!
+    prog_step6 = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(2, 12)
+    prog_step6.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    pts_4k = [(500, 500), (505, 500), (510, 500), (500, 509), (505, 509), (510, 509)]
+    for step, pt in enumerate(pts_4k, start=1):
+        cur_j, cur_l = _sprite_frame_and_grid(2 + step, 12, clock_tick=step)
+        v = prog_step6.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[pt],
+            click_frame_size=(3840, 2160),
+        )
+        assert v.progressed is True and not v.is_cycle and not v.should_halt, f"step6 #{step}: {v}"
+        assert prog_step6.consecutive_stalled_same_action == 0
+        prev_j, prev_l = cur_j, cur_l
+
+    # 3. Clock-corner-only tick on dead clicks MUST NOT count as progressive and still halts via repeat_action_loop!
+    prog_clk = TaskProgress(stall_limit=5.0)
+    j0, l0 = _sprite_frame_and_grid(6, 16, clock_tick=1)
+    prog_clk.seed_initial_state(j0, frame_luma=l0, page_key=("Maps", "Main"))
+    prev_j, prev_l = j0, l0
+    halted_clk = None
+    for step in range(1, 10):
+        cur_j, cur_l = _sprite_frame_and_grid(6, 16, clock_tick=step + 1)
+        v = prog_clk.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(500 + (step % 2) * 8, 500)],
+            click_frame_size=(3840, 2160),
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_clk = v
+            break
+    assert halted_clk is not None and halted_clk.halt_reason == "repeat_action_loop"
+
+    # 4. Reverting / oscillating `fine_hash` (A <-> B toggle) MUST still trip stalled repeat / revisit halt!
+    prog_rev = TaskProgress(stall_limit=5.0)
+    ja, la = _sprite_frame_and_grid(5, 16, clock_tick=0)
+    jb, lb = _sprite_frame_and_grid(6, 16, clock_tick=0)
+    prog_rev.seed_initial_state(ja, frame_luma=la, page_key=("Maps", "Main"))
+    prev_j, prev_l = ja, la
+    halted_rev = None
+    for step in range(1, 10):
+        cur_j, cur_l = (jb, lb) if step % 2 == 1 else (ja, la)
+        v = prog_rev.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=["click@31,31"],
+            before_jpeg=prev_j,
+            after_jpeg=cur_j,
+            before_luma=prev_l,
+            after_luma=cur_l,
+            page_key=("Maps", "Main"),
+            verified_pixel_change=True,
+            click_points=[(500 + (step % 2) * 8, 500)],
+            click_frame_size=(3840, 2160),
+        )
+        prev_j, prev_l = cur_j, cur_l
+        if v.should_halt:
+            halted_rev = v
+            break
+    assert halted_rev is not None and halted_rev.halt_reason in {"page_revisit", "repeat_action_loop", "click_cycle"}

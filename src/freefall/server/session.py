@@ -4527,7 +4527,7 @@ class Session:
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
-                            eou_default_silence_ms=450,
+                            eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
                     candidate_agent = QwenDirectLiveAgent(

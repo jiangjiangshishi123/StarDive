@@ -976,6 +976,7 @@ class LiveStep:
     clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
+    pre_press_veto: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
     posted_client_at: float | None = None
@@ -1509,6 +1510,16 @@ class WireSink(Executor):
                     )
                 ):
                     step.not_executed = True
+                elif (
+                    reply.get("ok") is False
+                    and step.error == "stale_target"
+                    and isinstance(observed_err, dict)
+                    and observed_err.get("via") != "none"
+                    and observed_err.get("pre_press_veto") == "1"
+                    and step.confirm_token is None
+                    and item.get("confirm_token") is None
+                ):
+                    step.pre_press_veto = True
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (frame.seq, typed_table)
             return ExecResult(cmd, error=error, posted_client_t=client_t)

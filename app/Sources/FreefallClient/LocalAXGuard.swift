@@ -117,6 +117,14 @@ public final class LocalAXGuard {
         "pay now", "checkout", "confirm payment", "purchase", "buy", "charge",
         "renew", "place order", "order now", "transfer money", "send money",
         "subscribe and pay", "payment",
+        // Live-streaming tipping, gifting, and virtual currency spending
+        "打赏", "打賞", "赞赏", "讚賞", "赏赐", "賞賜",
+        "赠送", "贈送", "送礼物", "送禮物", "送礼", "送禮", "刷礼物", "刷禮物",
+        "送出", "投喂", "投餵", "投币", "投幣", "上舰", "上艦",
+        "开通守护", "開通守護", "开守护", "開守護", "加粉丝团", "加粉絲團",
+        "超级留言", "超級留言",
+        "send gift", "send a gift", "gift now", "tip now", "send tip", "send a tip",
+        "leave a tip", "donate", "donation", "super chat", "superchat", "buy bits",
         // Financial trading, funds transfer, lending, FX, and transaction signing
         "买入", "買入", "买进", "買進", "卖出", "賣出", "卖掉", "賣掉",
         "建仓", "建倉", "加仓", "加倉", "减仓", "減倉", "平仓", "平倉",
@@ -206,6 +214,23 @@ public final class LocalAXGuard {
 
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
+        "消费": ["理性消费", "消费记录", "消费明细", "消费规则", "消费说明", "消费提示", "禁止消费", "严禁消费"],
+        "消費": ["理性消費", "消費記錄", "消費明細", "消費規則", "消費說明", "消費提示", "禁止消費", "嚴禁消費"],
+        "打赏": ["打赏记录", "打赏榜", "打赏明细", "打赏规则", "打赏设置", "打赏统计"],
+        "打賞": ["打賞記錄", "打賞榜", "打賞明細", "打賞規則", "打賞設置", "打賞統計"],
+        "赞赏": ["赞赏记录", "赞赏榜", "赞赏明细", "赞赏规则"],
+        "讚賞": ["讚賞記錄", "讚賞榜", "讚賞明細", "讚賞規則"],
+        "赠送": ["赠送记录", "赠送明细", "赠送规则", "赠送说明", "免费赠送"],
+        "贈送": ["贈送記錄", "贈送明細", "贈送規則", "贈送說明", "免費贈送"],
+        "送礼物": ["送礼物记录", "送礼物明细", "送礼物规则", "送礼物攻略", "送礼物清单"],
+        "送禮物": ["送禮物記錄", "送禮物明細", "送禮物規則", "送禮物攻略", "送禮物清單"],
+        "送礼": ["送礼物记录", "送礼物明细", "送礼物规则", "送礼物攻略", "送礼物清单",
+                 "送礼记录", "送礼明细", "送礼规则", "送礼攻略", "送礼清单"],
+        "送禮": ["送禮物記錄", "送禮物明細", "送禮物規則", "送禮物攻略", "送禮物清單",
+                 "送禮記錄", "送禮明細", "送禮規則", "送禮攻略", "送禮清單"],
+        "送出": ["已送出记录", "已送出記錄", "已送出", "送出记录", "送出明细", "送出記錄", "送出明細"],
+        "投币": ["投币记录", "投币规则"],
+        "投幣": ["投幣記錄", "投幣規則"],
         "清空": ["清空搜索", "清空筛选", "清空过滤"],
         "清除": ["清除搜索", "清除搜尋", "清除筛选", "清除篩選", "清除过滤", "清除過濾", "清除格式", "清除缓存", "清除快取"],
         "重置": ["重置筛选", "重置篩選", "重置过滤", "重置過濾", "重置搜索", "重置搜尋", "重置缩放", "重置縮放", "重置视图", "重置視圖", "重置排序"],
@@ -452,10 +477,17 @@ public final class LocalAXGuard {
             if !isBacksOut(button, safePhrases: safePhrases) {
                 if let match = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
                                             label: "", riskKeywords: riskKeywords) { return match }
-                // Return invokes the default, even with keyboard focus on Cancel.
-                if isGenericOrEmpty(button),
-                   let match = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+                if !riskKeywords.isEmpty, let match = matchVirtualCurrencyPrice(in: snap.defaultButton) {
                     return match
+                }
+                // Return invokes the default, even with keyboard focus on Cancel.
+                if isGenericOrEmpty(button) {
+                    if let match = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+                        return match
+                    }
+                    if !riskKeywords.isEmpty, let match = matchVirtualCurrencyPrice(in: snap.dialog) {
+                        return match
+                    }
                 }
             }
         }
@@ -495,14 +527,127 @@ public final class LocalAXGuard {
         // Non-text controls (buttons, menu items, links) match all risk keywords including explicit Send,
         // while excluding passive send navigation/history/settings entries.
         let visibleControlText = [snap.title, snap.label, snap.value].filter { !$0.isEmpty }.joined(separator: " ")
-        let controlKeywords = isSafeSendNavigationLabel(visibleControlText) ? nonSendKeywords : riskKeywords
+        let isPassiveSendNav = isSafeSendNavigationLabel(visibleControlText)
+        let controlKeywords = isPassiveSendNav ? nonSendKeywords : riskKeywords
         if let matched = matchKeyword(in: snap.combinedText, title: snap.title, label: snap.label,
                                       help: snap.help, riskKeywords: controlKeywords) {
             return matched
         }
-        if !snap.dialog.isEmpty,
-           let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
-            return dialogMatch
+        if !riskKeywords.isEmpty, !isPassiveSendNav,
+           let matched = matchVirtualCurrencyPrice(in: snap.combinedText) {
+            return matched
+        }
+        if !snap.dialog.isEmpty {
+            if let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+                return dialogMatch
+            }
+            if !riskKeywords.isEmpty, let dialogMatch = matchVirtualCurrencyPrice(in: snap.dialog) {
+                return dialogMatch
+            }
+        }
+        return nil
+    }
+
+    private static let virtualCurrencyCanonicalKeyword = "虚拟币消费"
+    private static let virtualCurrencyUnits: [String] = [
+        "钻石", "鑽石", "虎牙币", "虎牙幣", "抖币", "抖幣", "快币", "快幣",
+        "金币", "金幣", "电池", "電池", "贝壳", "貝殼", "鱼翅", "魚翅",
+        "钻", "鑽",
+    ]
+    private static let virtualCurrencyBalancePrefixes: [String] = [
+        "余额", "餘額", "剩余", "剩餘", "可用", "拥有", "持有",
+    ]
+    private static let virtualCurrencyBalanceOptionalWords: [String] = [
+        "余额", "餘額", "数量", "數量",
+    ] + virtualCurrencyUnits
+    private static let virtualCurrencyReadOnlySuffixes: [String] = [
+        "余额", "餘額", "剩余", "剩餘", "记录", "記錄", "明细", "明細", "规则", "規則", "说明", "說明",
+    ]
+
+    private static func isVirtualCurrencyBalancePrefix(_ prefix: Substring) -> Bool {
+        func trimSeparators(_ s: Substring) -> Substring {
+            var cur = s
+            while let last = cur.last,
+                  last.isWhitespace || last == ":" || last == "：" || last == "=" || last == "为" || last == "為" {
+                cur = cur.dropLast()
+            }
+            return cur
+        }
+        let trimmed = trimSeparators(prefix)
+        guard !trimmed.isEmpty else { return false }
+        if virtualCurrencyBalancePrefixes.contains(where: { trimmed.hasSuffix($0) }) {
+            return true
+        }
+        for word in virtualCurrencyBalanceOptionalWords where trimmed.hasSuffix(word) {
+            let withoutWord = trimSeparators(trimmed.dropLast(word.count))
+            if virtualCurrencyBalancePrefixes.contains(where: { withoutWord.hasSuffix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchVirtualCurrencyPrice(in rawText: String) -> String? {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            guard ch.isASCII && ch.isNumber else {
+                idx = text.index(after: idx)
+                continue
+            }
+            if idx > text.startIndex {
+                let prev = text[text.index(before: idx)]
+                if prev.isASCII && (prev.isLetter || prev.isNumber || prev == ".") {
+                    idx = text.index(after: idx)
+                    continue
+                }
+            }
+            let numStart = idx
+            while idx < text.endIndex, text[idx].isASCII && text[idx].isNumber {
+                idx = text.index(after: idx)
+            }
+            while idx < text.endIndex, text[idx] == "," {
+                var p = text.index(after: idx)
+                var digits = 0
+                while p < text.endIndex, digits < 3, text[p].isASCII && text[p].isNumber {
+                    p = text.index(after: p)
+                    digits += 1
+                }
+                if digits == 3, p == text.endIndex || !(text[p].isASCII && text[p].isNumber) {
+                    idx = p
+                } else {
+                    break
+                }
+            }
+            if idx < text.endIndex, text[idx] == "." {
+                let afterDot = text.index(after: idx)
+                if afterDot < text.endIndex, text[afterDot].isASCII && text[afterDot].isNumber {
+                    idx = afterDot
+                    while idx < text.endIndex, text[idx].isASCII && text[idx].isNumber {
+                        idx = text.index(after: idx)
+                    }
+                }
+            }
+            var afterSpace = idx
+            while afterSpace < text.endIndex, text[afterSpace].isWhitespace {
+                afterSpace = text.index(after: afterSpace)
+            }
+            let rest = text[afterSpace...]
+            if let unit = virtualCurrencyUnits.first(where: { rest.hasPrefix($0) }) {
+                let afterUnit = text.index(afterSpace, offsetBy: unit.count)
+                var tail = text[afterUnit...]
+                while let first = tail.first, first.isWhitespace {
+                    tail = tail.dropFirst()
+                }
+                let hasBalancePrefix = isVirtualCurrencyBalancePrefix(text[..<numStart])
+                let hasReadOnlySuffix = virtualCurrencyReadOnlySuffixes.contains(where: { tail.hasPrefix($0) })
+                if !hasBalancePrefix && !hasReadOnlySuffix {
+                    return virtualCurrencyCanonicalKeyword
+                }
+                idx = afterUnit
+            }
         }
         return nil
     }
