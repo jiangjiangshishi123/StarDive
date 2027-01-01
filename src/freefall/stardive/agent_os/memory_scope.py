@@ -330,6 +330,23 @@ class MemoryScopeManager:
         return ev is not None
 
 
+_LOCAL_DIGEST = "本地事件摘录（按时间顺序）：\n"
+
+
+def summary_excerpt(summary: str, limit: int) -> str:
+    """Keep the first constraint and newest revisions in a long chronological local digest."""
+    gap = "\n…\n"
+    budget = limit - len(_LOCAL_DIGEST) - len(gap)
+    if budget <= 0 or len(summary) <= limit or not summary.startswith(_LOCAL_DIGEST):
+        return summary[: max(0, limit)]
+    body = summary.removeprefix(_LOCAL_DIGEST).replace(gap, "\n")
+    head = body.partition("\n")[0][: budget // 3]
+    tail = body[-(budget - len(head)) :]
+    if "\n" in tail:
+        tail = tail.partition("\n")[2]
+    return _LOCAL_DIGEST + head + gap + tail
+
+
 class DeepSeekMemoryConsolidator:
     """Async DeepSeek sidecar that summarizes matter history with `covered_seq` + `privacy_epoch` fencing.
 
@@ -342,12 +359,14 @@ class DeepSeekMemoryConsolidator:
         *,
         summarize_fn: Callable[[str, str, list[dict[str, Any]]], Awaitable[str] | str] | None = None,
         model_spec: str = "deepseek:deepseek-chat",
+        allow_provider: Callable[[], bool] | None = None,
     ) -> None:
         self.store = store
         self._summarize_fn = summarize_fn
         self.model_spec = model_spec
+        self._allow_provider = allow_provider
 
-    async def consolidate_matter(self, matter_id: str) -> bool:
+    async def consolidate_matter(self, matter_id: str, *, can_continue: Callable[[], bool] | None = None) -> bool:
         """Incrementally summarize events after `summary_covered_seq` with privacy_epoch fencing."""
         snapshot_epoch = self.store.privacy_epoch()
         matter = self.store.get_matter(matter_id)
@@ -375,10 +394,12 @@ class DeepSeekMemoryConsolidator:
         if self._summarize_fn is not None:
             res = self._summarize_fn(matter.title, matter.summary_md, compact_events)
             new_summary = await res if inspect.isawaitable(res) else str(res)
+        elif self._allow_provider is not None and not self._allow_provider():
+            new_summary = self._offline_digest(matter.summary_md, compact_events)
         else:
             new_summary = await self._summarize_with_deepseek(matter.title, matter.summary_md, compact_events)
 
-        if not (new_summary or "").strip():
+        if not (new_summary or "").strip() or (can_continue is not None and not can_continue()):
             return False
         # Privacy epoch guard: if memory was purged or matter forgotten while LLM was in flight, reject write.
         return self.store.update_matter_summary(
@@ -426,8 +447,11 @@ class DeepSeekMemoryConsolidator:
         except Exception as exc:
             _log.debug("deepseek_consolidate_fallback err=%s", type(exc).__name__)
 
-        # Deterministic offline fallback digest
-        lines: list[str] = [existing_summary.strip()] if existing_summary.strip() else []
+        return self._offline_digest(existing_summary, events)
+
+    @staticmethod
+    def _offline_digest(existing_summary: str, events: list[dict[str, Any]]) -> str:
+        lines: list[str] = []
         for ev in events:
             kind = ev["kind"]
             payload = ev["payload"]
@@ -437,7 +461,13 @@ class DeepSeekMemoryConsolidator:
                 lines.append(f"- 已验证改动（{payload.get('before_ref', '')}→{payload.get('after_ref', '')}）：{payload['summary']}")
             elif kind == "artifact_registered" and payload.get("ref"):
                 lines.append(f"- 产出物 `{payload['ref']}`：{payload.get('title', '')}")
-        return "\n".join(lines[-40:]).strip()
+        if not lines:
+            return existing_summary.strip()
+        lines = existing_summary.strip().removeprefix(_LOCAL_DIGEST).splitlines() + lines
+        if len(lines) > 40:
+            lines = [lines[0], "…", *lines[-38:]]
+        digest = "\n".join(lines).strip()
+        return summary_excerpt(_LOCAL_DIGEST + digest, 8000) if len(digest) > 800 else digest
 
 
 class AgentOSConsolidationScheduler:
@@ -453,12 +483,14 @@ class AgentOSConsolidationScheduler:
         *,
         is_idle: Callable[[], bool] | None = None,
         is_enabled: Callable[[], bool] | None = None,
+        session_generation: Callable[[], str] | None = None,
         idle_interval_s: float = 300.0,
         daily_interval_s: float = 86400.0,
     ) -> None:
         self.consolidator = consolidator
         self._is_idle = is_idle or (lambda: True)
         self._is_enabled = is_enabled or (lambda: True)
+        self._session_generation = session_generation or (lambda: "")
         self.idle_interval_s = max(0.05, float(idle_interval_s))
         self.daily_interval_s = max(self.idle_interval_s, float(daily_interval_s))
         self._task: asyncio.Task[None] | None = None
@@ -469,7 +501,12 @@ class AgentOSConsolidationScheduler:
         return self._task is not None and not self._task.done()
 
     async def run_once(self, *, force: bool = False) -> int:
-        if not force and (not self._is_enabled() or not self._is_idle()):
+        generation = self._session_generation()
+
+        def ready() -> bool:
+            return self._is_enabled() and self._is_idle() and self._session_generation() == generation
+
+        if not force and not ready():
             return 0
         updated = 0
         try:
@@ -478,6 +515,8 @@ class AgentOSConsolidationScheduler:
             self.stop()
             return 0
         for matter in matters:
+            if not force and not ready():
+                break
             try:
                 latest = self.consolidator.store.latest_seq(matter_id=matter.matter_id)
             except sqlite3.ProgrammingError:
@@ -486,7 +525,7 @@ class AgentOSConsolidationScheduler:
             if latest <= matter.summary_covered_seq:
                 continue
             try:
-                if await self.consolidator.consolidate_matter(matter.matter_id):
+                if await self.consolidator.consolidate_matter(matter.matter_id, can_continue=None if force else ready):
                     updated += 1
             except sqlite3.ProgrammingError:
                 self.stop()

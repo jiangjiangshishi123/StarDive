@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
-from freefall.stardive.agent_os.models import ArtifactRecord, MemoryRule, TaskRecord
+from freefall.stardive.agent_os.memory_scope import summary_excerpt
+from freefall.stardive.agent_os.models import ArtifactRecord, MatterRecord, MemoryRule, TaskRecord
+
+
+@dataclass(frozen=True)
+class _RecentHistory:
+    seq: int = 0
+    summary: str = ""
+    covered_seq: int = 0
+    facts: tuple[str, ...] = ()
+    exchanges: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -58,21 +70,38 @@ class SlowBrainContextView:
 class ContextViewBuilder:
     """Constructs authorized per-brain views from StarDive's single runtime source of truth."""
 
-    def __init__(self, coordinator: ConversationCoordinator) -> None:
+    def __init__(
+        self, coordinator: ConversationCoordinator, *, can_read_history: Callable[[], bool] | None = None
+    ) -> None:
         self.coord = coordinator
         self.store = coordinator.store
         self.scope = coordinator.scope
+        self._can_read_history = can_read_history or (lambda: True)
 
-    def _immediate_facts_for_matter(self, matter_id: str | None) -> tuple[str, int, tuple[str, ...]]:
-        """Read-your-own-writes: summary up to `covered_seq` + every fact/edit event after `covered_seq`."""
-        if not matter_id:
-            return "", 0, ()
-        matter = self.store.get_matter(matter_id)
-        if matter is None:
-            return "", 0, ()
-        events = self.store.list_events(
-            matter_id=matter_id,
+    def _recent_history(self, matter_id: str | None, epoch: int, *, exchange_limit: int = 0) -> _RecentHistory:
+        """Use one event watermark for both reads. Never serve an old summary without its corrections."""
+        if not self._can_read_history():
+            return _RecentHistory()
+        try:
+            seq = self.store.latest_seq(matter_id=matter_id)
+            matter = self.store.get_matter(matter_id) if matter_id else None
+            if matter_id and (matter is None or matter.status != "active" or matter.summary_covered_seq > seq):
+                return _RecentHistory()
+            facts = self._immediate_facts_for_matter(matter, seq) if matter else ()
+            exchanges = self._recent_exchanges(matter_id, seq, exchange_limit) if exchange_limit else ()
+            if not self._can_read_history() or self.store.privacy_epoch() != epoch:
+                return _RecentHistory()
+            return _RecentHistory(
+                seq, matter.summary_md if matter else "", matter.summary_covered_seq if matter else 0, facts, exchanges
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            return _RecentHistory()
+
+    def _immediate_facts_for_matter(self, matter: MatterRecord, through_seq: int) -> tuple[str, ...]:
+        events = self.store.list_recent_events(
+            matter_id=matter.matter_id,
             after_seq=matter.summary_covered_seq,
+            through_seq=through_seq,
             kinds=("fact_update", "verified_edit_diff", "action_evidence", "artifact_registered"),
             limit=60,
         )
@@ -88,23 +117,16 @@ class ContextViewBuilder:
             elif ev.kind == "action_evidence" and p.get("action_summary"):
                 # Preserve exact 6-state evidence; never claim dispatched/unknown is completed.
                 facts.append(f"[动作证据] {p['action_summary']} -> {p.get('evidence_label', p.get('evidence_state', ''))}")
-        return matter.summary_md, matter.summary_covered_seq, tuple(facts)
+        return tuple(facts)
 
-    def _recent_exchanges(self, *, matter_id: str | None, limit: int = 8) -> tuple[dict[str, Any], ...]:
-        if matter_id is None:
-            events = self.store.list_events(
-                conversation_id=self.coord.conversation_id,
-                kinds=("user_input", "assistant_reply"),
-                limit=limit * 3,
-            )
-            # When unbound, strictly exclude turns belonging to other matters!
-            events = [e for e in events if e.matter_id is None][-limit:]
-        else:
-            events = self.store.list_events(
-                matter_id=matter_id,
-                kinds=("user_input", "assistant_reply"),
-                limit=limit * 2,
-            )[-limit:]
+    def _recent_exchanges(self, matter_id: str | None, through_seq: int, limit: int) -> tuple[dict[str, Any], ...]:
+        events = self.store.list_recent_events(
+            conversation_id=self.coord.conversation_id,
+            matter_id=matter_id,
+            through_seq=through_seq,
+            kinds=("user_input", "assistant_reply"),
+            limit=limit,
+        )
         out: list[dict[str, Any]] = []
         for e in events:
             if e.kind == "user_input":
@@ -137,8 +159,8 @@ class ContextViewBuilder:
                 include_global=True,
             )
         )
-        summary_md, _, facts = self._immediate_facts_for_matter(eff_matter)
-        latest_seq = self.store.latest_seq(matter_id=eff_matter)
+        history = self._recent_history(eff_matter, epoch, exchange_limit=8)
+        summary_md, facts, latest_seq = history.summary, history.facts, history.seq
 
         tasks = self.store.list_tasks(matter_id=eff_matter, limit=8) if eff_matter else []
         task_deltas = tuple(
@@ -161,8 +183,6 @@ class ContextViewBuilder:
         )
         if focus_art is not None and focus_art.matter_id != eff_matter:
             focus_art = None
-        recent = self._recent_exchanges(matter_id=eff_matter, limit=8)
-
         blocks: list[str] = [f"[AGENT_OS_STATE seq={latest_seq} matter={eff_matter or 'unbound'} epoch={epoch}]"]
         if rules:
             blocks.append(
@@ -174,7 +194,7 @@ class ContextViewBuilder:
                 )
             )
         if summary_md:
-            blocks.append("事项摘要：\n" + summary_md[:800])
+            blocks.append("事项摘要：\n" + summary_excerpt(summary_md, 800))
         if facts:
             blocks.append("实时事实与动作证据（以最新 seq 为准）：\n" + "\n".join(facts[-10:]))
         if task_deltas and latest_seq >= since_state_seq:
@@ -196,7 +216,7 @@ class ContextViewBuilder:
             effective_rules=rules,
             immediate_facts=facts,
             task_deltas=task_deltas,
-            recent_exchanges=recent,
+            recent_exchanges=history.exchanges,
             focus_artifact=focus_art,
             prompt_tail_block="\n".join(blocks),
         )
@@ -220,7 +240,8 @@ class ContextViewBuilder:
                 include_global=True,
             )
         )
-        summary_md, _, facts = self._immediate_facts_for_matter(eff_matter)
+        history = self._recent_history(eff_matter, epoch, exchange_limit=10)
+        summary_md, facts = history.summary, history.facts
         art: ArtifactRecord | None = None
         if artifact_ref:
             candidate = self.store.get_artifact_by_ref(artifact_ref)
@@ -230,7 +251,6 @@ class ContextViewBuilder:
             res = self.coord.resolve_artifact_reference(query_text, matter_id=eff_matter)
             art = res.resolved
 
-        recent = self._recent_exchanges(matter_id=eff_matter, limit=10)
         parts: list[str] = []
         if rules:
             parts.append(
@@ -238,7 +258,7 @@ class ContextViewBuilder:
                 + "\n".join(f"- [{r.rule_key}] {r.value}" for r in rules)
             )
         if summary_md:
-            parts.append("事项背景：\n" + summary_md[:1200])
+            parts.append("事项背景：\n" + summary_excerpt(summary_md, 1200))
         if facts:
             parts.append("最新事实与证据：\n" + "\n".join(facts[-12:]))
         if art is not None:
@@ -254,7 +274,7 @@ class ContextViewBuilder:
             effective_rules=rules,
             immediate_facts=facts,
             referenced_artifact=art,
-            recent_exchanges=recent,
+            recent_exchanges=history.exchanges,
             context_block="\n\n".join(parts),
         )
 
@@ -277,7 +297,8 @@ class ContextViewBuilder:
                 include_global=True,
             )
         )
-        summary_md, covered_seq, facts = self._immediate_facts_for_matter(eff_matter)
+        history = self._recent_history(eff_matter, epoch)
+        summary_md, covered_seq, facts = history.summary, history.covered_seq, history.facts
         artifacts = tuple(self.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=10)) if eff_matter else ()
         runs = self.store.list_authorized_engine_runs(matter_id=eff_matter) if eff_matter else []
         thread_ids = tuple(dict.fromkeys(r.thread_id for r in runs if r.thread_id))

@@ -3124,12 +3124,24 @@ class Session:
         self.coordinator = ConversationCoordinator(self.agent_os_store, conversation_id=self.id)
         if prev_matter:
             self.coordinator.set_current_matter(prev_matter)
-        self.context_views = ContextViewBuilder(self.coordinator)
-        self.consolidator = DeepSeekMemoryConsolidator(self.agent_os_store)
+        store = self.agent_os_store
+
+        def history_enabled() -> bool:
+            return (
+                self.memory_on
+                and not self._closed
+                and not self._pending_fastbrain_purge
+                and self.agent_os_store is store
+            )
+
+        self.context_views = ContextViewBuilder(self.coordinator, can_read_history=history_enabled)
+        # A retained, finished job permits local consolidation only. Keep the existing provider boundary.
+        self.consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: self.job is None)
         self.consolidator_scheduler = AgentOSConsolidationScheduler(
             self.consolidator,
-            is_idle=lambda: not self.stopping and self.job is None and self._active_slow_brain_task is None,
-            is_enabled=lambda: bool(self.memory_on and not self._closed),
+            is_idle=lambda: not self.turn_busy() and self._active_slow_brain_task is None,
+            is_enabled=history_enabled,
+            session_generation=lambda: self.voice_session_id,
         )
         self.slow_brain_engine = CodexSlowBrainEngine(
             self.coordinator,

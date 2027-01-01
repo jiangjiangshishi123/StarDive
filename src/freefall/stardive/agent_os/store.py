@@ -548,6 +548,39 @@ class AgentOSStore:
             rows = self.db.execute(sql, tuple(params)).fetchall()
             return [self._row_to_event(r) for r in rows]
 
+    def list_recent_events(
+        self,
+        *,
+        matter_id: str | None,
+        through_seq: int,
+        kinds: Sequence[str],
+        limit: int,
+        conversation_id: str | None = None,
+        after_seq: int = 0,
+    ) -> list[EventRecord]:
+        """Return the scoped tail in chronological order. None means unbound, never all matters."""
+        if limit <= 0 or not kinds or (matter_id is None and not conversation_id):
+            return []
+        placeholders = ",".join("?" for _ in kinds)
+        sql = (
+            "SELECT seq, event_id, conversation_id, matter_id, task_id, kind, source, "
+            "payload_enc, privacy_epoch, created_at FROM os_events "
+            f"WHERE matter_id IS ? AND seq > ? AND seq <= ? AND kind IN ({placeholders})"
+        )
+        params: list[Any] = [matter_id, int(after_seq), int(through_seq), *kinds]
+        if conversation_id is not None:
+            sql += " AND conversation_id = ?"
+            params.append(conversation_id)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(int(limit))
+        with self._lock:
+            rows = self.db.execute(sql, tuple(params)).fetchall()
+            events = [self._row_to_event(row) for row in reversed(rows)]
+            # The archival reader tolerates damaged JSON as {}. A live view cannot ignore a lost correction.
+            if any(not event.payload for event in events):
+                raise ValueError("unreadable recent event")
+            return events
+
     def latest_seq(self, *, matter_id: str | None = None) -> int:
         with self._lock:
             if matter_id is None:
