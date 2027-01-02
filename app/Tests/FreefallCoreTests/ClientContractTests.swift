@@ -778,6 +778,19 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences.isEmpty, "Unlisted Swift contract divergences:\n\(tracker.unlistedDivergences.joined(separator: "\n"))")
     }
 
+    @Test("R-TIME-13 keeps only complete, content-free connection durations")
+    func realtimeConnectionDiagnostics() throws {
+        struct Cases: Decodable {
+            let accepted: [String]
+            let rejected: [String]
+        }
+        let cases: Cases = try Self.load("realtime_connection_cases.json")
+        let log = (cases.accepted + cases.rejected).joined(separator: "\n")
+        let report = DiagnosticReport.safeLines(log, secrets: [], home: "")
+        #expect(report.lines == cases.accepted)
+        #expect(report.left == cases.rejected.count)
+    }
+
     @Test("PendingTracker catches unrecorded ghost IDs, unlisted divergences, and resolved stale pending entries")
     func pendingTrackerEnforcesBidirectionalDiscipline() throws {
         let syntheticPending = PendingFile(

@@ -291,6 +291,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
         "plan_cases.json",
@@ -747,6 +748,40 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         else f"LIVE_DEFAULT_CHECKPOINT_SECONDS={LIVE_DEFAULT_CHECKPOINT_SECONDS} != {budget['default_checkpoint_seconds']}",
     )
     tracker.assert_clean()
+
+
+def test_realtime_connection_diagnostics_are_local_and_duration_only():
+    from freefall.agent_trace import filter_diagnostic_log_lines, format_agent_trace, sanitize_agent_trace_line
+
+    cases = _load_json("realtime_connection_cases.json")
+    assert cases["rule"] == "R-TIME-13"
+    lines = cases["accepted"] + cases["rejected"]
+    assert filter_diagnostic_log_lines("\n".join(lines)) == (cases["accepted"], len(cases["rejected"]))
+    for line in cases["accepted"]:
+        assert sanitize_agent_trace_line(line) == line
+    fields = dict(transport_ms=11, session_created_ms=17, config_wait_ms=23, config_ack_ms=60)
+    line = format_agent_trace(ts="2026-01-01T00:00:00Z", agent="stardive", ev="connection", **fields)
+    assert line == cases["accepted"][1]
+    for value in (None, True, -1, "42", 0.5, float("nan"), float("inf"), 10**400):
+        malformed = format_agent_trace(agent="stardive", ev="connection", **(fields | {"config_ack_ms": value}))
+        assert "config_ack_ms=" not in malformed and sanitize_agent_trace_line(malformed) is None
+    assert "transport_ms=" not in format_agent_trace(agent="stardive", ev="timing", **fields)
+    for event in ("step", "turn_end"):
+        record = format_agent_trace(agent="planner", ev=event, dur_ms=9, **fields)
+        assert "dur_ms=9" in record and not any(key in record for key in fields)
+    assert format_agent_trace(agent="planner", ev="connection", **fields) == ""
+    assert (
+        format_agent_trace(
+            agent="stardive",
+            ev="connection",
+            ts="2026-01-01T00:00:00Z",
+            task="synthetic",
+            sid="a123",
+            model="example",
+            **fields,
+        )
+        == line
+    )
 
 
 def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
@@ -2062,16 +2097,25 @@ def test_agent_trace_allowlists_match_swift_diagnostic_report():
     swift_receipts = _extract_swift_string_set(swift_src, "agentTraceReceipts")
     swift_errors = _extract_swift_string_set(swift_src, "agentTraceErrors")
     swift_int_keys = _extract_swift_string_set(swift_src, "agentTraceIntKeys")
-    swift_extra_keys = set(
-        re.findall(
-            r'"([^"]+)"',
-            _extract_swift_bracket_block(
-                swift_src,
-                r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=[\s\S]*?\.union\(\s*\[",
-            ),
-        )
+    swift_connection_ms = _extract_swift_string_set(swift_src, "connectionDurations")
+
+    # Only count unions chained to agentTraceAllKeys, regardless of their order.
+    all_keys = re.search(
+        r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=\s*Set\(\s*agentTraceEnumValues\.keys\s*\)"
+        r"((?:\s*\.union\(\s*(?:\w+|\[[^\]]*\])\s*\))+)(?!\s*\.)",
+        swift_src,
     )
-    swift_all_keys = set(swift_enums.keys()) | swift_int_keys | swift_extra_keys
+    assert all_keys, "missing or unsupported Swift agentTraceAllKeys initializer"
+    named_sets = set(re.findall(r"\.union\(\s*(\w+)\s*\)", all_keys[1]))
+    assert named_sets == {"agentTraceIntKeys", "connectionDurations"}
+    swift_extra_keys = set(re.findall(r'"([^"]+)"', all_keys[1]))
+    swift_general_keys = set(swift_enums) | swift_int_keys | swift_extra_keys
+    assert swift_connection_ms == set(agent_trace._CONNECTION_MS), (
+        f"connection duration drift: python_only={set(agent_trace._CONNECTION_MS) - swift_connection_ms}, "
+        f"swift_only={swift_connection_ms - set(agent_trace._CONNECTION_MS)}"
+    )
+    assert swift_connection_ms.isdisjoint(swift_general_keys)
+    swift_all_keys = swift_general_keys | swift_connection_ms
 
     # Explicit 1:1 assertions for required diagnostic trace allowlists.
     assert swift_enums["inspect_src"] == set(agent_trace.INSPECT_SOURCES), (

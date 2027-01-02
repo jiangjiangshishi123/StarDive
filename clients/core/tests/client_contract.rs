@@ -1386,6 +1386,24 @@ fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
 }
 
 #[test]
+fn connection_durations_stay_out_of_both_transport_directions() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    // The Windows report filters these locally in the shared Python bridge.
+    let cases: Value = load_contract_json("realtime_connection_cases.json");
+    assert_eq!(cases["rule"], "R-TIME-13");
+    for group in ["accepted", "rejected"] {
+        let lines = cases[group].as_array().unwrap();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let text = line.as_str().unwrap();
+            assert!(BrainEvent::parse(text).is_err());
+            assert!(brain::Incoming::parse(text).is_err());
+        }
+    }
+}
+
+#[test]
 fn rust_client_live_sync_state_produces_all_client_state_contract_cases() {
     struct ContractStateProbe {
         binding: TargetBinding,
