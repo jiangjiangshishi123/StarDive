@@ -608,6 +608,17 @@ class AgentOSConsolidationScheduler:
                 return updated
             except Exception as exc:
                 _log.debug("agent_os_consolidate_matter_err matter=%s err=%s", matter.matter_id, type(exc).__name__)
+        # Phase 2 silent local manual-edit diff scan over StarDive's own recently delivered files.
+        try:
+            from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
+
+            deltas = RevisionDeltaEngine(self.consolidator.store).scan_recent_manual_edits()
+            updated += len(deltas)
+        except sqlite3.ProgrammingError:
+            self.stop()
+            return updated
+        except Exception as exc:
+            _log.debug("agent_os_scan_manual_edits_err err=%s", type(exc).__name__)
         return updated
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> asyncio.Task[None]:
