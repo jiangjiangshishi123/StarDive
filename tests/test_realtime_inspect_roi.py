@@ -3642,7 +3642,7 @@ def test_roi_anti_inflation_generic_slice_cap_and_no_change_fullscreen_exit(monk
                         meta["diff_tiles"] = []
                         meta["diff_tile_overflow"] = False
                     else:
-                        meta["diff_tiles"] = [[360, 64, 180, 12, 10]]
+                        meta["diff_tiles"] = [[360, 640, 180, 32, 20]]
                         meta["diff_tile_overflow"] = False
                     await s.receive(
                         json.dumps(
@@ -4117,3 +4117,135 @@ def test_0995_sticky_generic_slice_no_change_and_l2_exhaustion_exit_to_fullscree
     assert "region" not in ws2.requests[-1], ws2.requests
     assert ad2.frames[-1].crop_region is None
     assert any("已退出深层局部裁剪并切回全屏高清视图" in t for t in ad2.texts)
+
+
+def test_inspect_concurrent_local_ax_summary_and_timeout_fail_open(capsys):
+    """E2E: `inspect` concurrently fetches bounded `[局部AX控件摘要]` over existing `ax.query`,
+    remaps ROI coordinates to local 0-1000, strips passwords & text-input values, counts hits only in
+    memory `stats['ax_inspect_hits']` (zero unallowlisted `agent.trace` keys), and fails open on timeout."""
+    import time
+    from freefall.agent_trace import ALLOWED_KEYS, sanitize_agent_trace_line
+    from freefall.stardive.adapters.qwen_realtime import _WsTurn
+
+    async def _run(*, reply_ax: bool, inspect_cmd: str) -> tuple[QwenDirectLiveAgent, list[str], list[dict], float]:
+        holder: list[Session | None] = [None]
+        ax_queries: list[dict] = []
+
+        class _WS:
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if s is None:
+                    return
+                mtype = msg.get("type")
+                if mtype == "frame.request":
+                    req = dict(msg.get("data") or {})
+                    reg = req.get("region")
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    w, h = (992, 640) if reg else (1376, 896)
+                    s.media(HEADER.pack(1, ts, nseq) + _jpeg_bytes(Image.new("RGB", (w, h), (40, 60, 80))))
+                    meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    await s.receive(
+                        json.dumps({"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta})
+                    )
+                elif mtype == "ax.query":
+                    ax_queries.append(dict(msg.get("data") or {}))
+                    if not reply_ax:
+                        return
+                    qid = (msg.get("data") or {}).get("query_id", "")
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {
+                                    "query_id": qid,
+                                    "app": "BookingApp",
+                                    "frame": [1000, 1000],
+                                    "elements": [
+                                        # Inside ROI [200..600, 200..600]: center (400, 400) -> local (500, 500)
+                                        {"role": "AXCheckBox", "title": "上午出发", "value": "0", "x": 350, "y": 380, "w": 100, "h": 40},
+                                        {"role": "AXButton", "title": "确认提交", "enabled": False, "x": 220, "y": 220, "w": 80, "h": 40},
+                                        # Sensitive fields MUST be redacted/dropped
+                                        {"role": "AXSecureTextField", "title": "登录密码", "value": "TopSecret999!", "x": 250, "y": 300, "w": 120, "h": 30},
+                                        {"role": "AXTextField", "title": "备注", "value": "PRIVATE_USER_TEXT", "x": 250, "y": 340, "w": 120, "h": 30},
+                                    ],
+                                },
+                            }
+                        )
+                    )
+
+        class _RecAdapter(QwenRealtimeAdapter):
+            def __init__(self, replies: list[str]) -> None:
+                super().__init__(api_key="test")
+                self._ws = object()
+                self._replies = list(replies)
+                self.texts: list[str] = []
+
+            async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+                self.texts.append(user_text)
+                self._ws_turn_items.append(_WsTurn(item_ids=[f"item_{len(self._ws_turn_items)}"]))
+                reply = self._replies.pop(0) if self._replies else "done 完成\n"
+                for ln in reply.splitlines(keepends=True):
+                    yield ln
+
+        s = Session(Config(stt="none", provider="fake:scripted"), _WS())
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "ax.query"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        ad = _RecAdapter([f"{inspect_cmd}\n", "done 已核对完成\n"])
+        ag = QwenDirectLiveAgent(s, adapter=ad, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.05)
+        s.live = ag
+        await ag.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(Image.new("RGB", (1024, 640), (20, 20, 20))))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        t0 = time.monotonic()
+        await ag._run_utterance(None, "查看选项状态", text_input=True)
+        elapsed = time.monotonic() - t0
+        await ag.close()
+        return ag, ad.texts, ax_queries, elapsed
+
+    # 1. Happy path on ROI inspect: concurrent ax.query injects remapped redacted `[局部AX控件摘要]`
+    ag_ok, texts_ok, queries_ok, _ = asyncio.run(_run(reply_ax=True, inspect_cmd="inspect 200 200 400 400"))
+    assert len(queries_ok) == 1
+    assert ag_ok.stats["ax_inspect_hits"] == 1
+    step1_text = texts_ok[1]
+    assert "[局部AX控件摘要（坐标与当前画面0-1000一致）]" in step1_text
+    assert 'CheckBox "上午出发"' in step1_text and "[未勾选]" in step1_text
+    assert 'Button "确认提交"' in step1_text and "[已禁用]" in step1_text
+    assert "TopSecret999!" not in step1_text
+    assert "PRIVATE_USER_TEXT" not in step1_text
+    assert 'TextField "备注"' in step1_text
+
+    # Verify zero unallowlisted keys leaked into `agent.trace` stderr lines
+    stderr_lines = capsys.readouterr().err.splitlines()
+    trace_lines = [line for line in stderr_lines if line.startswith("agent.trace ")]
+    assert trace_lines
+    for line in trace_lines:
+        assert "ax_inspect_hits" not in line
+        assert sanitize_agent_trace_line(line) == line
+        for token in line.split()[1:]:
+            key = token.split("=", 1)[0]
+            assert key in ALLOWED_KEYS, line
+
+    # 2. Timeout fail-open: unanswered `ax.query` never blocks or fails `inspect`
+    ag_to, texts_to, queries_to, elapsed_to = asyncio.run(_run(reply_ax=False, inspect_cmd="inspect"))
+    assert len(queries_to) == 1
+    assert ag_to.stats["ax_inspect_hits"] == 0
+    assert "[局部AX控件摘要" not in texts_to[1]
+    assert elapsed_to < 1.5, f"AX timeout blocked inspect for {elapsed_to:.2f}s"

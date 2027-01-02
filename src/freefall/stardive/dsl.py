@@ -74,6 +74,7 @@ VERBS = frozenset(
         "inspect",
         "ask",
         "note",
+        "think",
         "load_history",
         "vfs_list",
         "vfs_read",
@@ -445,7 +446,11 @@ def plain_reply(text: str) -> str:
             if not _MD_HEADING_RE.match(raw):
                 return ""
             continue
-        if _command_parts(raw)[0] in VERBS:
+        cmd_verb, cmd_rest, cmd_word = _command_parts(raw)
+        if cmd_verb in VERBS:
+            if cmd_verb == "think" and cmd_word[:1].isupper() and cmd_rest[:1].translate(_SMART) not in "\"'":
+                has_prose_line = True
+                continue
             return ""
         has_prose_line = True
     if in_fence or not has_prose_line:
@@ -1020,6 +1025,13 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if options:
             args["options"] = options
         return ActionCommand("ask", args, raw=raw)
+
+    if verb == "think":
+        if verb_word[:1].isupper() and rest[:1].translate(_SMART) not in "\"'":
+            return None
+        if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
+            return None
+        return ActionCommand("think", {"text": _strip_quotes(rest)}, raw=raw)
 
     if verb in ("note", "done", "answer"):
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -156,6 +157,7 @@ def test_unavailable_session_does_not_consolidate(tmp_path, state):
                 pytest.fail("summary attempted while session unavailable")
 
             session.consolidator._summarize_fn = unexpected
+            scheduler = session.consolidator_scheduler
             if state == "job":
                 session.job = pending
             elif state == "live":
@@ -168,7 +170,7 @@ def test_unavailable_session_does_not_consolidate(tmp_path, state):
                 session.set_memory("", enabled=False)
             else:
                 setattr(session, state, True)
-            assert await session.consolidator_scheduler.run_once() == 0
+            assert await scheduler.run_once() == 0
         finally:
             session.live = session.job = session._active_slow_brain_task = None
             session.acting = session.stopping = False
@@ -219,11 +221,7 @@ def test_failed_tail_read_does_not_replay_summary_or_log_contents(coord, monkeyp
     else:
         with store.db:
             store.db.execute("UPDATE os_events SET payload_enc = ?", ("synthetic-private-marker",))
-    fast, long = _views(coord)
-    brief = _brief(coord)
-    for view in (fast, long, brief):
-        assert not view.immediate_facts
-        assert "outdated" not in str(view)
+    _assert_all_reads_fail(coord, sqlite3.OperationalError if failure == "read" else ValueError)
     assert "synthetic-private-marker" not in caplog.text
 
 
@@ -331,9 +329,16 @@ def test_session_history_respects_lifetime_without_losing_current_task(tmp_path,
                 assert not fast.recent_exchanges and not long.recent_exchanges
                 assert not any(v.immediate_facts for v in (fast, long, brief))
                 if change == "disabled":
-                    assert fast.task_deltas[0]["task_id"] == "T"
+                    # Pausing memory keeps the task, but a detached view loses
+                    # its entire grant. Only a still-bound task may use its rule.
+                    assert [t.task_id for t in store.current_tasks("A")] == ["T"]
                     assert "active goal" in brief.brief_text
-                    assert "active constraint" in brief.brief_text
+                    if session.coordinator is coord:
+                        assert fast.task_deltas[0]["task_id"] == "T"
+                        assert "active constraint" in brief.brief_text
+                    else:
+                        assert session.coordinator is None
+                        assert not fast.task_deltas and not brief.effective_rules and not brief.privacy_epoch
             finally:
                 session._pending_fastbrain_purge = False
                 if change != "closed":
@@ -566,8 +571,7 @@ def test_unreadable_payload_does_not_authorize_a_digest_or_stale_history(invalid
             store.db.execute("UPDATE os_events SET payload_enc=? WHERE seq=?", (invalid, seq))
         _event(store, fact="another")
         assert store.list_events()[0].payload == {}
-        for view, text in _prompts(coord):
-            assert not view.immediate_facts and "old" not in text
+        _assert_all_reads_fail(coord, ValueError)
         consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: False)
         assert not asyncio.run(consolidator.consolidate_matter("A"))
         assert store.get_matter("A").summary_covered_seq == 0
@@ -679,12 +683,13 @@ def test_memory_setting_guards_persisted_context_without_erasing_records(tmp_pat
             session = _session(tmp_path, cold)
             try:
                 ref = _add_history(session.coordinator)
+                store, views = session.agent_os_store, session.context_views
                 session.platform = platform
                 await session.receive(json.dumps({"type": setting["type"], "data": setting["data"]}))
-                result = _context_views(session.context_views, ref)
+                result = _context_views(views, ref)
                 assert ("prior-" in str(result)) is setting["expected_history"]
                 assert "current-goal" in result[-1].brief_text
-                assert session.agent_os_store.get_task("prior-task") is not None
+                assert store.get_task("prior-task") is not None
             finally:
                 await session.close()
 
@@ -699,8 +704,9 @@ def test_only_current_constraints_survive_without_a_history_grant(tmp_path, mode
     async def run():
         with closing(ColdMemoryStore()) as cold:
             session = Session(Config(provider="fake", stt="none", data_dir=str(tmp_path)))
-            if mode == "fresh":
+            if mode in ("fresh", "off"):
                 session.set_memory("", enabled=False)
+            if mode == "fresh":
                 cold.session_only = True
             coord = session.ensure_agent_os(cold_store=cold, start_scheduler=False)
             try:
@@ -713,8 +719,6 @@ def test_only_current_constraints_survive_without_a_history_grant(tmp_path, mode
                 coord.scope.record_explicit_user_rule(
                     matter_id=None, explicit_global=True, rule_key="format", value="current-style"
                 )
-                if mode == "off":
-                    session.set_memory("", enabled=False)
                 views = session.context_views
                 result = _context_views(views, ref)
                 assert [item["task_id"] for item in result[0].task_deltas] == ["new"]
@@ -774,10 +778,11 @@ def test_unset_memory_only_accepts_rules_written_through_this_binding(tmp_path, 
                 previous.scope.record_explicit_user_rule(
                     matter_id=None, explicit_global=True, rule_key="late", value="foreign-rule"
                 )
-                fast = session.context_views.build_fast_brain_view(query_text="current")
+                views = session.context_views
+                fast = views.build_fast_brain_view(query_text="current")
                 assert [r.value for r in fast.effective_rules] == ["new-rule"]
                 session.set_memory("", enabled=False)
-                assert not session.context_views.build_fast_brain_view(query_text="current").effective_rules
+                assert not views.build_fast_brain_view(query_text="current").effective_rules
             finally:
                 await session.close()
 
@@ -890,3 +895,119 @@ def test_current_run_without_a_matter_has_no_implicit_history(case):
         assert not view.effective_rules and not view.immediate_facts and not view.artifacts
         assert not view.authorized_thread_ids and not view.summary_covered_seq
         assert "earlier" not in view.brief_text and "orphaned" not in view.brief_text
+
+
+def _assert_all_reads_fail(coord, failure):
+    views = ContextViewBuilder(coord)
+    with pytest.raises(failure):
+        views.build_fast_brain_view(query_text="修订")
+    with pytest.raises(failure):
+        views.build_longform_view(query_text="修订")
+    with pytest.raises(failure):
+        _brief(coord)
+
+
+@pytest.mark.parametrize(
+    "method", ["context_epoch", "latest_seq", "get_matter", "list_recent_events", "latest_action_evidence"]
+)
+@pytest.mark.parametrize("failure", [sqlite3.ProgrammingError, sqlite3.OperationalError, OSError, ValueError])
+def test_only_authorized_reads_surface_storage_errors(coord, monkeypatch, method, failure):
+    coord.set_current_matter("A")
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(method)
+        raise failure("synthetic-private-marker")
+
+    monkeypatch.setattr(coord.store, method, fail)
+    denied = ContextViewBuilder(coord, can_read_history=lambda: False)
+    assert all(view.privacy_epoch == 0 for view in _context_views(denied, None))
+    assert not calls
+    _assert_all_reads_fail(coord, failure)
+    assert calls == [method] * 3
+
+
+@pytest.mark.parametrize("next_status", ["completed", "running"])
+def test_failed_task_commit_preserves_current_versions_without_loading_history(coord, monkeypatch, next_status):
+    store = coord.store
+    previous = AgentOSStore(store.cold_store)
+    previous.upsert_task(TaskRecord("foreign", "A", "not in this session", "queued"))
+    current = store.upsert_task(TaskRecord("T", "A", "current", "running"))
+    peer = store.upsert_task(TaskRecord("peer", "A", "unrelated", "queued"))
+    assert current and peer
+    # Force SQLite to reject the commit after both the task and its local index were updated.
+    store.db.executescript("""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE valid_delivery (id INTEGER PRIMARY KEY);
+        CREATE TABLE delivery (id INTEGER REFERENCES valid_delivery(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER reject_commit AFTER UPDATE ON os_tasks
+        BEGIN
+            INSERT INTO delivery VALUES (1);
+        END;
+    """)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.upsert_task(replace(current, status=next_status))
+    assert store.get_task("T") == current
+    monkeypatch.setattr(store, "list_tasks", lambda **kwargs: pytest.fail("read task history"))
+    assert {t.task_id: t for t in store.current_tasks("A")} == {"T": current, "peer": peer}
+    assert [t.task_id for t in previous.current_tasks("A")] == ["foreign"]
+    store.db.execute("DROP TRIGGER reject_commit")
+    updated = store.upsert_task(replace(current, status=next_status))
+    expected = {"peer": peer}
+    if next_status == "running":
+        expected["T"] = updated
+    assert {t.task_id: t for t in store.current_tasks("A")} == expected
+
+
+def test_task_versions_are_local_to_the_writer_and_follow_mutations(tmp_path):
+    database = tmp_path / "context.sqlite"
+    with closing(AgentOSStore(db_path=database)) as store:
+        store.upsert_matter(matter_id="A", title="Alpha")
+        store.upsert_matter(matter_id="B", title="Beta")
+        task = store.upsert_task(TaskRecord("T", "A", "initial", "running"))
+        peer = store.upsert_task(TaskRecord("peer", "B", "unrelated", "queued"))
+        assert store.current_tasks("A") == [task]
+        other = AgentOSStore(store.cold_store)
+        assert not other.current_tasks("A")
+        changed = other.upsert_task(replace(task, goal="another session"))
+        assert not store.current_tasks("A") and other.current_tasks("A") == [changed]
+        with closing(AgentOSStore(db_path=database)) as second:
+            assert not second.current_tasks("A")
+            second.upsert_task(replace(changed, status="pending_verification"))
+            assert not other.current_tasks("A")
+        store.forget_matter("A")
+        assert not store.current_tasks("A") and store.current_tasks("B") == [peer]
+        store.purge_all()
+        assert not store.current_tasks("B")
+        store.upsert_task(TaskRecord("peer", "B", "reused", "queued"))
+    with closing(AgentOSStore(db_path=database)) as reopened:
+        assert reopened.get_task("peer").goal == "reused"
+        assert not reopened.current_tasks("B")
+
+
+@pytest.mark.parametrize(
+    "stage,following",
+    [
+        ("latest_seq", "get_matter"),
+        ("get_matter", "list_recent_events"),
+        ("list_recent_events", "latest_action_evidence"),
+    ],
+)
+def test_revocation_before_next_lookup_does_not_open_more_history(coord, monkeypatch, stage, following):
+    coord.set_current_matter("A")
+    enabled = True
+    views = ContextViewBuilder(coord, can_read_history=lambda: enabled)
+    original = getattr(coord.store, stage)
+
+    def revoke(*args, **kwargs):
+        nonlocal enabled
+        result = original(*args, **kwargs)
+        enabled = False
+        return result
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("another history read after access was revoked")
+
+    monkeypatch.setattr(coord.store, stage, revoke)
+    monkeypatch.setattr(coord.store, following, forbidden)
+    assert views.build_fast_brain_view(query_text="查询").privacy_epoch == 0

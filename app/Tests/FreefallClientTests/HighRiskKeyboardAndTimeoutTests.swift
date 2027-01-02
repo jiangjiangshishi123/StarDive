@@ -310,7 +310,7 @@ extension HighRiskKeyboardAndTimeoutTests {
         let wide = LocalAXGuard.refineHit(0, at: point, timeLeft: { true },
             inspect: { _ in ("AXGroup", frame) },
             children: { _, _, maximum in limit = maximum; return Array(1...maximum) })
-        #expect(wide == nil && limit <= 48)
+        #expect(wide == 0 && limit <= 48)
     }
 
     @Test func fallbackReadsReuseBudgetAndNeverReadEditableValues() {

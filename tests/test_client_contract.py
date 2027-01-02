@@ -291,6 +291,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
         "plan_cases.json",
@@ -678,9 +679,9 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert [e for e in dbl_evs if e.kind == "sleep"] == []
     assert [e.kind for e in dbl_evs] == ["mouse_move", "mouse_down", "mouse_up", "mouse_down", "mouse_up"]
     assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['normal']}_000_000" in swift_ax_guard
-    assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['sensitive']}_000_000" in swift_ax_guard
+    assert f"approvedBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['sensitive']}_000_000" in swift_ax_guard
     assert (
-        f"AXUIElementSetMessagingTimeout(app.element, {adapt['ax_query_budget_ms']['macos']['sensitive'] / 1000.0})"
+        f"AXUIElementSetMessagingTimeout(app.element, {adapt['ax_query_budget_ms']['macos']['normal'] / 1000.0})"
         in swift_ax_guard
     )
     assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
@@ -749,12 +750,46 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     tracker.assert_clean()
 
 
+def test_realtime_connection_diagnostics_are_local_and_duration_only():
+    from freefall.agent_trace import filter_diagnostic_log_lines, format_agent_trace, sanitize_agent_trace_line
+
+    cases = _load_json("realtime_connection_cases.json")
+    assert cases["rule"] == "R-TIME-13"
+    lines = cases["accepted"] + cases["rejected"]
+    assert filter_diagnostic_log_lines("\n".join(lines)) == (cases["accepted"], len(cases["rejected"]))
+    for line in cases["accepted"]:
+        assert sanitize_agent_trace_line(line) == line
+    fields = dict(transport_ms=11, session_created_ms=17, config_wait_ms=23, config_ack_ms=60)
+    line = format_agent_trace(ts="2026-01-01T00:00:00Z", agent="stardive", ev="connection", **fields)
+    assert line == cases["accepted"][1]
+    for value in (None, True, -1, "42", 0.5, float("nan"), float("inf"), 10**400):
+        malformed = format_agent_trace(agent="stardive", ev="connection", **(fields | {"config_ack_ms": value}))
+        assert "config_ack_ms=" not in malformed and sanitize_agent_trace_line(malformed) is None
+    assert "transport_ms=" not in format_agent_trace(agent="stardive", ev="timing", **fields)
+    for event in ("step", "turn_end"):
+        record = format_agent_trace(agent="planner", ev=event, dur_ms=9, **fields)
+        assert "dur_ms=9" in record and not any(key in record for key in fields)
+    assert format_agent_trace(agent="planner", ev="connection", **fields) == ""
+    assert (
+        format_agent_trace(
+            agent="stardive",
+            ev="connection",
+            ts="2026-01-01T00:00:00Z",
+            task="synthetic",
+            sid="a123",
+            model="example",
+            **fields,
+        )
+        == line
+    )
+
+
 def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
     matrix = _load_json("parity_matrix.json")
     caps = matrix["capabilities"]
     assert isinstance(caps, list) and len(caps) >= 15
 
-    valid_areas = {"protocol", "primitives", "safety", "security", "lifecycle", "budget", "ux"}
+    valid_areas = {"protocol", "primitives", "safety", "security", "lifecycle", "budget", "ux", "audio"}
     valid_statuses = {"implemented", "pending", "platform_na"}
     seen_ids: set[str] = set()
 
@@ -1635,6 +1670,20 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
 
 
+def test_live_temporary_ink_uses_only_existing_overlay_events():
+    fixture = _load_json("live_ink_cases.json")
+    validator = Draft202012Validator(SPEC)
+    label, clear = fixture["events"]
+    assert [e["data"]["shape"] for e in (label, clear)] == fixture["interrupted_after_label"]
+    for event in (label, clear):
+        assert event["type"] == "ink.draw"
+        validator.validate(event)
+    assert label["data"]["shape"] == "text"
+    assert label["data"]["coord_space"] == "norm_1000"
+    assert label["data"]["ttl_ms"] > 0
+    assert clear["data"] == {"shape": "clear", "params": {}}
+
+
 def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
     """CAP-UX-06 / R-PROD-20: neither platform unilaterally enables animated action-execution pointer VFX."""
     matrix = json.loads((CONTRACT_DIR / "parity_matrix.json").read_text(encoding="utf-8"))
@@ -1809,9 +1858,14 @@ def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
 
 
 def test_matter_context_settings_and_replay_states():
+    from freefall.live.qwen_direct import TURN_STORE_ERROR
     from freefall.stardive.agent_os.models import EvidenceState
 
     fixture = _load_json("matter_context_cases.json")
+    assert fixture["read_failure"] == {
+        "type": "error",
+        "data": {"code": "task", "category": "task", "terminal": True, "message": TURN_STORE_ERROR},
+    }
     matrix = _load_json("parity_matrix.json")
     cap = next(entry for entry in matrix["capabilities"] if entry["id"] == "CAP-MEMORY-01")
     assert cap["rule"] == fixture["rule"] == "R-PROD-24"
@@ -2066,16 +2120,25 @@ def test_agent_trace_allowlists_match_swift_diagnostic_report():
     swift_receipts = _extract_swift_string_set(swift_src, "agentTraceReceipts")
     swift_errors = _extract_swift_string_set(swift_src, "agentTraceErrors")
     swift_int_keys = _extract_swift_string_set(swift_src, "agentTraceIntKeys")
-    swift_extra_keys = set(
-        re.findall(
-            r'"([^"]+)"',
-            _extract_swift_bracket_block(
-                swift_src,
-                r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=[\s\S]*?\.union\(\s*\[",
-            ),
-        )
+    swift_connection_ms = _extract_swift_string_set(swift_src, "connectionDurations")
+
+    # Only count unions chained to agentTraceAllKeys, regardless of their order.
+    all_keys = re.search(
+        r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=\s*Set\(\s*agentTraceEnumValues\.keys\s*\)"
+        r"((?:\s*\.union\(\s*(?:\w+|\[[^\]]*\])\s*\))+)(?!\s*\.)",
+        swift_src,
     )
-    swift_all_keys = set(swift_enums.keys()) | swift_int_keys | swift_extra_keys
+    assert all_keys, "missing or unsupported Swift agentTraceAllKeys initializer"
+    named_sets = set(re.findall(r"\.union\(\s*(\w+)\s*\)", all_keys[1]))
+    assert named_sets == {"agentTraceIntKeys", "connectionDurations"}
+    swift_extra_keys = set(re.findall(r'"([^"]+)"', all_keys[1]))
+    swift_general_keys = set(swift_enums) | swift_int_keys | swift_extra_keys
+    assert swift_connection_ms == set(agent_trace._CONNECTION_MS), (
+        f"connection duration drift: python_only={set(agent_trace._CONNECTION_MS) - swift_connection_ms}, "
+        f"swift_only={swift_connection_ms - set(agent_trace._CONNECTION_MS)}"
+    )
+    assert swift_connection_ms.isdisjoint(swift_general_keys)
+    swift_all_keys = swift_general_keys | swift_connection_ms
 
     # Explicit 1:1 assertions for required diagnostic trace allowlists.
     assert swift_enums["inspect_src"] == set(agent_trace.INSPECT_SOURCES), (
@@ -2119,11 +2182,21 @@ def test_agent_trace_allowlists_match_swift_diagnostic_report():
         "combo_rejected",
     } <= swift_receipts
 
-    assert {"barge_abs", "barge_abt", "barge_coa"} <= swift_int_keys
+    assert {"barge_abs", "barge_abt", "barge_coa", "idle_ff"} <= swift_int_keys
+    assert "idle_ff" in agent_trace._INT_KEYS
     assert swift_int_keys == set(agent_trace._INT_KEYS), (
         f"int keys drift: python_only={set(agent_trace._INT_KEYS) - swift_int_keys}, "
         f"swift_only={swift_int_keys - set(agent_trace._INT_KEYS)}"
     )
+
+    # Confirmations fact line parity across macOS DiagnosticReport + AppState+Report and Windows bridge.py.
+    app_report_src = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallApp/AppState+Report.swift").read_text(encoding="utf-8")
+    )
+    win_bridge_src = (ROOT / "clients/windows-app/bridge.py").read_text(encoding="utf-8")
+    assert 'Confirmations: \\(onOff(confirmations))' in swift_src
+    assert "confirmations: confirmRisky" in app_report_src
+    assert "confirm_risky:" in win_bridge_src
 
     # Full closed-set parity across all remaining enum keys, error codes, and allowed top-level keys.
     assert set(swift_enums.keys()) == set(agent_trace._ENUM_KEYS.keys()), (
@@ -2182,15 +2255,23 @@ def test_diagnostic_report_budget_constants_match_swift():
 
 def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
     """CAP-SAFE-02 / R-G4-01..02: Python action_approval & payment_risky must match shared ax_guard_cases.json
-    and stay aligned with macOS Swift LocalAXGuard and Windows Rust ax_guard on live tipping & virtual currency."""
-    from freefall.decide.local import payment_risky, risky
-    from freefall.server.action_approval import sensitive, sensitive_control, sensitive_intent
+    (AXG-01..35 including card_context) and stay aligned with macOS Swift LocalAXGuard and Windows Rust ax_guard."""
+    from freefall.decide.local import has_live_gift_intent, payment_risky, risky
+    from freefall.server.action_approval import (
+        is_live_room_context,
+        is_spend_intent,
+        sensitive,
+        sensitive_control,
+        sensitive_intent,
+    )
     from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
 
     ax_cases = _load_json("ax_guard_cases.json")["cases"]
+    assert len(ax_cases) >= 35, f"expected AXG-01..35 in ax_guard_cases.json, got {len(ax_cases)}"
     target_cases = [c for c in ax_cases if c["kind"] == "target"]
-    assert len(target_cases) >= 22, "expected base + live-tipping/virtual-currency target cases in ax_guard_cases.json"
+    assert len(target_cases) >= 29, "expected base + live-tipping + card_context target cases in ax_guard_cases.json"
 
+    seen_card_ids: set[str] = set()
     for case in target_cases:
         snap = dict(case["snapshot"])
         if "identifier" in snap and "id" not in snap:
@@ -2224,19 +2305,38 @@ def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
                 f"payment_risky({title!r}) != {case['expect_risk']} for {case['id']}"
             )
             assert risky(title) is case["expect_risk"], f"risky({title!r}) != {case['expect_risk']} for {case['id']}"
+        if case["id"].startswith(("AXG-29/", "AXG-30/", "AXG-31/", "AXG-32/", "AXG-33/", "AXG-34/", "AXG-35/")):
+            seen_card_ids.add(case["id"].split("/", 1)[0])
+            if case["id"].startswith(("AXG-29/", "AXG-30/", "AXG-31/", "AXG-34/")):
+                card_ctx = snap.get("card_context", "")
+                assert card_ctx, f"{case['id']} must carry non-empty card_context"
+                assert payment_risky(card_ctx) is case["expect_risk"], (
+                    f"payment_risky(card_context={card_ctx!r}) != {case['expect_risk']} for {case['id']}"
+                )
+    assert seen_card_ids == {"AXG-29", "AXG-30", "AXG-31", "AXG-32", "AXG-33", "AXG-34", "AXG-35"}
 
     # Spoken / typed user intents for live-streaming tipping & gifting must propagate sensitive_intent=True.
     for intent in (
         "给颜值女主播打赏",
         "给主播送礼物",
+        "给主播送个亲吻",
         "刷个跑车",
         "给主播刷礼物",
         "投喂主播",
         "开通守护",
         "加粉丝团",
         "发送超级留言",
+        "tip the streamer",
     ):
         assert sensitive_intent(intent) is True, f"expected sensitive_intent({intent!r}) == True"
+        assert is_spend_intent(intent) is True, f"expected is_spend_intent({intent!r}) == True"
+
+    for colloquial_gift in ("给主播送个亲吻", "刷个跑车", "直播间送一朵玫瑰", "tip the streamer", "gift the host"):
+        assert has_live_gift_intent(colloquial_gift) is True, f"expected has_live_gift_intent({colloquial_gift!r})"
+    for non_gift in ("帮我刷一下直播", "发个快递送上门", "免费赠送的礼物记录", "查看打赏记录"):
+        assert has_live_gift_intent(non_gift) is False, f"unexpected has_live_gift_intent({non_gift!r})"
+    assert is_live_room_context("打开抖音直播间") is True
+    assert is_live_room_context("打开记事本") is False
 
     # Direct payment_risky & sensitive checks across virtual currencies and balance/disclaimer exclusions.
     for risky_text in (
@@ -2324,9 +2424,152 @@ def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
         assert payment_risky(safe_text) is False, f"unexpected payment_risky({safe_text!r}) == True"
         assert sensitive(safe_text) is False, f"unexpected sensitive({safe_text!r}) == True"
 
-    # Prompt hard rule + Swift/Rust canonical virtual-currency keyword symmetry.
+    # Prompt hard rule + Swift/Rust canonical virtual-currency keyword, 200 ms sensitive budget,
+    # and bounded card-context geometry/traversal constants symmetry.
     assert "打赏" in DEFAULT_SYSTEM_PROMPT and "虚拟币" in DEFAULT_SYSTEM_PROMPT and "`ask`" in DEFAULT_SYSTEM_PROMPT
     swift_src = (ROOT / "app/Sources/FreefallClient/LocalAXGuard.swift").read_text(encoding="utf-8")
     rust_src = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
     assert 'virtualCurrencyCanonicalKeyword = "虚拟币消费"' in swift_src
     assert 'VIRTUAL_CURRENCY_CANONICAL_KEYWORD: &str = "虚拟币消费"' in rust_src
+    assert "approvedBudgetNanos: UInt64 = 200_000_000" in swift_src
+    assert "APPROVED_QUERY_BUDGET_MS: u64 = 200" in rust_src
+    for swift_const, rust_const in (
+        ("cardMaxDepth = 3", "CARD_MAX_DEPTH: usize = 3"),
+        ("cardMaxVisited = 16", "CARD_MAX_VISITED: usize = 16"),
+        ("cardMaxChildrenPerLevel = 8", "CARD_MAX_CHILDREN_PER_LEVEL: usize = 8"),
+        ("cardMaxAncestorHops = 2", "CARD_MAX_ANCESTOR_HOPS: usize = 2"),
+        ("cardContainerMaxWidth: CGFloat = 320", "CARD_CONTAINER_MAX_WIDTH: f64 = 320.0"),
+        ("cardContainerMaxHeight: CGFloat = 240", "CARD_CONTAINER_MAX_HEIGHT: f64 = 240.0"),
+        ("cardContainerMaxArea: CGFloat = 55_000", "CARD_CONTAINER_MAX_AREA: f64 = 55_000.0"),
+        ("cardButtonMaxHeight: CGFloat = 120", "CARD_BUTTON_MAX_HEIGHT: f64 = 120.0"),
+        ("cardButtonMaxArea: CGFloat = 80_000", "CARD_BUTTON_MAX_AREA: f64 = 80_000.0"),
+        ("cardMaxChars = 120", "CARD_MAX_CHARS: usize = 120"),
+    ):
+        assert swift_const in swift_src, f"LocalAXGuard.swift missing {swift_const!r}"
+        assert rust_const in rust_src, f"clients/core/src/ax_guard.rs missing {rust_const!r}"
+
+
+def test_cap_audio_01_high_pass_filter_100hz_parity():
+    """CAP-AUDIO-01 / R-AUDIO-01: macOS HighPassFilter100Hz and Windows HighPassFilter(24_000, 100.0) parity."""
+    swift_audio = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallClient/Audio.swift").read_text(encoding="utf-8")
+    )
+    rust_audio = (ROOT / "clients/windows/src/audio.rs").read_text(encoding="utf-8")
+    rust_win_audio = (ROOT / "clients/windows/src/win/audio.rs").read_text(encoding="utf-8")
+
+    # 1. Identical 24 kHz sample rate, 100 Hz cutoff, and 2nd-order Butterworth Q = 1/sqrt(2) coefficients.
+    m_sr_swift = re.search(r"static\s+let\s+defaultSampleRate\s*:\s*Double\s*=\s*([0-9_]+(?:\.[0-9]+)?)", swift_audio)
+    m_fc_swift = re.search(r"static\s+let\s+defaultCutoffHz\s*:\s*Double\s*=\s*([0-9_]+(?:\.[0-9]+)?)", swift_audio)
+    assert m_sr_swift and m_fc_swift, "Audio.swift HighPassFilter100Hz missing defaultSampleRate/defaultCutoffHz"
+    swift_sr = float(m_sr_swift.group(1).replace("_", ""))
+    swift_fc = float(m_fc_swift.group(1).replace("_", ""))
+
+    m_sr_rust = re.search(r"pub\s+const\s+TARGET_SAMPLE_RATE\s*:\s*u32\s*=\s*([0-9_]+)", rust_audio)
+    m_fc_rust = re.search(r"HighPassFilter::new\(\s*TARGET_SAMPLE_RATE\s*,\s*([0-9_]+(?:\.[0-9]+)?)\s*\)", rust_win_audio)
+    assert m_sr_rust and m_fc_rust, "Windows audio missing TARGET_SAMPLE_RATE or HighPassFilter::new(TARGET_SAMPLE_RATE, 100.0)"
+    rust_sr = float(m_sr_rust.group(1).replace("_", ""))
+    rust_fc = float(m_fc_rust.group(1).replace("_", ""))
+
+    assert swift_sr == rust_sr == 24_000.0, f"HPF sample rate drift: macOS={swift_sr} Windows={rust_sr}"
+    assert swift_fc == rust_fc == 100.0, f"HPF cutoff drift: macOS={swift_fc} Windows={rust_fc}"
+    assert "0.5.squareRoot()" in swift_audio, "macOS HighPassFilter100Hz must use Butterworth Q = 1/sqrt(2)"
+    assert "FRAC_1_SQRT_2" in rust_audio, "Windows HighPassFilter must use Butterworth Q = 1/sqrt(2)"
+    assert "private var highPass = HighPassFilter100Hz()" in swift_audio
+    # Strict ADR 0002 preservation: macOS pure-input AUHAL must never enable VoiceProcessingIO.
+    assert "VoiceProcessingIO" not in swift_audio and "setVoiceProcessingEnabled" not in swift_audio
+
+    # 2. parity_matrix.json & docs/design/client-contract.md must register CAP-AUDIO-01 / R-AUDIO-01 on both OSes.
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AUDIO-01" in caps_by_id, "parity_matrix.json missing CAP-AUDIO-01"
+    cap = caps_by_id["CAP-AUDIO-01"]
+    assert cap["rule"] == "R-AUDIO-01"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in ("CAP-AUDIO-01", "R-AUDIO-01", "HighPassFilter100Hz", "VoiceProcessingIO"):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
+
+def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
+    """CAP-AX-INSPECT-01 / R-AX-INSPECT-01: bounded local AX inspect summary, Raixis Qwen4-35B-A3B
+    dual-client parity (config.py <-> RaixisAuth.swift <-> disclosure.rs), and contract guard coverage."""
+    import importlib.util
+    from freefall.config import CWD_CONFIG_UNTRUSTED, RAIXIS_QWEN4_35B_A3B, is_raixis_gui_model
+    from freefall.stardive.ax_inspect import DEFAULT_MAX_CHARS, DEFAULT_MAX_ITEMS, DEFAULT_TIMEOUT_S
+
+    # 1. Shared Python constants & hard bounds
+    assert RAIXIS_QWEN4_35B_A3B == "raixis:qwen4-35b-a3b"
+    assert "advisor_provider" in CWD_CONFIG_UNTRUSTED
+    assert is_raixis_gui_model(RAIXIS_QWEN4_35B_A3B) is True
+    assert DEFAULT_MAX_ITEMS == 12
+    assert DEFAULT_MAX_CHARS == 900
+    assert DEFAULT_TIMEOUT_S == 0.18
+
+    # 2. Dual-client Raixis Qwen4-35B-A3B disclosure/auth parity (Swift <-> Rust)
+    swift_raixis = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallCore/RaixisAuth.swift").read_text(encoding="utf-8")
+    )
+    rust_disclosure = (ROOT / "clients/core/src/disclosure.rs").read_text(encoding="utf-8")
+    assert 'qwen4GuiModel = "qwen4-35b-a3b"' in swift_raixis
+    assert '"raixis:qwen4-35b-a3b"' in rust_disclosure
+    assert 'Some("Raixis")' in rust_disclosure
+
+    # 3. Dual-client AX inspect attribute parity (LiveSupport.swift <-> win/ax.rs + uia.rs)
+    swift_ax = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallClient/LiveSupport.swift").read_text(encoding="utf-8")
+    )
+    rust_win_ax = (ROOT / "clients/windows/src/win/ax.rs").read_text(encoding="utf-8")
+    rust_uia = (ROOT / "clients/windows/src/uia.rs").read_text(encoding="utf-8")
+    for token in ('"AXSwitch"', "kAXEnabledAttribute", "kAXSelectedAttribute", "enabled: enabled"):
+        assert token in swift_ax, f"LiveSupport.swift missing {token!r}"
+    for token in ("TOGGLE_TOGGLE_STATE", "SELECTION_ITEM_IS_SELECTED", "keeps_inspect_value"):
+        assert token in rust_uia, f"clients/windows/src/uia.rs missing {token!r}"
+    for token in ("TOGGLE_TOGGLE_STATE", "SELECTION_ITEM_IS_SELECTED", "keeps_inspect_value", "CachedIsEnabled"):
+        assert token in rust_win_ax, f"clients/windows/src/win/ax.rs missing {token!r}"
+
+    # 4. parity_matrix.json registers CAP-AX-INSPECT-01 as implemented on both macOS & Windows
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AX-INSPECT-01" in caps_by_id, "parity_matrix.json missing CAP-AX-INSPECT-01"
+    cap = caps_by_id["CAP-AX-INSPECT-01"]
+    assert cap["rule"] == "R-AX-INSPECT-01"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    assert "app/Sources/FreefallClient/LiveSupport.swift" in cap["macos"]["code"]
+    assert "clients/windows/src/win/ax.rs" in cap["windows"]["code"]
+    assert "clients/windows/src/uia.rs" in cap["windows"]["code"]
+    assert "src/freefall/stardive/ax_inspect.py" in cap["brain"]["code"]
+    assert "src/freefall/live/qwen_direct.py" in cap["brain"]["code"]
+    assert "raixis:qwen4-35b-a3b" in cap["summary"]
+    assert "advisor_provider" in cap["summary"]
+
+    # 5. docs/design/client-contract.md documents CAP-AX-INSPECT-01 and all 5 integrated capabilities
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in (
+        "CAP-AX-INSPECT-01",
+        "R-AX-INSPECT-01",
+        "ax_inspect.py",
+        "[时间线]",
+        "[全双工续跑]",
+        "CAP-STOP-01",
+        "raixis:qwen4-35b-a3b",
+        "advisor_provider",
+        "CWD_CONFIG_UNTRUSTED",
+    ):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
+    # 6. scripts/ci/check_contract_guard.py protects all 4 AX inspect surfaces in CONTRACTED_EXACT
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_ax_inspect", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    for rel in (
+        "src/freefall/stardive/ax_inspect.py",
+        "app/Sources/FreefallClient/LiveSupport.swift",
+        "clients/windows/src/win/ax.rs",
+        "clients/windows/src/uia.rs",
+    ):
+        assert rel in guard.CONTRACTED_EXACT, f"{rel} missing from CONTRACTED_EXACT"

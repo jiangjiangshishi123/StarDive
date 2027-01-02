@@ -19,15 +19,17 @@ use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BSTR, Interface};
@@ -49,6 +51,11 @@ const _: () = {
     assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
     assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
+    assert!(UIA_SelectionItemIsSelectedPropertyId.0 == property::SELECTION_ITEM_IS_SELECTED);
+    assert!(UIA_ToggleToggleStatePropertyId.0 == property::TOGGLE_TOGGLE_STATE);
+    assert!(ToggleState_Off.0 == 0);
+    assert!(ToggleState_On.0 == 1);
+    assert!(ToggleState_Indeterminate.0 == 2);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session.
@@ -71,6 +78,26 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .ok()
         .and_then(|v| bool::try_from(&v).ok())
         .unwrap_or(false)
+}
+
+/// A cached boolean property, ignoring UIA's default value so unsupported
+/// controls return `None` instead of `false`.
+unsafe fn cached_opt_bool(e: &IUIAutomationElement, id: i32) -> Option<bool> {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    let v = unsafe { e.GetCachedPropertyValueEx(UIA_PROPERTY_ID(id), true) }.ok()?;
+    if v.vt() == VT_BOOL {
+        bool::try_from(&v).ok()
+    } else {
+        None
+    }
+}
+
+/// A cached 32-bit integer property, ignoring UIA's default value so
+/// unsupported controls return `None` instead of `0`.
+unsafe fn cached_opt_i32(e: &IUIAutomationElement, id: i32) -> Option<i32> {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    let v = unsafe { e.GetCachedPropertyValueEx(UIA_PROPERTY_ID(id), true) }.ok()?;
+    if v.vt() == VT_I4 { i32::try_from(&v).ok() } else { None }
 }
 
 pub struct WinAx {
@@ -125,6 +152,9 @@ impl WinAx {
                 // An older system refuses IsDialog: the others still tell a dialog.
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
+            for id in property::STATE {
+                let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
+            }
             cache
                 .SetTreeScope(TreeScope_Subtree)
                 .map_err(uia_init_err("tree scope"))?;
@@ -164,6 +194,16 @@ impl WinAx {
                 name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
                 automation_id: e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
+                toggle_state: if uia::reads_toggle_state(control_type, is_password, under_password) {
+                    cached_opt_i32(e, property::TOGGLE_TOGGLE_STATE)
+                } else {
+                    None
+                },
+                is_selected: if uia::reads_selection_state(control_type, is_password, under_password) {
+                    cached_opt_bool(e, property::SELECTION_ITEM_IS_SELECTED)
+                } else {
+                    None
+                },
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
@@ -336,7 +376,9 @@ impl Accessibility for WinAx {
         elements.retain_mut(|e| {
             if only.is_some() {
                 e.n = None;
-                e.value = None;
+                if !uia::keeps_inspect_value(&e.role, e.value.as_deref()) {
+                    e.value = None;
+                }
                 e.dialog = None;
                 e.id = None;
                 e.label = None;

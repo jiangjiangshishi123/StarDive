@@ -18,7 +18,7 @@ from freefall.stardive.agent_os.models import (
     RuleScope,
     RuleStatus,
 )
-from freefall.stardive.agent_os.store import AgentOSStore
+from freefall.stardive.agent_os.store import AgentOSStore, _is_unsafe_memory_text
 
 _log = logging.getLogger(__name__)
 
@@ -29,9 +29,62 @@ _NEW_SCOPE_CUE_RE = re.compile(
 )
 _GLOBAL_PREF_CUE_RE = re.compile(r"(?:所有项目|全局|以后一律|无论哪个|平时习惯|称呼我|叫我)", re.I)
 _EXPLICIT_RULE_CUE_RE = re.compile(
-    r"(?:以后|记住|统一|默认|一律|不要再|别再|禁止|必须|称呼我|叫我|不要放|别放)",
+    r"(?:以后|记住|统一|默认|一律|不要再|别再|禁止按提示|禁止|不准|"
+    r"不要点提示|别点提示|不要按|别按|不要点|别点|不要用|别用|"
+    r"只选|只要|必须|称呼我|叫我|不要放|别放)",
     re.I,
 )
+_EPHEMERAL_CONSTRAINT_CUE_RE = re.compile(
+    r"(?:不要点提示|别点提示|禁止按提示|不要按|别按|不要点|别点|不要用|别用|"
+    r"禁止|不准|只选|只要|不要再|别再|不要放|别放|不要发|别发|先别发)",
+    re.I,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?\n]+")
+_STRIP_CLAUSE_CHARS = " \t\r\n，,。；;！!？?\"'“”‘’"
+_VALID_SHORT_CONSTRAINTS = frozenset({"别发", "别点", "别按"})
+
+
+def extract_ephemeral_session_constraint(text: str) -> str | None:
+    """Extract a short session-local constraint from an unbound user utterance without DB writes.
+
+    Examples:
+    - "不要按提示" -> "不要按提示"
+    - "帮我查明天机票，只选上午出发" -> "只选上午出发"
+    - "玩扫雷的时候禁止按提示" -> "禁止按提示"
+
+    Returns `None` for non-constraints, global long-term preference cues, secrets, or injections.
+    """
+    cleaned = (text or "").strip()
+    if cleaned.lower().startswith("user said:"):
+        cleaned = cleaned[10:].strip()
+    if not cleaned or len(cleaned) > 240:
+        return None
+    if _GLOBAL_PREF_CUE_RE.search(cleaned) or _is_unsafe_memory_text(cleaned):
+        return None
+    if not _EPHEMERAL_CONSTRAINT_CUE_RE.search(cleaned):
+        return None
+
+    extracted: list[str] = []
+    seen: set[str] = set()
+    for raw_clause in _CLAUSE_SPLIT_RE.split(cleaned):
+        clause = raw_clause.strip(_STRIP_CLAUSE_CHARS)
+        if not clause:
+            continue
+        match = _EPHEMERAL_CONSTRAINT_CUE_RE.search(clause)
+        if match is None:
+            continue
+        candidate = clause[match.start() :].strip(_STRIP_CLAUSE_CHARS)
+        if len(candidate) < 3 and candidate not in _VALID_SHORT_CONSTRAINTS:
+            continue
+        if _is_unsafe_memory_text(candidate):
+            return None
+        key = candidate.casefold()
+        if key not in seen:
+            seen.add(key)
+            extracted.append(candidate)
+    if not extracted:
+        return None
+    return "；".join(extracted)[:120]
 
 
 def _match_condition(condition: str, query_text: str) -> tuple[bool, int]:
@@ -170,6 +223,7 @@ class MemoryScopeManager:
         query_text: str = "",
         include_global: bool = True,
         current_only: bool = False,
+        can_continue: Callable[[], bool] | None = None,
     ) -> list[MemoryRule]:
         """Return only currently active, applicable rules in deterministic precedence order.
 
@@ -179,7 +233,7 @@ class MemoryScopeManager:
         """
         if matter_id and not current_only:
             # Respect manual user edits to the matter's readable rules.md file.
-            self.store.import_edited_matter_rules(matter_id)
+            self.store.import_edited_matter_rules(matter_id, can_continue=can_continue)
 
         candidates: list[tuple[int, int, float, MemoryRule]] = []
         scopes: list[tuple[int, RuleScope, str]] = []
@@ -192,6 +246,8 @@ class MemoryScopeManager:
 
         now = time.time()
         for scope_rank, skind, sid in scopes:
+            if can_continue is not None and not can_continue():
+                return []
             for rule in self.store.list_rules(
                 scope_kind=skind, scope_id=sid, active_only=True, now=now, current_only=current_only
             ):

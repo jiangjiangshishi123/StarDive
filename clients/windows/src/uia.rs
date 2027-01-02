@@ -68,6 +68,10 @@ pub mod property {
     pub const CLASS_NAME: i32 = 30012;
     /// WindowPattern.IsModal.
     pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// SelectionItemPattern.IsSelected.
+    pub const SELECTION_ITEM_IS_SELECTED: i32 = 30079;
+    /// TogglePattern.ToggleState (0 = Off, 1 = On, 2 = Indeterminate).
+    pub const TOGGLE_TOGGLE_STATE: i32 = 30086;
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
@@ -86,6 +90,10 @@ pub mod property {
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
     pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+
+    /// Cached toggle and selection state properties (read-only enum/boolean,
+    /// never text or password values).
+    pub const STATE: [i32; 2] = [TOGGLE_TOGGLE_STATE, SELECTION_ITEM_IS_SELECTED];
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -107,6 +115,39 @@ pub const MAX_VALUE_CHARS: usize = 200;
 /// boxes only, never a password field, never anything under one.
 pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -> bool {
     !is_password && !under_password && matches!(control_type, control::EDIT | control::COMBO_BOX)
+}
+
+/// Is toggle state (`UIA_ToggleToggleStatePropertyId`) read for this element?
+/// Only non-password controls that can represent a checkbox/toggle switch,
+/// never a password field or anything under one.
+pub fn reads_toggle_state(control_type: i32, is_password: bool, under_password: bool) -> bool {
+    !is_password && !under_password && matches!(control_type, control::CHECK_BOX | control::BUTTON)
+}
+
+/// Is selection state (`UIA_SelectionItemIsSelectedPropertyId`) read for this
+/// element? Radio buttons and tabs only, never a password field or anything
+/// under one.
+pub fn reads_selection_state(control_type: i32, is_password: bool, under_password: bool) -> bool {
+    !is_password && !under_password && matches!(control_type, control::RADIO_BUTTON | control::TAB_ITEM)
+}
+
+/// Normalize UIA toggle/selection state to `"1"` or `"0"`, matching macOS AX
+/// checkbox/radio/switch reporting. Indeterminate (`2`) and unknown values
+/// stay `None`.
+pub fn state_value(toggle_state: Option<i32>, is_selected: Option<bool>) -> Option<String> {
+    match toggle_state {
+        Some(1) => Some("1".to_string()),
+        Some(0) => Some("0".to_string()),
+        Some(_) => None,
+        None => is_selected.map(|selected| if selected { "1" } else { "0" }.to_string()),
+    }
+}
+
+/// Full-screen `ax.query` hints never leak edit contents; only read-only
+/// toggle/selection states (`"0"` / `"1"`) on checkable/selectable controls
+/// are kept.
+pub fn keeps_inspect_value(role: &str, value: Option<&str>) -> bool {
+    matches!(role, "checkbox" | "radio" | "tab" | "button") && matches!(value, Some("0" | "1"))
 }
 
 /// A field value as the table holds it: at most MAX_VALUE_CHARS characters.
@@ -139,6 +180,11 @@ pub struct UiaElement {
     pub help_text: String,
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
+    /// UIA_ToggleToggleStatePropertyId (0 = Off, 1 = On, 2 = Indeterminate);
+    /// never read for password fields.
+    pub toggle_state: Option<i32>,
+    /// UIA_SelectionItemIsSelectedPropertyId; never read for password fields.
+    pub is_selected: Option<bool>,
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
@@ -184,7 +230,11 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         label: non_empty(&e.help_text),
         placeholder: None,
         id: non_empty(&e.automation_id),
-        value: if e.is_password { None } else { e.value.clone() },
+        value: if e.is_password {
+            None
+        } else {
+            e.value.clone().or_else(|| state_value(e.toggle_state, e.is_selected))
+        },
         help: if e.is_password { None } else { non_empty(&e.help_text) },
         layer,
         enabled: e.is_enabled,
@@ -832,5 +882,153 @@ mod tests {
         let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
         assert_eq!(unnamed.layer.as_deref(), Some("dialog"));
         assert!(unnamed.ancestor.is_some());
+    }
+
+    #[test]
+    fn toggle_and_selection_states_map_to_wire_values_and_never_touch_passwords() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        assert!(reads_toggle_state(control::CHECK_BOX, false, false));
+        assert!(reads_toggle_state(control::BUTTON, false, false));
+        assert!(!reads_toggle_state(control::CHECK_BOX, true, false));
+        assert!(!reads_toggle_state(control::CHECK_BOX, false, true));
+        assert!(!reads_toggle_state(control::EDIT, false, false));
+        assert!(reads_selection_state(control::RADIO_BUTTON, false, false));
+        assert!(reads_selection_state(control::TAB_ITEM, false, false));
+        assert!(!reads_selection_state(control::RADIO_BUTTON, true, false));
+        assert!(!reads_selection_state(control::TAB_ITEM, false, true));
+        assert!(!reads_selection_state(control::EDIT, false, false));
+        assert!(
+            !property::STATE.contains(&30045),
+            "UIA_ValueValuePropertyId is never cached"
+        );
+
+        let mut pw = UiaElement {
+            handle: 7,
+            control_type: control::EDIT,
+            name: "Password".into(),
+            is_password: true,
+            is_enabled: true,
+            value: Some("hunter2".into()),
+            toggle_state: Some(1),
+            is_selected: Some(true),
+            process_id: 10,
+            rect: [10, 140, 100, 20],
+            ..Default::default()
+        };
+        pw.children.push(UiaElement {
+            handle: 8,
+            control_type: control::CHECK_BOX,
+            name: "Show password".into(),
+            is_enabled: true,
+            toggle_state: Some(1),
+            process_id: 10,
+            rect: [120, 140, 20, 20],
+            ..Default::default()
+        });
+        let window = UiaElement {
+            handle: 0,
+            control_type: control::WINDOW,
+            name: "Settings".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 400, 300],
+            children: vec![
+                UiaElement {
+                    handle: 1,
+                    control_type: control::CHECK_BOX,
+                    name: "Auto-update".into(),
+                    is_enabled: true,
+                    toggle_state: Some(1),
+                    process_id: 10,
+                    rect: [10, 10, 120, 20],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 2,
+                    control_type: control::CHECK_BOX,
+                    name: "Beta channel".into(),
+                    is_enabled: false,
+                    toggle_state: Some(0),
+                    process_id: 10,
+                    rect: [10, 35, 120, 20],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 3,
+                    control_type: control::CHECK_BOX,
+                    name: "Mixed".into(),
+                    is_enabled: true,
+                    toggle_state: Some(2),
+                    process_id: 10,
+                    rect: [10, 60, 120, 20],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 4,
+                    control_type: control::RADIO_BUTTON,
+                    name: "Dark".into(),
+                    is_enabled: true,
+                    is_selected: Some(true),
+                    process_id: 10,
+                    rect: [10, 85, 80, 20],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 5,
+                    control_type: control::TAB_ITEM,
+                    name: "General".into(),
+                    is_enabled: true,
+                    is_selected: Some(false),
+                    process_id: 10,
+                    rect: [10, 110, 80, 20],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 6,
+                    control_type: control::BUTTON,
+                    name: "Airplane mode".into(),
+                    is_enabled: true,
+                    toggle_state: Some(1),
+                    process_id: 10,
+                    rect: [140, 10, 100, 20],
+                    ..Default::default()
+                },
+                pw,
+            ],
+            ..Default::default()
+        };
+
+        let root_ax = to_ax(&window, &start);
+        let pw_ax = root_ax.children.last().unwrap();
+        assert_eq!(pw_ax.value, None);
+        assert!(pw_ax.children.is_empty());
+
+        let (table, _) = element_table(&[root_ax], me, [400, 300]);
+        let find = |name: &str| table.iter().find(|e| e.title.as_deref() == Some(name)).unwrap();
+        assert_eq!(find("Auto-update").value.as_deref(), Some("1"));
+        assert_eq!(find("Auto-update").enabled, None);
+        assert_eq!(find("Beta channel").value.as_deref(), Some("0"));
+        assert_eq!(find("Beta channel").enabled, Some(false));
+        assert_eq!(find("Mixed").value, None);
+        assert_eq!(find("Dark").value.as_deref(), Some("1"));
+        assert_eq!(find("General").value.as_deref(), Some("0"));
+        assert_eq!(find("Airplane mode").value.as_deref(), Some("1"));
+        assert!(!table.iter().any(|e| e.title.as_deref() == Some("Password")));
+        assert!(!table.iter().any(|e| e.title.as_deref() == Some("Show password")));
+
+        assert!(keeps_inspect_value("checkbox", Some("1")));
+        assert!(keeps_inspect_value("checkbox", Some("0")));
+        assert!(keeps_inspect_value("radio", Some("1")));
+        assert!(keeps_inspect_value("tab", Some("0")));
+        assert!(keeps_inspect_value("button", Some("1")));
+        assert!(!keeps_inspect_value("checkbox", Some("2")));
+        assert!(!keeps_inspect_value("checkbox", Some("secret")));
+        assert!(!keeps_inspect_value("field", Some("1")));
+        assert!(!keeps_inspect_value("combobox", Some("0")));
+        assert!(!keeps_inspect_value("button", None));
     }
 }
