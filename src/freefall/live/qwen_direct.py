@@ -211,7 +211,7 @@ from freefall.ui_surface import (
     validate_surface_payload,
 )
 from ..stardive.readonly_guard import evaluate_readonly_dispatch
-from ..stardive.roi_guard import check_frame_roi_mutation
+from ..stardive.roi_guard import ROIRecovery, check_frame_roi_mutation
 from ..stardive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_CAPTURE_MAX_EDGE,
@@ -665,11 +665,11 @@ def _classify_spend_or_delete_kind(*parts: str) -> tuple[bool, bool, bool, Liter
         return readonly, True, has_secret, None
     return readonly, False, has_secret, None
 _MAX_FUNNEL_DEPTH = 3
-_MAX_ROI_COORD_ECHO_RETRIES = 1
 _MAX_UI_ERROR_RETRIES = 2
 
 
 _PRE_DRAW_INSPECT_VERBS = frozenset({"draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "callout"})
+_ROI_ECHO_RADIUS = 12.0
 _ROI_ECHO_CHECK_VERBS = frozenset(
     {"click", "double_click", "right_click", "draw_box", "draw_circle", "draw_label", "callout"}
 )
@@ -746,6 +746,8 @@ def _is_roi_fullscreen_coord_echo(
     origin_global: tuple[int, int] | None,
     crop_region: tuple[float, float, float, float] | None,
     origin_globals: Sequence[tuple[int, int]] | None = None,
+    *,
+    adjusted_click: bool = False,
 ) -> bool:
     """Detect when a model copies (or nearly echoes) its preceding full-screen click/draw coords into an offset ROI."""
     origins: tuple[tuple[int, int], ...] = (
@@ -770,12 +772,23 @@ def _is_roi_fullscreen_coord_echo(
     rx, ry = int(cmd.args["x"]), int(cmd.args["y"])
     for gx, gy in origins:
         global_dist = math.hypot(rx - gx, ry - gy)
-        if global_dist > 12.0:
+        if global_dist > _ROI_ECHO_RADIUS:
             continue
         # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
         local_x = (gx - cx) / cw * 1000.0
         local_y = (gy - cy) / ch * 1000.0
         local_dist = math.hypot(rx - local_x, ry - local_y)
+        # The client fitted the requested crop to a window. Even a small offset can
+        # land on the next button. Only recheck a single click whose original target
+        # is in this crop and whose proposal matches the screen but not the local point.
+        if (
+            adjusted_click
+            and cmd.verb == "click"
+            and 0 <= local_x <= 1000
+            and 0 <= local_y <= 1000
+            and local_dist > _ROI_ECHO_RADIUS
+        ):
+            return True
         # Exact echo (<=2 grid units) uses the original 60-unit separation floor; near-echo (<=12)
         # requires a stronger >=80-unit separation from the projected local target to avoid false positives.
         if abs(rx - gx) <= 2 and abs(ry - gy) <= 2:
@@ -995,6 +1008,7 @@ class _InspectROIRequest:
     returning_to_parent: bool = False
     sticky: bool = False
     window_snap: bool = False
+    single_click: bool = False
 
 
 @dataclass(frozen=True)
@@ -7881,7 +7895,7 @@ class QwenDirectLiveAgent:
         viewport_stack: list[tuple[int, int, int, int] | None] = []
         roi_origin_global_point: tuple[int, int] | None = None
         roi_origin_global_points: tuple[tuple[int, int], ...] = ()
-        roi_echo_retries = 0
+        roi_recovery: ROIRecovery | None = None
         pre_click_done_retries = 0
         pre_click_type_retries = 0
         pre_draw_inspect_retries = 0
@@ -8798,6 +8812,21 @@ class QwenDirectLiveAgent:
         turn_uploaded_frames: list[Frame] = []
         turn_discard_retired = False
 
+        def _pause_for_time_limit() -> bool:
+            nonlocal outcome, turn_err, pause_reason
+            if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
+                pause_reason = "time_budget"
+            elif (
+                self.max_turn_seconds == 0
+                and self.checkpoint_seconds > 0
+                and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
+            ):
+                pause_reason = "checkpoint_time"
+            else:
+                return False
+            outcome = turn_err = "timeout"
+            return True
+
         def unverified_file_claim(violation: str | None) -> bool:
             # "deliverable" already requires a writable turn with zero actions. Read
             # the current final request here, after any late transcript, never a prior goal.
@@ -9407,19 +9436,7 @@ class QwenDirectLiveAgent:
 
             while not early_confirm_done:
                 if index > 0:
-                    if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
-                        outcome = "timeout"
-                        turn_err = "timeout"
-                        pause_reason = "time_budget"
-                        break
-                    if (
-                        self.max_turn_seconds == 0
-                        and self.checkpoint_seconds > 0
-                        and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
-                    ):
-                        outcome = "timeout"
-                        turn_err = "timeout"
-                        pause_reason = "checkpoint_time"
+                    if _pause_for_time_limit():
                         break
                     if self.max_turn_tokens > 0 and turn_tokens >= self.max_turn_tokens:
                         outcome = "max_steps"
@@ -9568,6 +9585,8 @@ class QwenDirectLiveAgent:
                 step_session_t = self.s.clock.now()
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
+                step_roi_recovery, roi_recovery = roi_recovery, None
+                step_adjusted_click = False
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
                 turn_steps += 1
@@ -9639,7 +9658,6 @@ class QwenDirectLiveAgent:
                                 "model",
                                 "pre_click_roi",
                                 "pre_draw_inspect",
-                                "roi_coord_echo",
                                 "sticky_roi",
                                 "done_hires_verify",
                             ) or (next_inspect_src == "click_loop" and self._can_native_roi()):
@@ -9736,6 +9754,24 @@ class QwenDirectLiveAgent:
                                 ):
                                     next_tier, next_inspect_src, next_inspect_roi = "cruise", "none", None
                                     step_roi_request = None
+                            if step_roi_recovery is not None:
+                                # Ordinary inspect may fall back to the preceding frame. After a
+                                # coordinate conflict that fallback is unsafe, even on timeout.
+                                reason = self._turn_block_reason(turn_authority)
+                                if not reason and self._current_page_key() != step_roi_recovery.page_key:
+                                    reason = "scope_changed"
+                                if not reason and not step_roi_recovery.accepts(raw_frame):
+                                    reason = "no_frame"
+                                if reason:
+                                    if reason != "cancelled":
+                                        outcome, turn_err = "error", reason
+                                        if reason == "frame_held":
+                                            await _reject_frame_held(clear_ink=True)
+                                        else:
+                                            await self._reject_blocked(reason, clear_ink=True, text_input=text_input)
+                                    break
+                                if _pause_for_time_limit():
+                                    break
                     pending_click = None
                     if pre_click_roi_failed_seq is not None and raw_frame.seq != pre_click_roi_failed_seq:
                         pre_click_roi_failed_seq = None
@@ -9849,6 +9885,12 @@ class QwenDirectLiveAgent:
                             abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 5.0
                             for i in range(4)
                         ):
+                            step_adjusted_click = (
+                                step_requested_region is not None
+                                and step_inspect_src == "pre_click_roi"
+                                and step_roi_request is not None
+                                and step_roi_request.single_click
+                            )
                             step_requested_region = _freeze_crop_region(client_crop_region)
                     else:
                         if step_roi_request is None and marker is None:
@@ -9993,8 +10035,6 @@ class QwenDirectLiveAgent:
                     if not step_crop_active:
                         roi_origin_global_point = None
                         roi_origin_global_points = ()
-                        roi_echo_retries = 0
-                    if not step_crop_active:
                         sticky_roi_steps = 0
                         sticky_roi_no_change_streak = 0
                     elif step_roi_request is not None and not step_roi_request.sticky:
@@ -10045,6 +10085,12 @@ class QwenDirectLiveAgent:
                                 crop_hint = _ROI_STAY_HINT
                         else:
                             crop_hint = _ROI_CROP_HINT
+                    elif step_roi_recovery is not None:
+                        view = "已切回全屏高清视图" if step_hires == "ok" else "已取得新的整屏画面"
+                        crop_hint = (
+                            f"[局部图上的坐标与之前的整屏坐标一致或接近，未执行该操作。{view}。"
+                            "请在当前整屏画面上重新定位，使用整屏 0-1000 坐标。]"
+                        )
                     elif prev_step_crop_active:
                         crop_hint = _ROI_FULLSCREEN_RETURN_HINT
                     else:
@@ -10362,6 +10408,8 @@ class QwenDirectLiveAgent:
                             )
                         avoid_toggles_note = f"[已保留状态] {raw_toggle_sum}"
                 step_start_page_key = self._current_page_key()
+                if step_roi_recovery is not None and _pause_for_time_limit():
+                    break
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
@@ -10666,6 +10714,8 @@ class QwenDirectLiveAgent:
                     audio_only_confirm_step=audio_only_confirm_step,
                     prev_receipt=last_receipt,
                     raw_frame=raw_frame,
+                    bound_frame=bound_frame,
+                    step_start_page_key=step_start_page_key,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
                     executed=executed,
@@ -10676,7 +10726,9 @@ class QwenDirectLiveAgent:
                     step_crop_region=step_crop_region,
                     step_last_roi_region=last_roi_region,
                     step_requested_region=step_requested_region,
+                    step_adjusted_click=step_adjusted_click,
                     step_crop_active=step_crop_active,
+                    step_roi_recovery=step_roi_recovery,
                     step_tier=step_tier,
                     step_pre_click_roi_failed_seq=pre_click_roi_failed_seq,
                     step_crop_src_dim=step_crop_src_dim,
@@ -10713,7 +10765,8 @@ class QwenDirectLiveAgent:
                     nonlocal turn_model_inspect, readonly_intent
                     nonlocal sensitive_intent, sensitive_spend, pending_confirm_for_turn, self_quit_emitted, voice_goal
                     nonlocal restore_self_quit_confirm, self_quit_explicitly_resolved
-                    nonlocal roi_origin_global_point, roi_origin_global_points, roi_echo_retries, pre_click_done_retries, ui_error_retries
+                    nonlocal roi_origin_global_point, roi_origin_global_points, roi_recovery
+                    nonlocal pre_click_done_retries, ui_error_retries
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries, short_draft_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
@@ -10800,6 +10853,13 @@ class QwenDirectLiveAgent:
                                 blocked_reason = reason
                                 control = "cancelled"
                                 return
+                        if step_roi_recovery is not None:
+                            if self._current_page_key() != step_roi_recovery.page_key:
+                                blocked_reason, control = "scope_changed", "cancelled"
+                                return
+                            if _pause_for_time_limit():
+                                blocked_reason, control = "cancelled", "cancelled"
+                                return
                         if (
                             ev.kind == "ready"
                             and ev.command is not None
@@ -10871,52 +10931,25 @@ class QwenDirectLiveAgent:
                                 blocked_reason = "scope_changed"
                                 control = "cancelled"
                                 return
-                        if (
-                            step_crop_region is not None
-                            and _is_roi_fullscreen_coord_echo(
-                                ev.command,
-                                roi_origin_global_point,
-                                step_crop_region,
-                                origin_globals=(roi_origin_global_points if roi_origin_global_point is not None else ()),
-                            )
-                            and roi_echo_retries < _MAX_ROI_COORD_ECHO_RETRIES
+                        if step_crop_region is not None and _is_roi_fullscreen_coord_echo(
+                            ev.command,
+                            roi_origin_global_point,
+                            step_crop_region,
+                            origin_globals=roi_origin_global_points if roi_origin_global_point is not None else (),
+                            adjusted_click=step_adjusted_click,
                         ):
-                            roi_echo_retries += 1
-                            if roi_echo_retries == 1 and step_requested_region is not None:
-                                # Retry 1: stay inside current crisp ROI with explicit local-coord reminder.
-                                next_tier = "inspect"
-                                next_inspect_src = "roi_coord_echo"
-                                next_inspect_roi = _InspectROIRequest(
-                                    exact_region=step_requested_region,
-                                    funnel_level=max(1, len(viewport_stack)),
-                                )
-                                control = "inspect"
-                                input_hint = (
-                                    "[提醒：刚才输出的坐标与之前的整屏坐标一致，未执行点击！"
-                                    "当前画面是局部高清聚焦图，切勿照抄整屏坐标，请直接按本图 0-1000 局部坐标点击目标中心；"
-                                    "若目标不在本框内，请输出不带坐标的 inspect 返回整屏。]"
-                                )
-                            else:
-                                # Retry 2+ (or no requested region): exit cleanly to full-screen crisp coords.
-                                viewport_stack.clear()
-                                roi_origin_global_point = None
-                                roi_origin_global_points = ()
-                                roi_echo_retries = 0
-                                last_roi_region = None
-                                if "frame.inspect" in self.s.capabilities:
-                                    next_tier = "inspect"
-                                    next_inspect_src = "roi_coord_echo"
-                                    next_inspect_roi = None
-                                    control = "inspect"
-                                else:
-                                    next_tier = "cruise"
-                                    next_inspect_src = "none"
-                                    next_inspect_roi = None
-                                    control = "observe"
-                                input_hint = (
-                                    "[已切回全屏高清视图：刚才在局部聚焦图中再次输出整屏坐标，未执行。"
-                                    "当前已恢复完整屏幕高清画面（0-1000 整屏坐标），请直接按整屏坐标点击目标。]"
-                                )
+                            # Veto before remapping. The normal turn budget can stop the
+                            # next observation, but can never authorize this instruction.
+                            viewport_stack.clear()
+                            roi_origin_global_point = None
+                            roi_origin_global_points = ()
+                            last_roi_region = None
+                            last_mutating_point = None
+                            self._roi_reobserved_target = None
+                            self._roi_reobserved_page_key = ("", "")
+                            roi_recovery = ROIRecovery(bound_frame, self.s.clock.now(), step_start_page_key)
+                            next_tier, next_inspect_src, next_inspect_roi = "inspect", "roi_coord_echo", None
+                            control = "inspect"
                             rcpt = "roi_coord_frame_mismatch"
                             executed.append(f"{ev.command.verb}->{rcpt}")
                             return
@@ -10936,7 +10969,6 @@ class QwenDirectLiveAgent:
                                 "callout",
                             ):
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                         elif step_crop_box is not None:
                             cmd = remap_dsl_command_from_crop(ev.command, step_crop_box, *step_crop_src_dim)
                             if ev.command.verb in (
@@ -10953,7 +10985,6 @@ class QwenDirectLiveAgent:
                                 "callout",
                             ):
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                         else:
                             cmd = ev.command
                         if check_voice and cmd.verb not in {"ask", "confirm_deny"}:
@@ -11219,7 +11250,6 @@ class QwenDirectLiveAgent:
                                 span_h = y1 - y0
                                 next_tier = "inspect"
                                 viewport_stack.clear()
-                                roi_echo_retries = 0
                                 # Purely geometric framing: wide multi-point spans (> 35% of screen)
                                 # go directly to full-screen high-res; compact multi-point spans use a
                                 # generous padded union box covering ALL combo points (never a single point).
@@ -11289,10 +11319,10 @@ class QwenDirectLiveAgent:
                                 viewport_stack.append(None)
                                 roi_origin_global_point = (int(cmd.args["x"]), int(cmd.args["y"]))
                                 roi_origin_global_points = (roi_origin_global_point,)
-                                roi_echo_retries = 0
                                 next_inspect_roi = _InspectROIRequest(
                                     focus=roi_origin_global_point,
                                     funnel_level=1,
+                                    single_click=cmd.verb == "click",
                                 )
                                 input_hint = _ROI_PRE_CLICK_CONFIRM_HINT
                                 rcpt, control = "scheduled_inspect", "inspect"
@@ -11373,7 +11403,6 @@ class QwenDirectLiveAgent:
                                 viewport_stack.clear()
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 last_roi_region = None
                                 if "frame.inspect" in self.s.capabilities:
                                     next_tier = "inspect"
@@ -11541,7 +11570,6 @@ class QwenDirectLiveAgent:
                             ):
                                 overlay_draw_canvas_guard_retries += 1
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 input_hint = (
                                     f"[防误用拦截：{cmd.verb} 只是透明屏幕指示浮层，不会在应用画布里留下任何笔迹！"
@@ -11577,7 +11605,6 @@ class QwenDirectLiveAgent:
                                 overlay_draw_action_guard_retries += 1
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 input_hint = (
                                     f"[防误用拦截：{cmd.verb} 只是屏幕上的透明标注浮层，不会勾选复选框、不会筛选也不会点击任何网页或应用控件！"
                                     "当前任务需要执行真实界面操作，请改用 click X Y 直接点击真实的选项、复选框或按钮。]"
@@ -11616,7 +11643,6 @@ class QwenDirectLiveAgent:
                                     viewport_stack.append(None)
                                     roi_origin_global_point = draw_origin
                                     roi_origin_global_points = (draw_origin,) if draw_origin is not None else ()
-                                    roi_echo_retries = 0
                                     next_inspect_roi = draw_roi_req
                                     input_hint = (
                                         "[局部高清聚焦视图：上一步屏幕标注尚未绘制，仅放大目标区域以便精准对齐。"
@@ -11626,7 +11652,6 @@ class QwenDirectLiveAgent:
                                     )
                                 else:
                                     roi_origin_global_point = None
-                                    roi_echo_retries = 0
                                     next_inspect_roi = None
                                     input_hint = (
                                         "[全屏高清视图：上一步屏幕标注尚未绘制，已切换为全屏高清大图以便精准对齐整行或大范围目标。"
@@ -11659,7 +11684,6 @@ class QwenDirectLiveAgent:
                             ):
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if ai_meta_type_guard_retries < 1 and step_has_verify_budget:
                                     ai_meta_type_guard_retries += 1
@@ -11702,7 +11726,6 @@ class QwenDirectLiveAgent:
                             ):
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if user_echo_type_guard_retries < 1 and step_has_verify_budget:
                                     user_echo_type_guard_retries += 1
@@ -11739,7 +11762,6 @@ class QwenDirectLiveAgent:
                             ):
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if calc_func_type_guard_retries < 2 and step_has_verify_budget:
                                     calc_func_type_guard_retries += 1
@@ -11783,7 +11805,6 @@ class QwenDirectLiveAgent:
                                 recipient_type_guard_retries += 1
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if "frame.inspect" in self.s.capabilities:
                                     next_tier = "inspect"
@@ -11824,7 +11845,6 @@ class QwenDirectLiveAgent:
                             ):
                                 subject_type_guard_retries += 1
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if "frame.inspect" in self.s.capabilities:
                                     next_tier = "inspect"
@@ -11909,7 +11929,6 @@ class QwenDirectLiveAgent:
                             ):
                                 no_change_done_retries += 1
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                                 viewport_stack.clear()
                                 if "frame.inspect" in self.s.capabilities:
                                     next_tier = "inspect"
@@ -11947,7 +11966,6 @@ class QwenDirectLiveAgent:
                             ):
                                 done_hires_verify_used = True
                                 roi_origin_global_point = None
-                                roi_echo_retries = 0
                                 next_tier = "inspect"
                                 next_inspect_src = "done_hires_verify"
                                 if self._can_native_roi() and (
@@ -12028,7 +12046,6 @@ class QwenDirectLiveAgent:
                             own_floating_window_retries += 1
                             roi_origin_global_point = None
                             roi_origin_global_points = ()
-                            roi_echo_retries = 0
                             viewport_stack.clear()
                             last_roi_region = None
                             if "frame.inspect" in self.s.capabilities:
@@ -12117,7 +12134,6 @@ class QwenDirectLiveAgent:
                                 if step_crop_active:
                                     roi_origin_global_point = None
                                     roi_origin_global_points = ()
-                                    roi_echo_retries = 0
                                     viewport_stack.clear()
                                     last_roi_region = None
                                     if "frame.inspect" in self.s.capabilities:
@@ -12180,7 +12196,6 @@ class QwenDirectLiveAgent:
                                     viewport_stack.append(None)
                                     roi_origin_global_point = click_pt
                                     roi_origin_global_points = (click_pt,)
-                                    roi_echo_retries = 0
                                     next_inspect_roi = _InspectROIRequest(
                                         focus=roi_origin_global_point,
                                         funnel_level=1,
@@ -12192,7 +12207,6 @@ class QwenDirectLiveAgent:
                                     viewport_stack.clear()
                                     roi_origin_global_point = None
                                     roi_origin_global_points = ()
-                                    roi_echo_retries = 0
                                     last_roi_region = None
                                     sticky_roi_steps = 0
                                     sticky_roi_no_change_streak = 0
@@ -12228,7 +12242,6 @@ class QwenDirectLiveAgent:
                                         viewport_stack.clear()
                                         roi_origin_global_point = None
                                         roi_origin_global_points = ()
-                                        roi_echo_retries = 0
                                         last_roi_region = None
                                         sticky_roi_steps = 0
                                         sticky_roi_no_change_streak = 0
@@ -12253,7 +12266,6 @@ class QwenDirectLiveAgent:
                                             next_tier = "inspect"
                                             next_inspect_src = "click_loop"
                                             roi_origin_global_point = None
-                                            roi_echo_retries = 0
                                             sticky_roi_no_change_streak += 1
                                             next_inspect_roi = _InspectROIRequest(
                                                 exact_region=drill_region,
@@ -12273,7 +12285,6 @@ class QwenDirectLiveAgent:
                                 if consecutive_stale_click_vetoes >= 2:
                                     roi_origin_global_point = None
                                     roi_origin_global_points = ()
-                                    roi_echo_retries = 0
                                     viewport_stack.clear()
                                     last_roi_region = None
                                     if "frame.inspect" in self.s.capabilities:
@@ -12320,7 +12331,6 @@ class QwenDirectLiveAgent:
                                     else:
                                         roi_origin_global_point = None
                                         roi_origin_global_points = ()
-                                        roi_echo_retries = 0
                                         viewport_stack.clear()
                                         last_roi_region = None
                                         if "frame.inspect" in self.s.capabilities:
@@ -12334,7 +12344,6 @@ class QwenDirectLiveAgent:
                                 elif rcpt == "stale_target" and step_crop_active and was_pre_press_veto:
                                     roi_origin_global_point = None
                                     roi_origin_global_points = ()
-                                    roi_echo_retries = 0
                                     viewport_stack.clear()
                                     last_roi_region = None
                                     if "frame.inspect" in self.s.capabilities:
@@ -12403,7 +12412,6 @@ class QwenDirectLiveAgent:
                                 viewport_stack.clear()
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 last_roi_region = None
                                 sticky_roi_steps = 0
                                 sticky_roi_no_change_streak = 0
@@ -12596,7 +12604,6 @@ class QwenDirectLiveAgent:
                                 viewport_stack.clear()
                                 roi_origin_global_point = None
                                 roi_origin_global_points = ()
-                                roi_echo_retries = 0
                                 next_inspect_roi = None
                                 if not pending_advisor_reason:
                                     pending_advisor_reason = "inspect_loop"
@@ -12609,7 +12616,6 @@ class QwenDirectLiveAgent:
                                 next_inspect_src = "model"
                                 if all(k in cmd.args for k in ("x", "y", "w", "h")):
                                     roi_origin_global_point = None
-                                    roi_echo_retries = 0
                                     bbox_arg = (
                                         int(cmd.args["x"]),
                                         int(cmd.args["y"]),
@@ -12643,7 +12649,6 @@ class QwenDirectLiveAgent:
                                         viewport_stack.append(None)
                                         roi_origin_global_point = focus_arg
                                         roi_origin_global_points = (focus_arg,)
-                                        roi_echo_retries = 0
                                         next_inspect_roi = _InspectROIRequest(focus=focus_arg, funnel_level=1)
                                 elif step_crop_active and viewport_stack:
                                     parent = viewport_stack.pop()
@@ -13751,7 +13756,9 @@ class QwenDirectLiveAgent:
                             )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
                 archived_reply = (
-                    "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
+                    "\n".join(step_remapped_lines)
+                    if step_crop_active and (step_remapped_lines or roi_recovery is not None)
+                    else raw_text
                 )
                 if check_voice and self._voice_question:
                     archived_reply = self._voice_question
@@ -13942,7 +13949,6 @@ class QwenDirectLiveAgent:
                     sticky_roi_no_change_streak = 0
                     roi_origin_global_point = None
                     roi_origin_global_points = ()
-                    roi_echo_retries = 0
                     last_roi_region = None
                     if "frame.inspect" in self.s.capabilities:
                         next_tier = "inspect"
@@ -14121,7 +14127,6 @@ class QwenDirectLiveAgent:
                             l2_drill_failed_count += 1
                             roi_origin_global_point = None
                             roi_origin_global_points = ()
-                            roi_echo_retries = 0
                             last_roi_region = None
                             if "frame.inspect" in self.s.capabilities:
                                 next_tier = "inspect"
