@@ -117,7 +117,7 @@ def _run(
             session.live = agent
         monkeypatch.setattr(session, "record_fastbrain_task", AsyncMock())
         monkeypatch.setattr(agent, "_consult_visual_strategy_advisor", AsyncMock(return_value=None))
-        monkeypatch.setattr(agent, "_resolve_visual_advisor", lambda: None)
+        monkeypatch.setattr(agent, "_resolve_visual_advisors", lambda: [])
         monkeypatch.setattr(agent, "_emit_diag_trace", Mock(wraps=agent._emit_diag_trace))
         original = adapter.stream_turn
 

@@ -40,6 +40,8 @@ Run the three contract test suites directly from the repo root:
 | `platform_forks_allowlist.json` | Baseline ceiling on `resolve_platform` / `sys.platform` / `.platform` sites in `src/freefall/{server,live,safety,brain}/` and known pre-Phase-2 unregistered client error tokens | Python |
 | `pending_{python,swift,rust}.json` | Strict bidirectional divergence trackers: unlisted divergences fail immediately, and listed cases MUST fail until fixed so stale entries are deleted promptly | Python, Swift, Rust |
 
+The `visual_advisor` section of [budget_params.json](budget_params.json) defines round limits and cooldowns. When a fallback is available, the primary stream can use at most 6 seconds of the shared 10-second round. Neither stream can run past the task deadline. [Advisor tests](../../tests/test_visual_advisor_budget.py) exercise timeouts, cancellation and remaining time.
+
 ## Rules for Contributors & AI Agents
 
 1. **Bidirectional Parity (Scheme A)**: Neither macOS nor Windows may add or alter a user-facing product capability, safety gate, or security hardening unilaterally. Implement both sides together, or explicitly register the other platform as `"status": "pending"` with `"reason"` and `"tracking"` in `parity_matrix.json`.

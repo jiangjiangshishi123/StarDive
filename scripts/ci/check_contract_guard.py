@@ -482,6 +482,20 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
 
         _validate_relative_paths(cap, label, repo_root, resolved_root, errors)
 
+        if cap_id == "CAP-BUDGET-01":
+            # Only the shared brain spends advisor rounds. Bind both client
+            # readers and the behavioral checks to the same budget fixture.
+            for owner, required in (
+                ("brain", "protocol/client-contract/budget_params.json"),
+                ("brain", "tests/test_visual_advisor_budget.py"),
+                ("macos", "app/Tests/FreefallCoreTests/ClientContractTests.swift"),
+                ("windows", "clients/core/tests/client_contract.rs"),
+            ):
+                side = cap.get(owner)
+                paths = side.get("tests") if isinstance(side, dict) else None
+                if not isinstance(paths, list) or required not in paths:
+                    errors.append(f"{PARITY_MATRIX_REL}: {label}.{owner}.tests must include {required}")
+
         brain_entry = cap.get("brain")
         if isinstance(brain_entry, dict):
             _validate_relative_paths(brain_entry, f"{label}.brain", repo_root, resolved_root, errors)

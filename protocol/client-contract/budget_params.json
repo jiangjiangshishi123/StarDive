@@ -1,7 +1,16 @@
 {
   "schema": 1,
-  "description": "Canonical per-task token budget and soft-checkpoint contract shared by Python brain, macOS AppState, and Windows desktop shell.",
+  "description": "Task budgets, optional checkpoints and the shared Live brain’s visual advisor policy for macOS and Windows.",
   "rule": "R-PROD-04",
+  "visual_advisor": {
+    "ordinary_rounds": 4,
+    "strategy_rounds": 10,
+    "shared_round_seconds": 10,
+    "primary_with_fallback_seconds": 6,
+    "cooldown_seconds": 8,
+    "short_cooldown_seconds": 3,
+    "max_tokens": 1200
+  },
   "token_budget": {
     "default_max_tokens": 0,
     "allowed_presets": [0, 1000000, 2000000, 5000000],

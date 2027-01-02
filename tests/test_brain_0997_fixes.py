@@ -214,7 +214,7 @@ def test_visual_strategy_advisor_failover_and_zero_leaked_task_exceptions(monkey
                 ("raixis:doubao-seed-2-2-turbo", 1200, "low"),
             ]
 
-            # Case B: Primary hangs past timeout -> cleanly cancelled & reaped, falls back to Doubao, ZERO unhandled tasks!
+            # Case B: the primary used the entire round. Reap it without starting another request.
             seen_calls.clear()
             import freefall.live.qwen_direct as qd_mod
 
@@ -229,8 +229,10 @@ def test_visual_strategy_advisor_failover_and_zero_leaked_task_exceptions(monkey
                 frame=_frame(seq=3, t=3.0),
                 reason="watchdog:stall",
             )
-            assert "[策略顾问建议]" in advice2
-            assert len(seen_calls) == 2
+            assert advice2 == ""
+            assert seen_calls == [("raixis:qwen4-35b-a3b", 1200, "low")]
+            assert agent.stats["strategy_advisor_calls"] == 1
+            monkeypatch.setattr(qd_mod, "_STRATEGY_ADVISOR_TIMEOUT_S", 10.0)
 
             # Case C: Primary emits empty text -> automatic failover to Doubao fallback.
             seen_calls.clear()

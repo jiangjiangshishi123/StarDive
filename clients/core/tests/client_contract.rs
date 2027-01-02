@@ -860,6 +860,7 @@ struct ParityMatrixFile {
 struct BudgetParamsFile {
     schema: u32,
     token_budget: Value,
+    visual_advisor: Value,
 }
 
 fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
@@ -1141,6 +1142,14 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     assert!(state_file.cases.len() >= 6);
     assert!(parity_matrix.capabilities.len() >= 15);
     assert_eq!(budget_file.token_budget["default_max_tokens"], 0);
+    assert_eq!(
+        budget_file.visual_advisor,
+        serde_json::json!({
+            "ordinary_rounds": 4, "strategy_rounds": 10, "shared_round_seconds": 10,
+            "primary_with_fallback_seconds": 6,
+            "cooldown_seconds": 8, "short_cooldown_seconds": 3, "max_tokens": 1200
+        })
+    );
     for sc in &state_file.cases {
         assert!(!sc.id.is_empty());
         let _ = &sc.client_state;
