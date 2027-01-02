@@ -16,6 +16,7 @@ from freefall.providers.chatgpt import (
     CodexClient,
     ProcessTransport,
     available_features,
+    child_env,
     find_codex,
     login_status,
     mcp_server_names,
@@ -24,6 +25,7 @@ from freefall.safety.gate import SafetyGate
 from freefall.stardive.agent_os.context_view import (
     CODEX_USER_FACING_INSTRUCTIONS,
     SlowBrainContextView,
+    build_codex_user_facing_instructions,
 )
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.models import (
@@ -42,6 +44,14 @@ from freefall.stardive.engines.base import (
     ProgressCallback,
     SlowBrainEngine,
     sha256_file,
+)
+from freefall.stardive.engines.desktop_mcp import (
+    DESKTOP_MCP_DEFAULT_SERVER_NAME,
+    DESKTOP_MCP_ENV_VAR_RE,
+    DESKTOP_MCP_SERVER_NAME_RE,
+    DESKTOP_MCP_URL_RE,
+    DesktopBridgeHooks,
+    DesktopMcpBridge,
 )
 
 _log = logging.getLogger(__name__)
@@ -70,14 +80,30 @@ class CodexRpcClient(Protocol):
     async def close(self) -> None: ...
 
 
+def pick_desktop_mcp_server_name(existing_mcp_names: list[str] | tuple[str, ...] | set[str]) -> str:
+    """Choose a collision-free name for StarDive's managed loopback desktop MCP server."""
+    existing = set(existing_mcp_names)
+    if DESKTOP_MCP_DEFAULT_SERVER_NAME not in existing:
+        return DESKTOP_MCP_DEFAULT_SERVER_NAME
+    while True:
+        candidate = f"{DESKTOP_MCP_DEFAULT_SERVER_NAME}_{uuid.uuid4().hex[:6]}"
+        if candidate not in existing:
+            return candidate
+
+
 def build_codex_slow_brain_argv(
     *,
     codex_bin: str | None = None,
     extra_args: tuple[str, ...] = (),
+    desktop_mcp_url: str | None = None,
+    desktop_mcp_token_env: str | None = None,
+    desktop_mcp_server_name: str = DESKTOP_MCP_DEFAULT_SERVER_NAME,
 ) -> list[str]:
     """Build hardened `codex app-server` argv overriding user config and disabling external MCP servers.
 
     Fails closed if MCP server enumeration cannot be verified (matching providers/chatgpt.py).
+    When `desktop_mcp_url` is supplied, injects ONLY StarDive's managed loopback `stardive_desktop`
+    Streamable-HTTP MCP server referencing the Bearer token strictly by env var name (never literal).
     """
     codex = codex_bin or find_codex()
     if not codex:
@@ -100,6 +126,24 @@ def build_codex_slow_brain_argv(
     ]
     for name in mcp_names:
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
+    if desktop_mcp_url is not None:
+        m = DESKTOP_MCP_URL_RE.fullmatch(desktop_mcp_url)
+        if m is None or not (1 <= int(m.group(1)) <= 65535):
+            raise ValueError("desktop_mcp_url must be a loopback http://127.0.0.1:<port>/mcp URL")
+        if not desktop_mcp_token_env or not DESKTOP_MCP_ENV_VAR_RE.fullmatch(desktop_mcp_token_env):
+            raise ValueError("desktop_mcp_token_env must be a valid uppercase environment variable name")
+        if not DESKTOP_MCP_SERVER_NAME_RE.fullmatch(desktop_mcp_server_name):
+            raise ValueError("desktop_mcp_server_name contains unsupported characters")
+        if desktop_mcp_server_name in mcp_names:
+            raise RuntimeError("desktop MCP server name collides with a disabled foreign MCP server")
+        argv += [
+            "-c",
+            f'mcp_servers.{desktop_mcp_server_name}.url="{desktop_mcp_url}"',
+            "-c",
+            f'mcp_servers.{desktop_mcp_server_name}.bearer_token_env_var="{desktop_mcp_token_env}"',
+            "-c",
+            f"mcp_servers.{desktop_mcp_server_name}.enabled=true",
+        ]
     argv.extend(extra_args)
     return argv
 
@@ -143,6 +187,7 @@ _CODEX_STAGE_SUMMARIES: dict[str, str] = {
     "reasoning": "正在构思内容与结构…",
     "commandExecution": "正在制作并校验文档…",
     "fileChange": "正在写入成稿文件…",
+    "mcpToolCall": "正在通过 StarDive 操作桌面…",
     "agentMessage": "正在整理完成说明…",
 }
 _DEFAULT_PROGRESS_THROTTLE_S = 1.5
@@ -265,7 +310,11 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         self.turn_timeout_s = max(1.0, float(turn_timeout_s))
         self.progress_throttle_s = max(0.0, float(progress_throttle_s))
         self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
+        self._active_bridges: dict[str, DesktopMcpBridge] = {}
         # task_id -> (client, thread_id, turn_id, run_id)
+
+    def active_desktop_bridge(self, task_id: str) -> DesktopMcpBridge | None:
+        return self._active_bridges.get(task_id)
 
     async def probe(self) -> EngineProbeResult:
         if self._client_factory is not None:
@@ -315,15 +364,50 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             detail=auth,
         )
 
-    async def _open_client(self, workdir: Path) -> CodexRpcClient:
+    def _resolve_desktop_server_name_sync(self) -> str:
+        codex = find_codex()
+        if not codex:
+            return DESKTOP_MCP_DEFAULT_SERVER_NAME
+        feats = available_features(codex)
+        flags = [tok for feat in _DISABLED_CODEX_FEATURES if feat in feats for tok in ("--disable", feat)]
+        names = mcp_server_names(codex, flags=flags)
+        if not names:
+            return DESKTOP_MCP_DEFAULT_SERVER_NAME
+        return pick_desktop_mcp_server_name(names)
+
+    async def _open_client(
+        self,
+        workdir: Path,
+        *,
+        desktop_bridge: DesktopMcpBridge | None = None,
+    ) -> CodexRpcClient:
         if self._client_factory is not None:
-            client = self._client_factory(workdir)
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(self._client_factory)
+                if "desktop_bridge" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["desktop_bridge"] = desktop_bridge
+            except (TypeError, ValueError):
+                pass
+            client = self._client_factory(workdir, **kwargs)
             if inspect.isawaitable(client):
                 client = await client
             await client.start()
             return client
-        argv = build_codex_slow_brain_argv()
-        transport = ProcessTransport(argv, str(workdir))
+        argv = await asyncio.to_thread(
+            build_codex_slow_brain_argv,
+            desktop_mcp_url=(desktop_bridge.url if desktop_bridge is not None else None),
+            desktop_mcp_token_env=(desktop_bridge.token_env_var if desktop_bridge is not None else None),
+            desktop_mcp_server_name=(
+                desktop_bridge.server_name if desktop_bridge is not None else DESKTOP_MCP_DEFAULT_SERVER_NAME
+            ),
+        )
+        env = child_env(argv[0])
+        if desktop_bridge is not None:
+            env.update(desktop_bridge.child_env_overrides())
+        transport = ProcessTransport(argv, str(workdir), env=env)
         await transport.start()
         client = CodexClient(transport)
         await client.start()
@@ -364,6 +448,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         workdir: Path,
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
     ) -> EngineTaskResult:
         return await self._run_session(
             task=task,
@@ -373,6 +458,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             resume_thread_id=None,
             approval_callback=approval_callback,
             progress_callback=progress_callback,
+            desktop_hooks=desktop_hooks,
         )
 
     async def resume_task(
@@ -384,6 +470,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         followup_prompt: str,
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
     ) -> EngineTaskResult:
         """Resume ONLY if the thread was created by StarDive, belongs to this matter, and is unrevoked."""
         candidate_tid = task.engine_thread_id
@@ -404,6 +491,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             resume_thread_id=candidate_tid if authorized else None,
             approval_callback=approval_callback,
             progress_callback=progress_callback,
+            desktop_hooks=desktop_hooks,
         )
 
     async def _run_session(
@@ -416,18 +504,42 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         resume_thread_id: str | None,
         approval_callback: ApprovalCallback | None,
         progress_callback: ProgressCallback | None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
     ) -> EngineTaskResult:
         workdir.mkdir(parents=True, exist_ok=True)
         pre_turn_files = _snapshot_workdir(workdir)
         run_id = task.run_id or f"run-{uuid.uuid4().hex[:10]}"
         snapshot_epoch = view.privacy_epoch
         transcript: list[dict[str, Any]] = []
-        client = await self._open_client(workdir)
+        desktop_bridge: DesktopMcpBridge | None = None
+        client: CodexRpcClient | None = None
         thread_id = ""
         turn_id = ""
 
         try:
-            params = self._thread_params(workdir, instructions=CODEX_USER_FACING_INSTRUCTIONS)
+            if desktop_hooks is not None:
+                server_name = (
+                    DESKTOP_MCP_DEFAULT_SERVER_NAME
+                    if self._client_factory is not None
+                    else await asyncio.to_thread(self._resolve_desktop_server_name_sync)
+                )
+                desktop_bridge = DesktopMcpBridge(
+                    tool_gate=self.tool_gate,
+                    task_id=task.task_id,
+                    run_id=run_id,
+                    target_id=task.target_id,
+                    hooks=desktop_hooks,
+                    progress_callback=progress_callback,
+                    server_name=server_name,
+                )
+                await desktop_bridge.start()
+                self._active_bridges[task.task_id] = desktop_bridge
+
+            client = await self._open_client(workdir, desktop_bridge=desktop_bridge)
+            instructions = build_codex_user_facing_instructions(
+                desktop_mcp_server_name=(desktop_bridge.server_name if desktop_bridge is not None else None)
+            )
+            params = self._thread_params(workdir, instructions=instructions)
             if resume_thread_id:
                 try:
                     res = await client.request(
@@ -712,7 +824,15 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             )
         finally:
             self._active_clients.pop(task.task_id, None)
-            await client.close()
+            bridge_to_close = self._active_bridges.pop(task.task_id, None) or desktop_bridge
+            if bridge_to_close is not None:
+                bridge_to_close.revoke()
+            try:
+                if client is not None:
+                    await client.close()
+            finally:
+                if bridge_to_close is not None:
+                    await bridge_to_close.aclose()
 
     def _mirror_run(
         self,
@@ -758,8 +878,16 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
     async def interrupt_task(self, task: TaskRecord) -> bool:
         """Two-step hard stop: revoke local tool authority + turn/interrupt + clean background terminals."""
+        bridge = self._active_bridges.get(task.task_id)
+        if bridge is not None:
+            bridge.revoke()
+        if task.run_id:
+            self.tool_gate.revoke_run(task.run_id)
         entry = self._active_clients.get(task.task_id)
         if entry is None:
+            if bridge is not None or task.run_id:
+                self.coord.invalidate_observations("engine_interrupt", target_id=task.target_id)
+                return True
             return False
         client, thread_id, turn_id, run_id = entry
         # Step 0: immediately revoke tool-gate authority & invalidate desktop observations.

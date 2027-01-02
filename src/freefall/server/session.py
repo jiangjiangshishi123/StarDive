@@ -4074,6 +4074,8 @@ class Session:
         self._observe_epoch += 1
         latest = self.ring.newest()
         self._observe_after = latest.seq if latest is not None else -1
+        if self.coordinator is not None:
+            self.coordinator.invalidate_observations("session_observation_invalidated")
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds

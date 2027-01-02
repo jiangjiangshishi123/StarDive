@@ -838,6 +838,48 @@
           "tests/test_client_contract.py"
         ]
       }
+    },
+    {
+      "id": "CAP-AGENTOS-02",
+      "area": "safety",
+      "rule": "R-AGENTOS-02",
+      "summary": "StarDive-managed per-run loopback Streamable-HTTP MCP desktop bridge (`stardive_desktop`: observe_screen, act_desktop, report_progress) wiring Codex slow brain through ObservedDesktopToolGate (one-shot observation_id, window-identity validation, single-writer DesktopWriteLease, replay fence, payment_only safety gate with live confirm.request, and client Gate 1-4 across macOS and Windows) while keeping all foreign Codex MCP servers disabled, passing the 256-bit Bearer token strictly in child env, and enforcing instant Step-0 revocation on stop and physical user takeover.",
+      "brain": {
+        "code": [
+          "src/freefall/stardive/engines/desktop_mcp.py",
+          "src/freefall/stardive/engines/base.py",
+          "src/freefall/stardive/engines/codex.py",
+          "src/freefall/stardive/agent_os/context_view.py",
+          "src/freefall/stardive/agent_os/conversation.py",
+          "src/freefall/stardive/agent_os/models.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/server/session.py"
+        ],
+        "tests": [
+          "tests/test_stardive_codex_desktop_mcp.py",
+          "tests/test_stardive_codex_engine.py",
+          "tests/test_agent_os_v2.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/ClientSession.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/session.rs"
+        ],
+        "tests": [
+          "clients/core/tests/client_contract.rs"
+        ]
+      }
     }
   ]
 }

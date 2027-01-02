@@ -39,6 +39,7 @@ from freefall.commands import (
     TIMED_KEYS_WHITELIST,
     TIMED_KEYS_WHITELIST_SET,
     Command,
+    describe_command,
     parse_line,
     quote,
 )
@@ -4140,6 +4141,262 @@ class QwenDirectLiveAgent:
             return None, [], ""
         return target_dir, copied, folder_label
 
+    def _codex_window_identity(self) -> str:
+        st = getattr(self.s, "state", None)
+        if not isinstance(st, dict):
+            return ""
+        bundle = str(st.get("frontmost_bundle") or "").strip()
+        app = str(st.get("frontmost_app") or "").strip()
+        title = str(st.get("window_title") or st.get("title") or "").strip()
+        primary = bundle or app
+        if primary and title:
+            return f"{primary}#{title[:80]}"
+        return primary
+
+    @staticmethod
+    def _resize_codex_observation_jpeg(raw_jpeg: bytes, width: int, height: int) -> bytes:
+        if not raw_jpeg or width <= 1280:
+            return raw_jpeg
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_jpeg)) as img:
+                im = img.convert("RGB")
+                scale = 1280.0 / float(max(1, im.width))
+                new_w = max(1, round(im.width * scale))
+                new_h = max(1, round(im.height * scale))
+                resized = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                resized.save(buf, format="JPEG", quality=82, optimize=True)
+                return buf.getvalue()
+        except Exception:
+            return raw_jpeg
+
+    def _build_codex_desktop_hooks(
+        self,
+        *,
+        task: Any,
+        authority: Any,
+        text_input: bool,
+    ) -> Any:
+        from freefall.stardive.engines.desktop_mcp import (
+            DesktopActionResult,
+            DesktopBridgeHooks,
+            DesktopObservation,
+        )
+
+        _REFUSAL_RECEIPTS: frozenset[str] = frozenset(
+            {
+                "stale_target",
+                "stale_context",
+                "open_not_found",
+                "open_unavailable",
+                "open_needs_location",
+                "target_not_frontmost",
+                "mode_unavailable",
+                "timed_keys_unsupported",
+                "unsupported_key",
+                "invalid_line",
+                "ignored",
+                "effect_unknown",
+                "frame_held",
+                "own_floating_window",
+                "confirm_target_changed",
+                "denied_by_user",
+            }
+        )
+
+        def _frame_hold_reason() -> str | None:
+            hold = self.s.frame_hold()
+            if hold is None:
+                return None
+            if isinstance(hold, tuple) and hold:
+                return str(hold[0])
+            return str(hold)
+
+        async def _observe(include_ax: bool, include_image: bool) -> DesktopObservation:
+            if self._closed or self._cancel_event.is_set() or self.s.stopping:
+                return DesktopObservation(ok=False, error="run_revoked")
+            if self._takeover_paused:
+                return DesktopObservation(ok=False, error="user_takeover_active")
+            if authority is not None and (block_reason := self._turn_block_reason(authority)):
+                return DesktopObservation(ok=False, error=block_reason)
+            if self.s.frame_hold() is not None:
+                return DesktopObservation(ok=False, error="frame_held")
+
+            frame = self.s.ring.newest() or self._latest_frame
+            if frame is None or self.s.frame_hold(frame) is not None:
+                frame = await self.s.ring.wait_for(lambda f: self.s.frame_hold(f) is None, 0.5)
+            if frame is None or self.s.frame_hold(frame) is not None:
+                return DesktopObservation(
+                    ok=False,
+                    error="frame_held" if self.s.frame_hold() is not None else "screen_unavailable",
+                )
+
+            jpeg_bytes = b""
+            if include_image and getattr(frame, "jpeg", b""):
+                raw_jpeg = bytes(frame.jpeg)
+                jpeg_bytes = await asyncio.to_thread(
+                    self._resize_codex_observation_jpeg,
+                    raw_jpeg,
+                    int(frame.width),
+                    int(frame.height),
+                )
+
+            ax_summary = ""
+            if include_ax:
+                with suppress(Exception):
+                    ax_summary = (
+                        await fetch_local_ax_summary(
+                            self.s,
+                            frame,
+                            timeout_s=_AX_INSPECT_TIMEOUT_S,
+                        )
+                        or ""
+                    )
+
+            st = getattr(self.s, "state", None)
+            frontmost_app = str(st.get("frontmost_app") or "") if isinstance(st, dict) else ""
+            window_title = str(st.get("window_title") or st.get("title") or "") if isinstance(st, dict) else ""
+            mode_str = str(getattr(self.s.mode, "value", self.s.mode) or "drive")
+            can_act = mode_str in ("drive", "background") and not self._closed and not self.s.stopping
+            return DesktopObservation(
+                ok=True,
+                frame_seq=int(frame.seq),
+                width=int(frame.width),
+                height=int(frame.height),
+                window_identity=self._codex_window_identity(),
+                frontmost_app=frontmost_app,
+                window_title=window_title,
+                mode=mode_str,
+                can_act=can_act,
+                jpeg_bytes=jpeg_bytes,
+                ax_summary=ax_summary,
+                platform=live_platform(self.s),
+                frame_ref=frame,
+                frame_ts=time.monotonic(),
+            )
+
+        async def _confirm(cmd: Command, verdict: Any) -> bool:
+            if self._closed or self._cancel_event.is_set() or self.s.stopping or self._takeover_paused:
+                return False
+            confirm_id = f"sb_confirm_{uuid.uuid4().hex[:12]}"
+            what = describe_command(cmd)
+            summary = f"确认执行敏感操作：{what}？"
+            await self.s.label("Waiting for you")
+            try:
+                approved = await self.s.request(
+                    confirm_id,
+                    "confirm.request",
+                    60,
+                    confirm_id=confirm_id,
+                    cmd_id=getattr(self.s, "cmd_id", None),
+                    summary=summary,
+                    countdown_s=60,
+                )
+            finally:
+                if not self._closed and not self.s.stopping:
+                    await self.s.label("Working")
+            return bool(approved is True and not self._closed and not self._cancel_event.is_set() and not self.s.stopping)
+
+        async def _execute(
+            action_cmd: ActionCommand,
+            _wire_line: str,
+            obs: DesktopObservation,
+        ) -> DesktopActionResult:
+            if self._closed or self._cancel_event.is_set() or self.s.stopping:
+                return DesktopActionResult(ok=False, receipt="run_revoked", error="run_revoked")
+            if self._takeover_paused:
+                return DesktopActionResult(ok=False, receipt="user_takeover_active", error="user_takeover_active")
+            if self.s.frame_hold() is not None:
+                return DesktopActionResult(ok=False, receipt="frame_held", error="frame_held")
+            obs_frame = obs.frame_ref
+            if obs_frame is None or self.s.frame_hold(obs_frame) is not None:
+                return DesktopActionResult(ok=False, receipt="frame_held", error="frame_held")
+
+            prev_opened = self._opened
+            try:
+                rcpt, ctrl = await self._dispatch_dsl(
+                    action_cmd,
+                    obs_frame,
+                    obs.frame_ts,
+                    authority=authority,
+                    readonly=False,
+                    sensitive_intent=False,
+                    text_input=text_input,
+                    user_initiated=True,
+                )
+                if ctrl == "confirm_handoff" and rcpt == "local_ax_guard_confirm" and self._pending_confirm is not None:
+                    pending = self._pending_confirm
+                    self._pending_confirm = None
+                    self._checkpoint_paused = False
+                    confirm_id = f"sb_ax_{uuid.uuid4().hex[:12]}"
+                    await self.s.label("Waiting for you")
+                    try:
+                        approved = await self.s.request(
+                            confirm_id,
+                            "confirm.request",
+                            60,
+                            confirm_id=confirm_id,
+                            cmd_id=getattr(self.s, "cmd_id", None),
+                            summary=pending.summary or "确认执行当前操作？",
+                            countdown_s=60,
+                        )
+                    finally:
+                        if not self._closed and not self.s.stopping:
+                            await self.s.label("Working")
+                    if (
+                        approved is not True
+                        or self._closed
+                        or self._cancel_event.is_set()
+                        or self.s.stopping
+                        or self._takeover_paused
+                        or self.s.frame_hold(obs_frame) is not None
+                    ):
+                        return DesktopActionResult(ok=False, receipt="denied_by_user", error="denied_by_user")
+                    rcpt, ctrl = await self._dispatch_dsl(
+                        action_cmd,
+                        obs_frame,
+                        obs.frame_ts,
+                        authority=authority,
+                        readonly=False,
+                        sensitive_intent=False,
+                        text_input=text_input,
+                        user_initiated=True,
+                        confirm_token=pending.token,
+                    )
+            finally:
+                # Avoid leaking Codex's opened-app latch onto subsequent unrelated Fast Brain turns.
+                if action_cmd.verb == "open" and self._opened is not prev_opened:
+                    self._opened = prev_opened
+
+            rcpt_str = str(rcpt or "")
+            failed_ctrl = ctrl in ("failed", "cancelled", "blocked", "authority_blocked", "confirm_handoff")
+            failed_rcpt = (
+                rcpt_str in _REFUSAL_RECEIPTS
+                or rcpt_str.startswith("skipped_")
+                or rcpt_str.startswith("rejected:")
+                or rcpt_str.startswith("blocked_")
+            )
+            ok = not failed_ctrl and not failed_rcpt
+            return DesktopActionResult(
+                ok=ok,
+                receipt=rcpt_str or ("ok" if ok else "effect_unknown"),
+                error=("" if ok else (rcpt_str or "effect_unknown")),
+                window_identity=self._codex_window_identity(),
+                frame_seq=int(getattr(self.s.ring.newest(), "seq", obs.frame_seq) or obs.frame_seq),
+            )
+
+        return DesktopBridgeHooks(
+            observe=_observe,
+            execute=_execute,
+            confirm=_confirm,
+            current_window_identity=self._codex_window_identity,
+            frame_hold_reason=_frame_hold_reason,
+            translate_dsl=lambda cmd, w, h, plat: dsl_to_stardive_line(cmd, w, h, platform=plat),
+        )
+
     async def _try_codex_slow_brain(
         self,
         query: str,
@@ -4318,18 +4575,25 @@ class QwenDirectLiveAgent:
                 return
             await self.s.emit("live.transcript", role="agent", text=summary, final=False)
 
+        desktop_hooks = self._build_codex_desktop_hooks(
+            task=task,
+            authority=authority,
+            text_input=text_input,
+        )
         call_fn = engine.resume_task if (resumable is not None and resumable.engine_thread_id) else engine.start_task
         call_kwargs: dict[str, Any] = {"workdir": ws_root}
         if resumable is not None and resumable.engine_thread_id:
             call_kwargs["followup_prompt"] = cleaned
         try:
             sig = inspect.signature(call_fn)
-            if "progress_callback" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if "progress_callback" in sig.parameters or has_var_kw:
                 call_kwargs["progress_callback"] = _on_codex_progress
+            if "desktop_hooks" in sig.parameters or has_var_kw:
+                call_kwargs["desktop_hooks"] = desktop_hooks
         except (TypeError, ValueError):
             call_kwargs["progress_callback"] = _on_codex_progress
+            call_kwargs["desktop_hooks"] = desktop_hooks
 
         self.s._active_slow_brain_task = task
         self._in_background_slow_brain = True
@@ -6040,14 +6304,33 @@ class QwenDirectLiveAgent:
         takeover_input = self._last_takeover_scope == "input"
         self._last_takeover_scope = ""
         if takeover_input and (self._in_readonly_slow_brain or self._in_background_slow_brain):
-            # Read-only and background Codex slow-brain turns issue zero desktop input,
-            # so moving the mouse to scroll/read/copy must never abort generation mid-run.
-            self._slow_brain_saw_input_takeover = True
-            if self.native_vad:
-                self.native_vad.takeover = False
-            if self.duplex:
-                self.duplex.takeover = False
-            return []
+            coord = getattr(self.s, "coordinator", None)
+            if coord is not None:
+                coord.invalidate_observations("user_takeover")
+            active_sb = getattr(self.s, "_active_slow_brain_task", None)
+            sb_engine = getattr(self.s, "slow_brain_engine", None)
+            active_bridge = (
+                sb_engine.active_desktop_bridge(active_sb.task_id)
+                if (active_sb is not None and sb_engine is not None and hasattr(sb_engine, "active_desktop_bridge"))
+                else None
+            )
+            if active_bridge is not None and active_bridge.desktop_used:
+                # Slow brain has touched the desktop via stardive_desktop: immediately revoke its
+                # desktop hand and hard-stop the turn so it never fights the user's physical mouse.
+                active_bridge.revoke()
+                self._slow_brain_saw_input_takeover = True
+                if active_sb is not None and sb_engine is not None and hasattr(sb_engine, "interrupt_task"):
+                    with suppress(RuntimeError):
+                        self._track_bg_task(asyncio.create_task(sb_engine.interrupt_task(active_sb)))
+            else:
+                # Read-only and pure-workspace Codex slow-brain turns issue zero desktop input,
+                # so moving the mouse to scroll/read/copy must never abort generation mid-run.
+                self._slow_brain_saw_input_takeover = True
+                if self.native_vad:
+                    self.native_vad.takeover = False
+                if self.duplex:
+                    self.duplex.takeover = False
+                return []
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         self._interrupt_reason = "user_takeover" if takeover_input else "cancel_tools"
