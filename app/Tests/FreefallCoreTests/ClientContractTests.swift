@@ -958,14 +958,18 @@ struct ClientContractTests {
         #expect(CommandParser.parse("timed_keys right:0:400,d:0:400")?.command == nil)
     }
 
-    @Test("R-TAKE-24: takeover questions and follow-ups decode without approval or options")
+    @Test("R-TAKE-24 and R-RCPT-10: questions decode without approval or options")
     func takeoverQuestions() throws {
         struct Cases: Decodable {
             let questions: [Envelope]
             let followups: [Envelope]
         }
+        struct MissingReceipt: Decodable {
+            let questions: [Envelope]
+        }
         let cases: Cases = try Self.load("takeover_resume_cases.json")
-        for pair in [cases.questions, cases.followups] {
+        let missing: MissingReceipt = try Self.load("uncertain_input_cases.json")
+        for pair in [cases.questions, cases.followups, missing.questions] {
             #expect(pair.map(\.type) == [EventType.say, EventType.liveTranscript])
             for event in pair {
                 if event.type == EventType.say {

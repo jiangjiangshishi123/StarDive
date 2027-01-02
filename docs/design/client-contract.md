@@ -67,6 +67,14 @@ A client **must never** emit both `computer.input.nack` and a `CommandResult` fo
 4. **Collateral Queue Flush (`R-RCPT-08`)**: When a direct-review action fails, returns `effect_unknown`, or a close/quit chord fails, remaining queued commands in the batch are aborted without dispatch and reported individually as `stale_target` with zero-delivery `observed`.
 5. **Privacy & Fact Hygiene (`R-RCPT-06`)**: `observed` contains only structural facts. Raw control text values and localized human sentences never cross the wire in `observed` or `error`.
 
+#### Follow-up after a missing Live receipt (`CAP-RECEIPT-01`, `R-RCPT-10`)
+
+For both Drive and Background, the shared brain keeps a session-local marker when an ordinary left click or text input was sent and ended with `no_ack`. The original failure still stops the turn. The marker contains only ownership, task generation and sharing scope. It stores no command, text, coordinates, media or approval token. A late receipt or a new frame cannot establish the result for the next turn.
+
+On a [standalone request to continue](../../protocol/client-contract/uncertain_input_cases.json) from the same owner and task, ask the user to check the result and specify the next step. Use an existing `say` or final agent `live.transcript` with `kind="question"` between `Working` and `Listening`. Repeated requests keep the question active without options or approval. For speech, use only an available final transcript and discard any speculative response. Never request another prediction or frame to handle this question.
+
+An explicit retry, a read-only check or an independent instruction goes through the usual gates. Stop, takeover, ownership changes and superseding tasks invalidate the marker. Existing confirmations, choices and paused tasks retain priority. A pending slow-brain preflight owns the next reply, including a bare request to continue. Clear the stale receipt marker and leave that decision to the normal preflight handler. Unsent and proven zero-delivery actions never arm this check.
+
 ### 2.3 Canonical Error Code Catalog (`R-ERR-01..13`)
 
 Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>` is a stable `snake_case` identifier listed in [`error_codes.json`](../../protocol/client-contract/error_codes.json). Every client/shared code is registered identically across `error_codes.json`, `freefall-protocol.v1.json` (`x-client-errors`), and `seed_trace.ERRORS`, and statically scanned across Swift and Rust sources.

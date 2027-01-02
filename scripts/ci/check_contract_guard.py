@@ -67,6 +67,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/action_barrier.py",
         "src/freefall/stardive/arbiter.py",  # R-SESS-13 spoken option matching
+        "src/freefall/stardive/uncertain_input.py",  # R-RCPT-10: missing Live receipt and ambiguous resume
         "src/freefall/stardive/ax_inspect.py",
         "src/freefall/stardive/roi_guard.py",
         "src/freefall/stardive/vision.py",

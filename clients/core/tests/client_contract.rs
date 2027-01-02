@@ -1366,8 +1366,9 @@ fn takeover_questions_decode_without_approval_or_options() {
     use freefall_client_core::protocol::BrainEvent;
 
     let fixture: Value = load_contract_json("takeover_resume_cases.json");
-    for group in ["questions", "followups"] {
-        let questions = fixture[group].as_array().unwrap();
+    let missing: Value = load_contract_json("uncertain_input_cases.json");
+    for pair in [&fixture["questions"], &fixture["followups"], &missing["questions"]] {
+        let questions = pair.as_array().unwrap();
         assert_eq!(questions.len(), 2);
         for (i, event) in questions.iter().enumerate() {
             match BrainEvent::parse(&event.to_string()).unwrap() {
@@ -1381,7 +1382,7 @@ fn takeover_questions_decode_without_approval_or_options() {
                     assert_eq!(t.is_final, Some(true));
                     assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
                 }
-                _ => panic!("unexpected R-TAKE-24 question"),
+                _ => panic!("unexpected R-TAKE-24 or R-RCPT-10 question"),
             }
         }
     }
