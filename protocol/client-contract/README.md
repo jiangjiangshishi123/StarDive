@@ -19,7 +19,7 @@ Run the three contract test suites directly from the repo root:
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
 | `live_step_cause_cases.json` | Optional Live timing causes and rejected private or unallowlisted fields (`CAP-DIAG-01` / `R-TIME-12`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `realtime_connection_cases.json` | Local connection timing records and rejected fields (`CAP-DIAG-02` / `R-TIME-13`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
-| `budget_params.json` | Task token defaults and presets (`0 / 1M / 2M / 5M`), soft checkpoints (`0`), untrusted CWD keys and visual advisor rounds, primary and shared time limits and cooldowns | Python (live), Swift (schema), Rust (schema) |
+| `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `live_longform_cases.json` | Long-form interruption, hold and scope notices before a visible draft, then a draft and one final answer across a delayed duplex handshake (`CAP-PROTO-03`) | Python (routing and cleanup), Swift, Rust and Windows UI (draft replacement and next answer) |
 | `voice_steering_cases.json` | Spoken directions, matched options, retained constraints and task corrections (`CAP-PROTO-03` / `R-SESS-13`) | Shared Python Live brain with simulated macOS and Windows clients |
@@ -39,6 +39,8 @@ Run the three contract test suites directly from the repo root:
 | `client_state_cases.json` | Real wire-shape `client.state` fixtures serialized from macOS & Windows validated against `protocol/freefall-protocol.v1.json` and Python `WireGate` / `is_terminal_context` | Python, Swift (decode), Rust (decode/shape) |
 | `platform_forks_allowlist.json` | Baseline ceiling on `resolve_platform` / `sys.platform` / `.platform` sites in `src/freefall/{server,live,safety,brain}/` and known pre-Phase-2 unregistered client error tokens | Python |
 | `pending_{python,swift,rust}.json` | Strict bidirectional divergence trackers: unlisted divergences fail immediately, and listed cases MUST fail until fixed so stale entries are deleted promptly | Python, Swift, Rust |
+
+The `visual_advisor` section of [budget_params.json](budget_params.json) defines round limits and cooldowns. When a fallback is available, the primary stream can use at most 6 seconds of the shared 10-second round. Neither stream can run past the task deadline. [Advisor tests](../../tests/test_visual_advisor_budget.py) exercise timeouts, cancellation and remaining time.
 
 ## Rules for Contributors & AI Agents
 
