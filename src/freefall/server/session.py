@@ -2883,6 +2883,7 @@ class Session:
         from freefall.safety.gate import resolve_risk_profile
 
         risk_profile = resolve_risk_profile(cfg)
+        completion = None
         if direct and live_step is not None and not planning and gate_direct:
             # The authorized live gate runs local rules only. Each step still
             # owns its own mutable gate, sink and command bookkeeping.
@@ -2892,6 +2893,10 @@ class Session:
             # Under default payment_only, SafetyGate enforces local payment + catastrophic deny rules
             # with zero remote Decider round-trips.
             decision = get_decider("local", cfg)
+            # Only a configured, entirely offline judge can supply additional
+            # outcome evidence here. Never start even a loopback model request.
+            if not direct and cfg.decider != "local" and egress.is_offline_decider(cfg.decider):
+                completion = get_decider(cfg.decider, cfg)
         elif model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:
@@ -2914,7 +2919,8 @@ class Session:
         sink.gate = gate
         b = SessionBrain(
             provider=model or self._build_provider(provider or cfg.provider, cfg),
-            decider=decision,
+            decider=completion if completion is not None else decision,
+            planning_decider=decision if completion is not None else None,
             ring=self.ring,
             executor=sink,
             clock=self.clock,

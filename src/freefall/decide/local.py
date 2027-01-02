@@ -560,6 +560,10 @@ def _choice_name(option: str) -> str:
     return name if isinstance(name, str) else option
 
 
+class UnscoredPredicate(Answer):
+    """A neutral API default. No local rule evaluated this predicate."""
+
+
 class LocalDecider:
     name = "local"
 
@@ -575,6 +579,8 @@ class LocalDecider:
                     a.probability = 0.85 if imperative(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name == "step_done":
+                    a = UnscoredPredicate(q.name, q.kind, probability=0.5, backend=self.name)
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":
