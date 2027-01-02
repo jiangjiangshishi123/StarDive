@@ -46,7 +46,7 @@ PARITY_MATRIX_REL = "protocol/client-contract/parity_matrix.json"
 CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
-        "src/freefall/brain/loop.py",
+        "src/freefall/brain/loop.py",  # R-TIME-12: planner request budget and post-input evidence
         "src/freefall/commands.py",
         "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",
@@ -61,6 +61,8 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/server/__init__.py",
         "src/freefall/live/agent.py",
         "src/freefall/live/qwen_direct.py",
+        "src/freefall/live/qwen_duplex.py",
+        "src/freefall/live/qwen_native_vad.py",
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/action_barrier.py",
         "src/freefall/stardive/vision.py",
@@ -69,6 +71,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
+        "src/freefall/stardive/intent.py",  # Shared read-only intent
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",

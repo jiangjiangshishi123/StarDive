@@ -14,7 +14,7 @@ import re
 import sys
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol, TextIO
 
@@ -23,7 +23,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
-from ..capture.ring import META_GRACE_S, shows_after
+from freefall.capture.ring import META_GRACE_S, shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -63,7 +63,7 @@ from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
-from ..types import Frame
+from ..types import DisplayGeometry, Frame
 from ..platforms import resolve_platform
 from .completion import FolderGoal, explorer_target, folder_shortcut, navigation_target, unresolved_folder
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
@@ -392,13 +392,20 @@ class RunResult:
     extensions: int = 0
     stop_detail: str = ""
     progress_actions: list[str] = field(default_factory=list)
+    # One duration per actual planner or decision request, including a failed
+    # or abandoned stream. A queued reader that never opened has no entry.
+    request_ms: dict[str, list[float]] = field(default_factory=dict)
+    discarded_plans: int = 0
+
+    @property
+    def planner_requests(self) -> int:
+        return sum(len(self.request_ms.get(k, ())) for k in ("plan", "replan", "transport_retry", "unreadable_retry"))
 
 
 @dataclass
 class _EarlyPairing:
     """One passing score, spanning cancellation of the unused plan and a possible metadata wait."""
 
-    frames: list[Frame] = field(default_factory=list)
     tail: Frame | None = None
     deadline: float = 0.0
 
@@ -415,8 +422,16 @@ class _EarlyCheck:
     scored: Frame | None = None
     started: bool = False
     replacing: bool = False
-    resume: bool = False
-    guarded: bool = False
+    retry: bool = False
+    reply_only: bool = False
+    inconclusive: bool = False
+    passing: float | None = None
+    prior: list[tuple] = field(default_factory=list)
+    before: Frame | None = None
+    # Frames already validated before this batch's last successful app input.
+    # Only later arrivals must also show that input on the capture clock.
+    validated: dict[int, object] = field(default_factory=dict)
+    before_input: dict[int, object] = field(default_factory=dict)
     revoked: bool = False
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     complete: bool = False
@@ -617,6 +632,7 @@ class Brain:
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
+        self._paired_frames = False
         self._timed_frames = False  # never downgrade to arrival order if a capture timestamp goes missing
         self._last_mutating_cmd: Command | None = None
         self._last_mutation_was_link = False
@@ -627,8 +643,11 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._held_reply = False  # a fully parsed reply with no actions or task changes
         self._early: _EarlyCheck | None = None
-        self._extra_check_used = False
-        self._posted_inputs: list[tuple] = []
+        self._dispatch_check: _EarlyCheck | None = None
+        self._turn_inputs: list[tuple] = []
+        self._request_ms: dict[str, list[float]] = {}
+        self._plan_stage = "plan"
+        self._discarded_plans = 0
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -758,15 +777,33 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
-    async def _decide(self, questions, *, text: str, images=()) -> list | None:
+    @contextmanager
+    def _request(self, stage: str):
+        """Charge at entry, even when the stream fails or cancellation interrupts cleanup."""
+        times = self._request_ms.setdefault(stage, [])
+        index = len(times)
+        times.append(0.0)
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            times[index] = round((time.perf_counter() - start) * 1000, 3)
+            self._progress(request=stage, number=index + 1, request_ms=times[index])
+
+    def _plans_used(self) -> int:
+        # Only a failed, pre-dispatch model call has its original single retry.
+        return len(self._request_ms.get("plan", ())) + len(self._request_ms.get("replan", ()))
+
+    async def _decide(self, questions, *, text: str, images=(), stage: str = "") -> list | None:
         if self.decider is None:
             return None
         t0 = time.perf_counter()
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
-            async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+            with self._request(stage or questions[0].name):
+                async with asyncio.timeout(8.0):
+                    answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -1240,7 +1277,23 @@ class Brain:
         """Also checked by the wire sink after its final label update. A
         callback may finish past the deadline before asyncio can cancel it.
         The move back and release still run after a stop."""
-        return not self._releasing and (self.killswitch.stopped or self.interrupted.is_set() or self._out_of_time())
+        if self._releasing:
+            return False
+        check = self._dispatch_check
+        stop = self.killswitch.stopped or self.interrupted.is_set() or self._out_of_time()
+        if check is None:
+            return stop
+        # Notes and pointer moves leave the exact image binding intact. After
+        # an acknowledged app input, pixels may change but the target may not.
+        evidence = self.ring.newest() if check.before_input else check.planned
+        if stop or not self._early_view_current(check.source, check.target, evidence, [], check=check):
+            check.revoked = True
+            check.retry = not check.before_input
+        else:
+            # The wire sink repeats this check after its asynchronous label
+            # and stale-target reads. A heartbeat there still predates the send.
+            check.validated = {f.seq: f.meta.get("captured") for f in check.frames}
+        return check.revoked
 
     def _restore_gate_state(self, held: set[str] | None = None, line_before: tuple[str, bool] | None = None) -> None:
         if held is not None and held != self.gate.held:
@@ -1638,6 +1691,9 @@ class Brain:
             self._skip_stopped(cmd, timing, held, line_before)
             return
         refocus_error = refocus_error or await self._still_in_front(cmd)
+        if self._stopping():
+            self._skip_stopped(cmd, timing, held, line_before)
+            return
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
         if refocus_error:
@@ -1681,6 +1737,9 @@ class Brain:
                 return
             elif refocus_error := await self._still_in_front(cmd):
                 res = ExecResult(cmd, error=refocus_error)
+            elif self._stopping():
+                self._skip_stopped(cmd, timing, held, line_before)
+                return
             else:
                 res = await self.executor.execute(cmd, frame)
                 if res.error == STOPPED_BEFORE_SEND:
@@ -1699,8 +1758,10 @@ class Brain:
                 self.gate.typed_line, self.gate.typed_overflow = line_before
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if res.error is None and cmd.verb in _NO_REPLAY:
-            self._posted_inputs.append(_action_key(cmd))
+            self._turn_inputs.append(_action_key(cmd))
         if res.error is None and cmd.verb in MUTATING:
+            if self._dispatch_check is not None and cmd.verb != "copy":
+                self._dispatch_check.before_input = self._dispatch_check.validated
             # Sent, and the client or the OS took it. A line dropped before
             # this point (after an interrupt, a refused draw, a skip) never ran.
             self._actions_run += 1
@@ -1751,6 +1812,7 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._paired_frames |= frame.meta.get("meta_received") is True
                 self._timed_frames |= type(frame.meta.get("captured")) in (int, float)
                 self._last_mutation_was_link = (
                     cmd.verb == "open"
@@ -1819,6 +1881,12 @@ class Brain:
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
+            check = self._dispatch_check
+            if check is not None and sub.verb in _NO_REPLAY:
+                key = _action_key(sub)
+                if key in check.prior or key in self._turn_inputs:
+                    check.revoked = True
+                    return False
             sub_index += 1
             now = self.clock.now()
             t = ActionTiming.unplanned(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now)
@@ -2036,7 +2104,7 @@ class Brain:
             frames = self.ring.latest(1 if check and check.replacing else self.cfg.frames_per_turn)
             if check is not None:
                 check.planned = frames[-1] if frames else None
-                if check.replacing and not self._current_scored_view(check):
+                if check.replacing and not self._can_replan(check):
                     return 0, True
             if not frames:
                 if (why := await self._wait_frames()) is not None:
@@ -2221,14 +2289,6 @@ class Brain:
                 # completion should let a queued line through.
                 if reader.done() and (reader.cancelled() or reader.exception() is not None):
                     return
-                # The dispatcher resumes on a later event-loop tick. A screen
-                # switch or hold in that gap must still veto the whole plan.
-                if check is not None and check.guarded and timing.index == 1 and not self._current_scored_view(check):
-                    check.revoked = True
-                    for pending in assessments:
-                        pending.cancel()
-                    await asyncio.gather(*assessments, return_exceptions=True)
-                    return
                 # A single identified folder has already received its open
                 # gesture. Do not act again on the old list while it changes.
                 if self._verify_only or (
@@ -2245,7 +2305,20 @@ class Brain:
                         self._turn_verbs.add("wait")
                         self._progress(wait="observe", requested_ms=cmd.args["ms"])
                         continue
-                await self._dispatch(cmd, timing, frame, assessment, plan)
+                # Every line keeps the same authority, independent of replay tracking.
+                self._dispatch_check = check
+                try:
+                    if self._dispatch_check is not None and self._stopping():
+                        self._dispatch_check.revoked = True
+                    else:
+                        await self._dispatch(cmd, timing, frame, assessment, plan)
+                finally:
+                    self._dispatch_check = None
+                if check is not None and check.revoked:
+                    for pending in assessments:
+                        pending.cancel()
+                    await asyncio.gather(*assessments, return_exceptions=True)
+                    return
                 if self.completion_trace is not None:
                     clocks = timing.clocks()
                     self._progress(
@@ -2355,25 +2428,37 @@ class Brain:
         guard = StreamGuard()
 
         async def read_stream() -> None:
-            nonlocal cut, stopped, stream
+            nonlocal stopped, stream
             # A verdict can cancel _turn after this reader was queued but before
             # _turn resumes to cancel its children. Don't open a stream in that gap.
             if (turn_task is not None and turn_task.cancelling()) or self._stopping():
                 stopped = True
                 return
+            if check is not None and (
+                not self._early_view_current(check.source, check.target, frame, [], check=check)
+                or (
+                    self._hold is None
+                    and not self._early_view_current(check.source, check.target, check.source, [], check=check)
+                )
+            ):
+                # Selection precedes asynchronous hints and AX reads.
+                if self._hold is None:
+                    check.revoked = check.retry = True
+                stopped = True
+                return
+            if local_lines or self._directory_lines:
+                stream = local_stream()
+                await consume()
+                return
             if check is not None:
-                # Frame selection precedes asynchronous hints and AX reads.
-                if not self._early_view_current(check.source, check.target, frame, check.points) or (
-                    check.replacing and not self._current_scored_view(check)
-                ):
-                    stopped = True
-                    return
-                check.started = not (local_lines or self._directory_lines)
-            stream = (
-                local_stream()
-                if local_lines or self._directory_lines
-                else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
-            )
+                check.started = True
+            with self._request(self._plan_stage):
+                stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+                await consume()
+
+        async def consume() -> None:
+            nonlocal cut, stopped
+            assert stream is not None
             line_start: float | None = None
             async for raw_chunk in stream:
                 now = self.clock.now()
@@ -2499,6 +2584,7 @@ class Brain:
             takeover.cancel()
             if replan_task:
                 replan_task.cancel()
+                await asyncio.gather(replan_task, return_exceptions=True)
             self._turn_zooms = None
             aclose = getattr(stream, "aclose", None)
             if stopped and aclose:
@@ -3129,6 +3215,8 @@ class Brain:
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
+            if self._hold is not None or self._stopping():
+                continue
             if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
                 continue
             checked_seq = f.seq
@@ -3531,6 +3619,9 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
+    def _planning_scope(self) -> object:
+        return self.client_focus() if self.cfg.app_client or self._opened is not None else None
+
     def _early_target(self, frame: Frame | None) -> tuple | None:
         if frame is None:
             return None
@@ -3541,8 +3632,11 @@ class Brain:
             self._app_window_signature(frame, include_front=include_front),
             replace(frame.display) if frame.display is not None else None,
             frame.meta.get("display"),
-            frame.meta.get("crop_region"),
+            tuple(frame.meta.get("crop_region") or ()),
             self.cfg.mode,
+            self.cfg.app_client,
+            getattr(self, "task", None),
+            self._planning_scope(),
         )
 
     def _early_view_current(
@@ -3563,13 +3657,12 @@ class Brain:
         if start is None:
             return False
         # Streams that never send metadata retain their existing, synchronous check.
-        paired = any(f.meta.get("meta_received") for f in frames)
-        if pairing is not None and not pairing.frames and not paired:
+        self._paired_frames |= any(f.meta.get("meta_received") is True for f in frames)
+        if not self._paired_frames:
             pairing = None
         frames = frames[start:]
-        if paired and (
-            getattr(self.ring, "seq", frames[-1].seq) != frames[-1].seq
-            or any(f.seq != source.seq + i for i, f in enumerate(frames))
+        if getattr(self.ring, "seq", frames[-1].seq) != frames[-1].seq or any(
+            f.seq != source.seq + i for i, f in enumerate(frames)
         ):
             return False
         check = check or self._early
@@ -3577,26 +3670,25 @@ class Brain:
             if len(frames) < len(check.frames) or any(a is not b for a, b in zip(check.frames, frames)):
                 return False
             check.frames = frames
-        if pairing is not None:
-            # Rejected metadata can pop a frame, making an older view look current again.
-            if getattr(self.ring, "seq", frames[-1].seq) != frames[-1].seq:
-                return False
-            if len(frames) < len(pairing.frames) or any(a is not b for a, b in zip(pairing.frames, frames)):
-                return False
-            pairing.frames = frames
-            if pairing.tail is not None and (
+        if (
+            pairing is not None
+            and pairing.tail is not None
+            and (
                 frames[-1] is not pairing.tail
                 or pairing.tail.jpeg != evidence.jpeg
                 or self.clock.now() >= pairing.deadline
-            ):
-                return False
+            )
+        ):
+            return False
         previous = None
         for index, frame in enumerate(frames):
             if frame.meta.get("discarded") or (self.frame_ready and not self.frame_ready(frame)):
                 return False
-            if paired and not frame.meta.get("meta_received") and pairing is None:
+            if frame.meta.get("missing_display"):
                 return False
-            if pairing is not None and not frame.meta.get("meta_received"):
+            if self._paired_frames and frame.meta.get("meta_received") is not True:
+                if pairing is None:
+                    return False
                 # This is not an exemption for image changes, even distant ones.
                 if (
                     frame is not frames[-1]
@@ -3611,7 +3703,12 @@ class Brain:
                     if self._deadline is not None:
                         pairing.deadline = min(pairing.deadline, self._deadline)
                 return True
-            if not self._shows_input(frame) or self._early_target(frame) != target:
+            if self._early_target(frame) != target:
+                return False
+            if check is not None and frame.seq in check.before_input:
+                if frame.meta.get("captured") != check.before_input[frame.seq]:
+                    return False
+            elif not self._shows_input(frame):
                 return False
             # A contradictory damage report cannot establish an update even
             # when both endpoints identify the same display.
@@ -3637,37 +3734,92 @@ class Brain:
                 previous = frame
         return previous is not None
 
-    def _current_scored_view(self, check: _EarlyCheck) -> bool:
-        """An extra request needs positive, uninterrupted evidence of the shared target."""
-        return (
-            not self._stopping()
-            and check.source is not None
-            and check.source.meta.get("meta_received") is True
-            and type(check.source.meta.get("display")) is int
-            and self._early_view_current(check.source, check.target, check.scored, [], check=check)
-        )
+    def _can_replan(self, check: _EarlyCheck) -> bool:
+        """Require positive capture provenance and uninterrupted authority for a new plan."""
+        if self.killswitch.stopped or self._out_of_time() or check.source is None:
+            return False
+        latest = self.ring.newest()
+        if not self._early_view_current(check.source, check.target, latest, [], check=check):
+            return False
+        for frame in check.frames:
+            meta = frame.meta
+            if meta.get("meta_received") is True and type(meta.get("display")) is int:
+                continue
+            # Capturer.capture_once supplies its own display. The client
+            # default display before media.frame.meta is never proof.
+            if (
+                self.cfg.app_client
+                or self.wait_frame_meta is not None
+                or "client_ts" in meta
+                or "meta_received" in meta
+                or ("backend" not in meta and not (check.reply_only and latest is check.source))
+                or not isinstance(frame.display, DisplayGeometry)
+            ):
+                return False
+        return True
 
-    def _fresh_plan_safe(self, check: _EarlyCheck, *, reply_only: bool) -> bool:
-        if (
-            not check.complete
-            or not check.commands
-            or (reply_only and not self._held_reply)
-            or not self._current_scored_view(check)
-            or not self._early_view_current(check.source, check.target, check.planned, [])
+    def _navigation_advanced(self, check: _EarlyCheck, cmd: Command) -> bool:
+        """A new page can require the same low-risk gesture. A receipt or a blink cannot prove it."""
+        before, after, planned = check.before, check.source, check.planned
+        if before is None or after is None or planned is None or before.seq >= after.seq:
+            return False
+        if not (
+            (cmd.verb == "press" and cmd.args.get("keys") in (["tab"], ["up"], ["down"], ["left"], ["right"]))
+            or cmd.verb == "scroll"
+            or (cmd.verb == "click" and cmd.args.get("count") == 1 and cmd.args.get("button") == "left")
         ):
             return False
-        # A new plan cannot repeat a sent command, even through an alias.
-        # Validate the whole replacement before releasing its first line.
-        sent = list(self._posted_inputs)
-        for cmd in check.commands:
-            if cmd.verb in ("point", "inspect"):
+        if not after.changed or self._small_change(after, before):
+            return False
+        original = self._thumb_bytes(before)
+        for frame in (after, planned):
+            pixels = self._thumb_bytes(frame)
+            if original is None or pixels is None:
                 return False
-            if cmd.verb in _NO_REPLAY:
-                key = _action_key(cmd)
-                if key in sent:
-                    return False
-                sent.append(key)
+            if sum(abs(a - b) for a, b in zip(original, pixels)) <= OSCILLATION_DIFF_MAX * len(original):
+                return False
         return True
+
+    async def _fresh_plan_safe(self, check: _EarlyCheck) -> bool:
+        if not check.complete or not check.commands or (check.reply_only and not self._held_reply):
+            return False
+        seen = []
+        for cmd in check.commands:
+            if cmd.verb == "point" and (self.pointer is None or cmd is not check.commands[0]):
+                return False
+            if cmd.verb not in _NO_REPLAY:
+                continue
+            key = _action_key(cmd)
+            if key in seen:
+                return False
+            if key in check.prior and (
+                self._early_target(check.before) != check.target
+                or not await asyncio.to_thread(self._navigation_advanced, check, cmd)
+            ):
+                return False
+            seen.append(key)
+        return True
+
+    async def _confirm_after_drain(self, check: _EarlyCheck, task: asyncio.Task[tuple[int, bool]]) -> bool:
+        """The final metadata grace starts at detection, before stream cleanup."""
+        pairing = _EarlyPairing()
+        evidence = check.scored or check.source
+
+        def current() -> bool:
+            return self._early_view_current(check.source, check.target, evidence, check.points, pairing)
+
+        valid = current()
+        await self._discard_held_turn(task)
+        if valid:
+            valid = current()
+        if valid and pairing.tail is not None and not pairing.tail.meta.get("meta_received"):
+            valid = await self._pair_early_tail(pairing.tail, pairing.deadline) and current()
+        if valid and not self._stopping():
+            return True
+        # Never turn a broken metadata tail into another upload.
+        check.retry = pairing.tail is None
+        check.reply_only = True
+        return False
 
     async def _resolve_early(
         self,
@@ -3675,123 +3827,71 @@ class Brain:
         task: asyncio.Task[tuple[int, bool]],
         turn: int,
         result: RunResult,
-        feedback: list[str],
-    ) -> tuple[asyncio.Task[tuple[int, bool]] | None, float | None]:
-        """Release a usable turn, discard it, or replace it within the same step."""
-        source, target, points = check.source, check.target, check.points
+    ) -> tuple[bool, float | None]:
+        """Only release a current plan. The main loop owns every fresh planning attempt."""
+        source, target = check.source, check.target
         threshold = self.cfg.early_done_threshold
         assert threshold is not None
 
-        def eligible(frame: Frame) -> bool:
+        def current(frame: Frame | None) -> bool:
             return self._early_view_current(source, target, frame, [])
 
-        def scored(frame: Frame) -> None:
-            check.scored = frame
-
-        def recheck_passing(frame: Frame) -> bool:
-            # A distant clock tick can be irrelevant to a click, but cannot
-            # certify text in an answer or an action without a known location.
-            return (
-                not self._extra_check_used
-                and source is not None
-                and source.meta.get("meta_received") is True
-                and type(source.meta.get("display")) is int
-                and not self._early_view_current(source, target, frame, [] if self._held_reply else points)
-            )
-
         try:
-            p = await self._early_done(accept_frame=eligible, on_score=scored, recheck_passing=recheck_passing)
-            self._progress(check="early", score=p, threshold=threshold)
-            valid = p is None or (type(p) in (int, float) and 0 <= p <= 1)
-            verified = valid and p is not None and p >= threshold
-            discard = verified and not self._held_reply
-            pairing = _EarlyPairing() if discard else None
-            evidence = check.scored or source
-            locations = [] if self._held_reply else points
-            current = valid and self._early_view_current(source, target, evidence, locations, pairing)
-            updated = not discard and current and not self._early_view_current(source, target, source, locations)
-            if updated:
-                current = p is not None and self._current_scored_view(check)
-            obsolete = updated and check.planned is not None and not eligible(check.planned)
-            if discard or not current or obsolete or self._stopping():
-                await self._discard_held_turn(task)
-                if pairing is not None and current:
-                    current = self._early_view_current(source, target, evidence, points, pairing)
-                    if current and pairing.tail is not None and not pairing.tail.meta.get("meta_received"):
-                        current = await self._pair_early_tail(
-                            pairing.tail, pairing.deadline
-                        ) and self._early_view_current(source, target, evidence, points, pairing)
-                if (
-                    self.interrupted.is_set()
-                    and (pairing is None or pairing.tail is None)
-                    and current
-                    and self._early_view_current(source, target, source, [])
-                ):
-                    check.resume = True
-                    return None, None  # the normal takeover path rechecks the screen
-                if discard and current and p is not None and not self._stopping():
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                    return None, None
-                if not (obsolete and current and not self._model_failed and self._current_scored_view(check)):
-                    return None, None
-                if check.started:
-                    if self._extra_check_used:
-                        return None, None
-                    self._extra_check_used = True
-                # The discarded stream may have advanced planned focus, held
-                # keys and the pointer. None of those predictions took effect.
-                self._focus = self._pointer_at = self._plan_app = None
-                self._hold_points.clear()
-                self._planned_held = set(self.gate.held)
-                self.feedback, self.extra_images = feedback, []
-                self._model_failed = self._no_line_turn = self._held_reply = False
-                self._turn_commands = 0
-                self._hold = asyncio.Event()
-                check = replace(check, planned=None, replacing=True, ready=asyncio.Event(), commands=[], complete=False)
-                self._early = check
-                with step_request_context(uuid.uuid4().hex, 0):
-                    task = asyncio.create_task(self._turn(turn))
-            if updated:
-                # The old request may already have used the new frame. In
-                # either case inspect all lines before allowing any input.
+            if not check.replacing:
+                p = await self._early_done(check=check)
+                self._progress(check="early", score=p, threshold=threshold)
+                if check.inconclusive or (p is not None and (type(p) not in (int, float) or not 0 <= p <= 1)):
+                    return False, None
+                if p is not None and p >= threshold:
+                    if not self._held_reply:
+                        if await self._confirm_after_drain(check, task):
+                            self._log("early_done", turn=turn, p=p)
+                            result.status, result.verified_p = "done", p
+                            result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                        return False, None
+                    check.passing = p
+                    check.reply_only = True
+            if self._stopping():
+                check.retry = self.interrupted.is_set() and not check.replacing
+                return False, None
+            p = check.passing
+            # Only a replacement or an update needs the entire plan before release.
+            if check.replacing or not current(source):
+                if not self._can_replan(check):
+                    return False, None
+                if check.planned is not None and not current(check.planned):
+                    check.retry = True
+                    return False, None
                 task.add_done_callback(lambda _: check.ready.set())
                 await check.ready.wait()
-                if not self._fresh_plan_safe(check, reply_only=verified):
-                    await self._discard_held_turn(task)
-                    return None, None
-                # An early check asks about the whole task. A lower score
-                # cannot replace the existing check of an explicit summary.
-                # For a reply with no input we can do that check before
-                # releasing the answer, on exactly the image it describes.
-                if (
-                    not verified
-                    and self.cfg.verify_done
-                    and check.commands[-1].verb == "done"
-                    and all(cmd.verb in ("answer", "el_answer", "say", "done") for cmd in check.commands)
-                ):
-                    summary = check.commands[-1].args["text"] or "done"
-                    p = await self._verify_done(summary)
-                    self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
+                if self._stopping() or not current(check.planned):
+                    check.retry = not (check.replacing and self.interrupted.is_set())
+                    return False, None
+                if not await self._fresh_plan_safe(check):
+                    return False, None
+                # An explicit summary asks a different question. A superseded
+                # score cannot authorize the new answer, even on the same display.
+                if check.passing is None or not current(check.scored):
+                    p = None
                     if (
-                        p is None
-                        or type(p) not in (int, float)
-                        or not self.cfg.done_threshold <= p <= 1
-                        or not self._current_scored_view(check)
+                        self.cfg.verify_done
+                        and check.commands[-1].verb == "done"
+                        and all(cmd.verb in ("answer", "el_answer", "say", "done") for cmd in check.commands)
                     ):
-                        await self._discard_held_turn(task)
-                        return None, None
-                    verified = True
-            check.guarded = updated
+                        p = await self._verify_done(check.commands[-1].args["text"] or "done")
+                        self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
+                        if p is None or type(p) not in (int, float) or not self.cfg.done_threshold <= p <= 1:
+                            return False, None
+                if self._stopping() or not current(check.planned):
+                    check.retry = True
+                    return False, None
             assert self._hold is not None
             self._hold.set()
             self._hold = None
-            return task, p if verified else None
-        except BaseException:
+            return True, p
+        finally:
             if self._hold is not None:
                 await self._discard_held_turn(task)
-            raise
 
     async def _pair_early_tail(self, tail: Frame, deadline: float) -> bool:
         remaining = deadline - self.clock.now()
@@ -3814,20 +3914,28 @@ class Brain:
         try:
             await asyncio.gather(task, return_exceptions=True)
         finally:
+            if self._early is not None and self._early.started:
+                self._discarded_plans += 1
             self._hold = None
 
     async def _early_done(
         self,
         *,
         accept_frame: Callable[[Frame], bool] | None = None,
-        on_score: Callable[[Frame], None] | None = None,
-        recheck_passing: Callable[[Frame], bool] | None = None,
+        check: _EarlyCheck | None = None,
+        stage: str = "early",
     ) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
+
+        def eligible(candidate: Frame) -> bool:
+            return (accept_frame is None or accept_frame(candidate)) and (
+                check is None or self._early_view_current(check.source, check.target, candidate, [], check=check)
+            )
+
         frame = self.ring.newest()
-        if frame is None or not self._shows_input(frame) or (accept_frame is not None and not accept_frame(frame)):
+        if frame is None or not self._shows_input(frame) or not eligible(frame):
             return None
         if self._app_check():
             return 0.0
@@ -3836,12 +3944,15 @@ class Brain:
                 return 0.0
             self._last_check_seq = frame.seq
         state = await self._app_state(frame, wait_s=self._app_state_wait_s)
-        if self._stopping() or self._frames_held_now():
+        if self._stopping() or self._frames_held_now() or not eligible(frame):
             return None
 
         async def _judge(target_frame: Frame, app_state: str) -> float | None:
+            if check is not None:
+                check.scored = target_frame
             answers = await self._decide(
                 [dq.step_done()],
+                stage=stage if target_frame is frame else stage + "_recheck",
                 text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
                 + ("\n" + NAVIGATION_CHECK if self._navigation else "")
                 + app_state,
@@ -3849,8 +3960,6 @@ class Brain:
             )
             if not answers or answers[0].probability is None:
                 return None
-            if on_score is not None:
-                on_score(target_frame)
             if type(answers[0].probability) not in (int, float):
                 return float("nan")
             self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
@@ -3862,31 +3971,38 @@ class Brain:
         if p is not None and (type(p) not in (int, float) or not 0 <= p <= 1):
             return p
         passing = p is not None and p >= need
-        if not self._stopping() and not self._frames_held_now() and not self._app_check():
-            latest = self.ring.newest()
-            if (
-                latest is not None
-                and latest.seq > frame.seq
-                and latest.jpeg != frame.jpeg
-                and self._shows_input(latest)
-                and (accept_frame is None or accept_frame(latest))
-                and (not passing or (recheck_passing is not None and recheck_passing(frame)))
-            ):
-                if self._observing:
-                    self._last_check_seq = latest.seq
-                latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
-                if (
-                    not self._stopping()
-                    and not self._frames_held_now()
-                    and not self._app_check()
-                    and (accept_frame is None or accept_frame(latest))
-                ):
-                    if passing:
-                        self._extra_check_used = True
-                    rechecked = await _judge(latest, latest_state)
-                    if passing or rechecked is not None:
-                        p = rechecked
-        return p
+        latest = self.ring.newest()
+        if (
+            self._stopping()
+            or self._frames_held_now()
+            or self._app_check()
+            or latest is None
+            or latest.seq <= frame.seq
+            or latest.jpeg == frame.jpeg
+            or not self._shows_input(latest)
+            or not eligible(latest)
+        ):
+            return p
+        if check is not None and (passing or self.cfg.app_client) and not self._can_replan(check):
+            return p
+        if passing and (
+            check is None
+            or self._early_view_current(
+                check.source, check.target, frame, [] if self._held_reply else check.points, check=check
+            )
+        ):
+            return p
+        # At most one newer score per check. A passing score that lost its
+        # evidence must never survive an inconclusive recheck.
+        if self._observing:
+            self._last_check_seq = latest.seq
+        latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
+        if self._stopping() or self._frames_held_now() or self._app_check() or not eligible(latest):
+            return p
+        rechecked = await _judge(latest, latest_state)
+        if passing and rechecked is None and check is not None:
+            check.inconclusive = True
+        return rechecked if passing or rechecked is not None else p
 
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
@@ -3904,14 +4020,29 @@ class Brain:
         if frame is None or not self._shows_input(frame):
             return None
 
+        # A replacement that acted has its own new post-input evidence.
+        # A pure held reply remains bound to its actual planning image.
+        check = self._early
+        if check is None and (self._plan_stage == "replan" or frame.meta.get("meta_received")):
+            check = _EarlyCheck(frame, self._early_target(frame), [])
+
+        def eligible(candidate: Frame) -> bool:
+            return (
+                not self._stopping()
+                and not self._frames_held_now()
+                and (
+                    check is None
+                    or self._early_view_current(check.source, check.target, check.planned or candidate, [], check=check)
+                )
+            )
+
         async def _judge(target_frame: Frame) -> float | None:
             app_state = await self._app_state(target_frame)
-            if self._stopping() or self._frames_held_now():
-                return None
-            if self._early is not None and not self._current_scored_view(self._early):
+            if not eligible(target_frame):
                 return None
             answers = await self._decide(
                 [dq.step_done()],
+                stage="explicit" if target_frame is frame else "explicit_recheck",
                 text=(
                     f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
                     if self._navigation
@@ -3923,6 +4054,8 @@ class Brain:
             if not answers or answers[0].probability is None:
                 return None
             score = answers[0].probability
+            if type(score) not in (int, float) or not 0 <= score <= 1 or not eligible(target_frame):
+                return None
             self.print(f"step_done p={score:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
             return score
 
@@ -3965,6 +4098,8 @@ class Brain:
         through the deadline, the input release and the watcher drain."""
         with self.acting():
             result = RunResult("max_turns")
+            self._request_ms = {}
+            self._discarded_plans = 0
             # The CLI has no enclosing session deadline. A single turn can stall
             # during streaming, dispatch or verification, before the next check.
             deadline = asyncio.timeout(self.cfg.max_seconds)
@@ -3979,7 +4114,8 @@ class Brain:
             finally:
                 expired = deadline.expired() or self._out_of_time()
                 self._deadline = None
-                self._posted_inputs.clear()
+                self._early = None
+                self._turn_inputs.clear()
                 for w in self._watchers:
                     w.cancel()
                 try:
@@ -3999,8 +4135,12 @@ class Brain:
                     )
                 else:
                     result = RunResult("timeout", turns=result.turns, commands=count)
+            result.request_ms = self._request_ms
+            result.discarded_plans = self._discarded_plans
             self._trace_turn = result.turns
-            self._progress(status=result.status)
+            self._progress(
+                status=result.status, planner_requests=result.planner_requests, discarded=result.discarded_plans
+            )
             result.timings = self.timings
             result.progress_actions = list(self._progress_actions[-12:])
             for t in self.timings:
@@ -4080,7 +4220,9 @@ class Brain:
             )
         # The planning frame can already have lost its timestamp. Learn the
         # stream clock once from the retained history, before input can evict it.
-        self._timed_frames = any(type(f.meta.get("captured")) in (int, float) for f in self.ring.latest(1 << 16))
+        history = self.ring.latest(1 << 16)
+        self._paired_frames = any(f.meta.get("meta_received") is True for f in history)
+        self._timed_frames = any(type(f.meta.get("captured")) in (int, float) for f in history)
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         hard_limit = max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
@@ -4095,8 +4237,8 @@ class Brain:
         self._task_done_count = 0
         self._oscillation_streak = 0
         self._last_early_checked_turn = 0
-        self._extra_check_used = False
-        self._posted_inputs.clear()
+        pending: _EarlyCheck | None = None
+        unsent_changes = 0
         if track_state_history:
             initial_frame = self.ring.newest() or first
             self._state_history = [
@@ -4120,16 +4262,24 @@ class Brain:
                 break
             if self._out_of_time():
                 break
+            if self._plans_used() >= self._turn_budget and not (reread or blip_retried):
+                break
             if self.interrupted.is_set():
                 await self._let_go_before_exit("interrupted")
-                released = self.executor.release_all()
-                if released:
-                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                released_events = self.executor.release_all()
+                if released_events:
+                    self.print(f"released held input: {' '.join(e.describe() for e in released_events)}")
                 self.print("interrupted: waiting for the user to be idle for 1.5 s")
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
+            if self.killswitch.stopped:
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if pending is not None and not self._can_replan(pending):
+                result.status, result.error = "unverified", "The shared target is no longer available."
+                break
             if (why := await self._wait_frames()) is not None:
                 if self.killswitch.stopped:
                     result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -4140,7 +4290,8 @@ class Brain:
             turn += 1
             self._trace_turn = turn
             self._progress(phase="plan", frame=getattr(self.ring.newest(), "seq", None))
-            early_points = None
+            first = self.ring.newest()
+            self._early, pending = pending, None
             early_verified_p: float | None = None
             if (
                 self._turn_mutated
@@ -4150,11 +4301,20 @@ class Brain:
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
             ):
-                # Overlap: the planner starts on the same frame while step_done
-                # judges it; the planner's commands wait for the answer.
+                self._early = _EarlyCheck(first, self._early_target(first), self._turn_points, prior=self._turn_inputs)
+                if (
+                    len(self._turn_inputs) == 1
+                    and self._turn_acted > 0
+                    and not (self._turn_high_risk or self._turn_had_error or self._turn_gap or self._repeat_streak)
+                    and self._moved_since_mutation(self._last_posted_client_t)
+                ):
+                    self._early.before = self._turn_frames[self._turn_acted - 1]
+            if self._early is not None:
                 self._held_reply = False
                 self._hold = asyncio.Event()
-                early_points = self._turn_points
+            else:
+                result.turns = turn
+            self._turn_inputs = []
             self._copied_this_turn = False
             self._turn_mutated = False
             self._refused_turn = False
@@ -4164,11 +4324,6 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._turn_points, self._repeat_blocked = [], [], []
-            first = self.ring.newest()
-            if early_points is not None:
-                self._early = _EarlyCheck(first, self._early_target(first), early_points)
-            else:
-                result.turns = turn
             elem_before = self._element_signature(first) if can_auto_extend else None
             app_before = self._app_window_signature(first) if can_auto_extend else None
             actions_before = self._actions_run
@@ -4186,39 +4341,28 @@ class Brain:
             if step_request_id is None:
                 step_request_id = uuid.uuid4().hex
                 step_attempt = 0
+            if blip_retried or reread:
+                self._plan_stage = "transport_retry" if blip_retried else "unreadable_retry"
+            else:
+                self._plan_stage = "replan" if self._early and self._early.replacing else "plan"
             with step_request_context(step_request_id, step_attempt):
                 turn_task = asyncio.create_task(self._turn(turn))
-            checked = None
-            if self._early is not None:
-                try:
-                    usable, early_verified_p = await self._resolve_early(
-                        self._early, turn_task, turn, result, feedback_before
-                    )
-                    checked = self._early
-                finally:
-                    self._early = None
-                if usable is None:
-                    if self.killswitch.stopped:
-                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
-                    elif result.status != "done":
-                        if self.interrupted.is_set() and checked.resume:
-                            continue
-                        result.status = "unverified"
-                        result.error = "The view changed during verification. Check the result before retrying."
-                    break
-                if checked.guarded and checked.planned is not None:
-                    # Progress belongs to the released view. A load that
-                    # preceded this plan was not caused by its actions.
-                    first = checked.planned
-                    self._turn_frames = [first]
-                    changes0 = getattr(self.ring, "changes", None)
-                    if can_auto_extend:
-                        elem_before = self._element_signature(first)
-                        app_before = self._app_window_signature(first)
-                result.turns = turn
-                turn_task = usable
+            checked = self._early
+            released = True
+            if checked is not None:
+                released, early_verified_p = await self._resolve_early(checked, turn_task, turn, result)
+                if released:
+                    # Attribute progress only to the actual released view.
+                    if checked.planned is not None and checked.planned is not first:
+                        first = checked.planned
+                        self._turn_frames = [first]
+                        changes0 = getattr(self.ring, "changes", None)
+                        if can_auto_extend:
+                            elem_before = self._element_signature(first)
+                            app_before = self._app_window_signature(first)
+                    result.turns = turn
             try:
-                n, stopped = await turn_task
+                n, stopped = await turn_task if released else (0, True)
             except Exception as exc:
                 if self.killswitch.stopped and self._model_failed and isinstance(exc, ProviderError):
                     # A stop can close the stream before its final marker arrives.
@@ -4283,13 +4427,62 @@ class Brain:
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
-            if checked is not None and checked.revoked:
+            finally:
+                self._early = None
+            if checked is not None and stopped and not checked.started and not n and self._stopping():
+                checked.revoked = True
+            if checked is not None and (not released or checked.revoked):
+                sent = sum(t.turn == turn and not t.extra.get("skipped") for t in self.timings)
+                if sent:
+                    result.commands += sent
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    else:
+                        result.status = "unverified"
+                        result.error = "A command was already sent. Check the result before retrying."
+                    break
                 result.turns = turn - 1
+                if checked.revoked:
+                    self._discarded_plans += int(checked.started)
                 if self.killswitch.stopped:
                     result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
-                else:
-                    result.status = "unverified"
-                    result.error = "The view changed before the next action. Check the result before retrying."
+                    break
+                if result.status == "done":
+                    break
+                # A stream that opened has spent its request. Bound even
+                # repeated changes during setup, before any stream opens.
+                unsent_changes += int(not checked.started)
+                if self.interrupted.is_set():
+                    checked.reply_only = True
+                    checked.passing = None
+                if (
+                    checked.retry
+                    and not self._model_failed
+                    and self._plans_used() < self._turn_budget
+                    and unsent_changes < self._turn_budget
+                    and self._can_replan(checked)
+                ):
+                    pending = _EarlyCheck(
+                        checked.source,
+                        checked.target,
+                        checked.points,
+                        frames=checked.frames,
+                        replacing=True,
+                        reply_only=checked.reply_only,
+                        prior=checked.prior,
+                        before=checked.before,
+                        scored=checked.scored,
+                        passing=checked.passing,
+                    )
+                    self._focus = self._pointer_at = self._plan_app = None
+                    self._hold_points.clear()
+                    self._planned_held = set(self.gate.held)
+                    self.feedback, self.extra_images = feedback_before, []
+                    step_request_id = None
+                    turn -= 1
+                    continue
+                result.status = "unverified"
+                result.error = "The view changed during verification. Check the result before retrying."
                 break
             reread = blip_retried = False
             step_request_id = None
@@ -4408,6 +4601,9 @@ class Brain:
                 if p is None and self.cfg.verify_done:
                     p = await self._verify_done(summary)
                     self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 result.verified_p = p
                 if self.cfg.verify_done and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -4492,7 +4688,8 @@ class Brain:
                     )
                 else:
                     self._oscillation_streak = 0
-            if turn >= self._turn_budget:
+            if turn >= self._turn_budget or self._plans_used() >= self._turn_budget:
+                last: _EarlyCheck | None = None
                 # Before terminating with max_turns (or spending an extra turn
                 # beyond the soft limit), run one read-only completion check on
                 # the settled screen when the final turn acted without `done`.
@@ -4507,7 +4704,14 @@ class Brain:
                 ):
                     self._app_state_wait_s = 0.0 if can_auto_extend else 0.2
                     try:
-                        p = await self._early_done()
+                        source = self.ring.newest()
+                        last = _EarlyCheck(source, self._early_target(source), self._turn_points)
+                        p = await self._early_done(check=last, stage="last")
+                        valid = not self._stopping() and self._early_view_current(
+                            source, last.target, last.scored or source, last.points, check=last
+                        )
+                        if not valid:
+                            p = None
                     finally:
                         self._app_state_wait_s = 0.0
                     self._last_early_checked_turn = turn
@@ -4515,12 +4719,17 @@ class Brain:
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                         break
-                    if p is not None and p >= self.cfg.early_done_threshold:
+                    if self.interrupted.is_set():
+                        break  # the final turn cannot resume or extend after takeover
+                    if not valid or last.inconclusive:
+                        result.status, result.error = "unverified", "The last input could not be verified."
+                        break
+                    if p is not None and type(p) in (int, float) and self.cfg.early_done_threshold <= p <= 1:
                         self._log("last_turn_done", turn=turn, p=p)
                         result.status, result.verified_p = "done", p
                         result.summary = f"verified complete by step_done (p={p:.2f}) after final turn"
                         break
-                if self._turn_budget < hard_limit:
+                if turn >= self._turn_budget and self._turn_budget < hard_limit:
                     can_extend, reason = await self._assess_extension(
                         actions_before=actions_before,
                         changes0=changes0,
@@ -4533,6 +4742,19 @@ class Brain:
                         app_after=app_after,
                         frame_after=frame_after,
                     )
+                    # Progress analysis may itself yield. Its result is only
+                    # applicable to the target on which the check just ran.
+                    if (
+                        can_extend
+                        and last is not None
+                        and (
+                            self._stopping()
+                            or not self._early_view_current(
+                                last.source, last.target, self.ring.newest(), [], check=last
+                            )
+                        )
+                    ):
+                        can_extend, reason = False, "target_changed"
                     if can_extend:
                         self._turn_budget += 1
                         result.extensions += 1
@@ -4554,6 +4776,8 @@ class Brain:
                             reason=reason,
                         )
                         self._progress(extend_denied=reason)
+                elif turn < self._turn_budget:
+                    result.stop_detail = "request_budget"
                 elif hard_limit > self.cfg.max_turns:
                     result.stop_detail = "hard_limit"
             if track_state_history:

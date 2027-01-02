@@ -17,6 +17,9 @@
   ],
   "rejected": [
     "agent.trace agent=stardive ev=timing step_cause=private_label",
+    "agent.trace agent=stardive ev=timing step_cause=replan",
+    "agent.trace agent=planner ev=step request_ms=20",
+    "agent.trace agent=planner ev=turn_end planner_requests=3",
     "agent.trace agent=stardive ev=timing step_cause=10,20",
     "agent.trace agent=stardive ev=timing step_cause=inspect step_cause=wait",
     "agent.trace agent=stardive ev=timing step_cause=wait args=private_label",
