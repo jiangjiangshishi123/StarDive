@@ -774,6 +774,53 @@
           "tests/test_client_contract.py"
         ]
       }
+    },
+    {
+      "id": "CAP-AX-INSPECT-01",
+      "area": "protocol",
+      "rule": "R-AX-INSPECT-01",
+      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, and Raixis gateway raixis:qwen4-35b-a3b / advisor_provider routing (CWD_CONFIG_UNTRUSTED, official build validation, and dual-client Raixis disclosure parity).",
+      "brain": {
+        "code": [
+          "src/freefall/stardive/ax_inspect.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/stardive/slow_brain.py",
+          "src/freefall/stardive/context.py",
+          "src/freefall/config.py",
+          "src/freefall/raixis_auth.py"
+        ],
+        "tests": [
+          "tests/test_local_ax_inspect_summary.py",
+          "tests/test_raixis_qwen4_gateway.py",
+          "tests/test_smart_memory_and_slowbrain.py",
+          "tests/test_realtime_inspect_roi.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/LiveSupport.swift",
+          "app/Sources/FreefallCore/RaixisAuth.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/AXReadTests.swift",
+          "app/Tests/FreefallCoreTests/RaixisAuthTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows/src/win/ax.rs",
+          "clients/windows/src/uia.rs",
+          "clients/core/src/disclosure.rs"
+        ],
+        "tests": [
+          "clients/windows/src/uia.rs",
+          "clients/core/src/disclosure.rs",
+          "tests/test_client_contract.py"
+        ]
+      }
     }
   ]
 }

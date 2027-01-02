@@ -173,6 +173,7 @@ from freefall.stardive.focus_policy import (
     should_block_type_in_subject_field,
     should_block_user_utterance_echo_in_type,
 )
+from freefall.stardive.ax_inspect import fetch_local_ax_summary
 from freefall.stardive.long_term_memory import (
     LONG_TERM_MEMORY_VFS_PATH,
     distill_memories_with_llm,
@@ -185,7 +186,9 @@ from freefall.stardive.slow_brain import (
     is_slow_brain_qa_intent,
     needs_hires_screen_for_qa,
     resolve_slow_brain_provider,
+    resolve_visual_advisor_provider,
     run_slow_brain_answer,
+    select_reasoning_effort,
     should_auto_insert_slow_reply,
 )
 from freefall.stardive.progress import TaskProgress, action_command_signature
@@ -435,6 +438,50 @@ _STRATEGY_ADVISOR_SYSTEM_PROMPT = (
     "3) 避开位置（明确不要点的误区或无效区域）。\n"
     "严禁输出客套话或长篇大论。"
 )
+_SILENT_DUPLEX_RESUME_HINT = (
+    "[全双工续跑] 受打断影响的后续动作已跳过，所有按住的按键已释放；"
+    "请直接基于当前最新画面和已生效约束静默继续未完成任务，不要重放已跳过动作，也不要重复解释。"
+)
+_XLOW_REASONING_HINT = (
+    "[思考档位:xlow] 先用一行 `think ...` 简短核对步骤或勾选条件，再立即输出动作。"
+)
+_AX_INSPECT_TIMEOUT_S = 0.18
+
+
+def _format_step_timeline_line(
+    now_mono: float,
+    turn_start_mono: float,
+    last_shown_frame_mono: float | None,
+    last_dispatched_action_mono: float | None,
+    frame_age_ms: float | None = None,
+) -> str:
+    """Format a compact 1-line temporal header for step observations.
+
+    Emitted on step >= 1 (whenever a prior frame or external action timestamp exists)
+    or on step 0 when `frame_age_ms >= 150`. Returns empty string on fresh step 0 frames.
+    """
+    has_frame_age = (
+        isinstance(frame_age_ms, (int, float))
+        and not isinstance(frame_age_ms, bool)
+        and math.isfinite(frame_age_ms)
+        and frame_age_ms >= 150.0
+    )
+    if last_shown_frame_mono is None and last_dispatched_action_mono is None and not has_frame_age:
+        return ""
+    elapsed_s = max(0.0, float(now_mono) - float(turn_start_mono))
+    parts: list[str] = [f"t=+{elapsed_s:.1f}s"]
+
+    def _fmt_ms(ms_val: float) -> str:
+        ms = max(0, int(round(max(0.0, ms_val))))
+        return f"+{ms}ms" if ms < 10_000 else f"+{ms / 1000.0:.1f}s"
+
+    if last_shown_frame_mono is not None:
+        parts.append(f"帧间隔 {_fmt_ms((float(now_mono) - float(last_shown_frame_mono)) * 1000.0)}")
+    if last_dispatched_action_mono is not None:
+        parts.append(f"距上次动作 {_fmt_ms((float(now_mono) - float(last_dispatched_action_mono)) * 1000.0)}")
+    if has_frame_age:
+        parts.append(f"帧龄 {_fmt_ms(float(frame_age_ms))}")
+    return f"[时间线 {' | '.join(parts)}]"
 _ZH_CLICK_COUNT_MAP = {
     "二": 2,
     "两": 2,
@@ -2524,6 +2571,7 @@ class QwenDirectLiveAgent:
         self._session_constraints: list[tuple[str, float]] = []
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
+        self._pending_silent_resume: bool = False
         self._last_takeover_scope: str = ""
         self._in_readonly_slow_brain: bool = False
         self._in_background_slow_brain: bool = False
@@ -2604,6 +2652,7 @@ class QwenDirectLiveAgent:
             "barge_aborts": 0,
             "idle_farfield_filtered": 0,
             "strategy_advisor_calls": 0,
+            "ax_inspect_hits": 0,
             "takeovers": 0,
             "ttfts_ms": deque(maxlen=200),
             "stage_timings": deque(maxlen=200),
@@ -2623,6 +2672,64 @@ class QwenDirectLiveAgent:
         if self.adapter.hosted_session is None and self.adapter.api_key in ("", "offline", "test-key", "sk-test-only"):
             return None
         return resolve_slow_brain_provider(self.s)
+
+    def _resolve_visual_advisor(self) -> Any | None:
+        if self._slow_provider is not None:
+            return resolve_visual_advisor_provider(self.s, explicit_provider=self._slow_provider)
+        cfg = getattr(self.s, "cfg", None)
+        raw_cfg_advisor = getattr(cfg, "advisor_provider", "") if cfg is not None else ""
+        has_advisor_spec = bool(
+            (os.environ.get("STARDIVE_ADVISOR_MODEL") or "").strip()
+            or (isinstance(raw_cfg_advisor, str) and raw_cfg_advisor.strip())
+        )
+        if not has_advisor_spec:
+            if not isinstance(self.adapter, QwenRealtimeAdapter):
+                return None
+            if self.adapter.hosted_session in ("offline", "fixture"):
+                return None
+            if self.adapter.hosted_session is None and self.adapter.api_key in ("", "offline", "test-key", "sk-test-only"):
+                return None
+        return resolve_visual_advisor_provider(self.s)
+
+    async def _await_ax_summary_fail_open(self, ax_task: asyncio.Task[Any] | None) -> str:
+        """Await a bounded local AX summary task strictly fail-open and cancellation-safe."""
+        if ax_task is None:
+            return ""
+        if self._cancel_event.is_set() or self._closed:
+            if not ax_task.done():
+                ax_task.cancel()
+            with suppress(BaseException):
+                await ax_task
+            return ""
+        cancel_waiter = asyncio.create_task(self._cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {ax_task, cancel_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if ax_task in done and not ax_task.cancelled():
+                if ax_task.exception() is None:
+                    summary = ax_task.result()
+                    if summary is not None and getattr(summary, "block", ""):
+                        return str(summary.block)
+        except asyncio.CancelledError:
+            if not ax_task.done():
+                ax_task.cancel()
+            with suppress(BaseException):
+                await ax_task
+            raise
+        except Exception:
+            return ""
+        finally:
+            if not cancel_waiter.done():
+                cancel_waiter.cancel()
+                with suppress(BaseException):
+                    await cancel_waiter
+        return ""
 
     def _mark_recent_sensitive(
         self, kind: Literal["spend", "delete"], *, now: float | None = None
@@ -2726,8 +2833,11 @@ class QwenDirectLiveAgent:
     def _clear_session_constraints(self) -> None:
         self._session_constraints.clear()
 
+    def _active_session_constraints(self, *, now: float | None = None) -> list[str]:
+        return self._prune_session_constraints(now=now)
+
     def _active_session_constraints_text(self, *, now: float | None = None) -> str:
-        items = self._prune_session_constraints(now=now)
+        items = self._active_session_constraints(now=now)
         return "；".join(items) if items else ""
 
     def _format_session_constraints_block(self, *, now: float | None = None) -> str:
@@ -2768,6 +2878,7 @@ class QwenDirectLiveAgent:
         self._clear_recent_sensitive()
         self._recent_live_room_until = 0.0
         self._clear_session_constraints()
+        self._pending_silent_resume = False
         self.context.isolate_dialogue_history()
         self.context.begin_isolated_task()
         self.context.retire_previous_items = True
@@ -2815,9 +2926,10 @@ class QwenDirectLiveAgent:
         recent_receipts: Sequence[str] = (),
         avoid_summary: str = "",
         constraints_text: str = "",
+        local_ax_summary: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> str:
-        """On-demand visual strategy advisor backed by `resolve_slow_brain_provider` (0ms on normal tasks)."""
+        """On-demand visual strategy advisor backed by `resolve_visual_advisor_provider` (0ms on normal tasks)."""
         if (
             frame is None
             or self._closed
@@ -2827,7 +2939,7 @@ class QwenDirectLiveAgent:
             return ""
         if frame.meta.get("discarded") or self.s.frame_hold(frame) is not None:
             return ""
-        provider = self._resolve_slow_brain()
+        provider = self._resolve_visual_advisor()
         if provider is None or not getattr(provider, "supports_images", False):
             return ""
         stream_fn = getattr(provider, "stream", None)
@@ -2841,6 +2953,8 @@ class QwenDirectLiveAgent:
             user_lines.append("最近动作回执：" + "；".join(recent_receipts[-4:])[:240])
         if avoid_summary.strip():
             user_lines.append(f"当前异常/避开提示：{avoid_summary.strip()[:240]}")
+        if local_ax_summary.strip():
+            user_lines.append(local_ax_summary.strip()[:900])
         user_lines.append("请结合附带的整屏高清画面，按 0-1000 归一化坐标给出简明策略建议。")
         messages = [
             Message("system", _STRATEGY_ADVISOR_SYSTEM_PROMPT),
@@ -5166,6 +5280,7 @@ class QwenDirectLiveAgent:
             self.replay.detail("speech_skip", speech=speech, reason=reason)
 
     def _stop_pending_resume(self) -> None:
+        self._pending_silent_resume = False
         # Local stop decisions can finish before any transcript reaches the turn.
         if self.s.live is self and getattr(self.s, "awaiting_resume_reply", False):
             from freefall.stardive.agent_os.takeover_resume import NackReason
@@ -5183,6 +5298,7 @@ class QwenDirectLiveAgent:
         if stop:
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._pending_silent_resume = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
             self._clear_in_flight_self_quit()
@@ -5368,6 +5484,7 @@ class QwenDirectLiveAgent:
         self._pending_confirm = None
         self._checkpoint_paused = False
         self._takeover_paused = False
+        self._pending_silent_resume = False
         self._last_takeover_scope = ""
         self._opened = None
         self._opened_windows_wire = None
@@ -5424,6 +5541,7 @@ class QwenDirectLiveAgent:
             self._voice_question = ""
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._pending_silent_resume = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
             self._awaiting_ask_reply = False
@@ -5680,6 +5798,7 @@ class QwenDirectLiveAgent:
         if not takeover_input:
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._pending_silent_resume = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
             self._clear_in_flight_self_quit()
@@ -6873,10 +6992,13 @@ class QwenDirectLiveAgent:
     ) -> None:
         if stop and audio_pcm:
             self._voice_question = ""
+            self._pending_silent_resume = False
             if not self._closed and not self.s.stopping:
                 await self.s.label("Listening")
             self._busy = False
             return
+        if not stop:
+            self._last_barge_was_stop = False
         if interrupted and not user_note:
             user_note = (
                 "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
@@ -6992,6 +7114,12 @@ class QwenDirectLiveAgent:
             await self.s.emit("live.activity", who="user", active=False)
         await self.s.label("Working")
         turn_t0 = time.monotonic()
+        turn_start_mono = turn_t0
+        last_shown_frame_mono: float | None = None
+        last_dispatched_action_mono: float | None = None
+        step_stall_streak = 0
+        prev_watchdog_triggered = False
+        step_ax_task: asyncio.Task[Any] | None = None
         turn_in = "voice" if audio_pcm else ("text" if text_input else "wake")
         turn_steps = 0
         turn_cruise = 0
@@ -7330,6 +7458,7 @@ class QwenDirectLiveAgent:
                             await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
                 self._checkpoint_paused = False
                 self._takeover_paused = False
+                self._pending_silent_resume = False
                 self._inspect_next_turn = None
                 self._pending_ask_options.clear()
                 self._awaiting_ask_reply = False
@@ -7625,6 +7754,11 @@ class QwenDirectLiveAgent:
         pending_options = list(self._pending_ask_options)
         if audio_pcm or text_input:
             self._pending_ask_options.clear()
+        had_active_goal_before_turn = bool(
+            self.context.active_primary_goal_text or self._has_resumable_voice_goal()
+        )
+        resuming_checkpoint = False
+        is_voice_resume = False
         new_task = False
         confirm_reply = (user_note if text_input else local_transcript).strip()
         if not confirm_reply and native_vad_turn is not None:
@@ -7843,6 +7977,34 @@ class QwenDirectLiveAgent:
                     self._takeover_paused = was_takeover_paused
         if new_task or not is_checkpoint_resume_phrase(user_note if text_input else local_transcript):
             pending_click = None
+        turn_resume_check_text = (user_note if text_input else (voice_text or local_transcript or "")).strip()
+        turn_is_explicit_stop = bool(
+            stop
+            or (
+                turn_resume_check_text
+                and (is_stop(turn_resume_check_text) or is_abort_phrase(turn_resume_check_text))
+            )
+        )
+        is_mid_task_correction = bool(
+            had_active_goal_before_turn
+            and turn_resume_check_text
+            and not turn_is_explicit_stop
+            and classify_utterance(turn_resume_check_text, has_active_goal=True) == "correction"
+            and not self.context.retire_previous_items
+        )
+        if turn_is_explicit_stop or declining or approving_self_quit_direct or (new_task and not is_mid_task_correction):
+            self._pending_silent_resume = False
+        elif (
+            (interrupted and not stop and not is_self_quit_intent(turn_resume_check_text))
+            or (
+                was_takeover_paused
+                and (resuming_checkpoint or is_voice_resume or (bool(text_continues_task) and not new_task))
+            )
+            or is_mid_task_correction
+        ):
+            self._pending_silent_resume = True
+        if self._pending_silent_resume and self._held_keys:
+            await self._release_held_keys()
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         if (
@@ -8540,7 +8702,21 @@ class QwenDirectLiveAgent:
                     step_roi_request: _InspectROIRequest | None = None
                     step_requested_region = None
                     native_roi_frame = None
+                    step_ax_task_crop: tuple[float, float, float, float] | None = None
+                    step_ax_task_launched = False
+                    if step_ax_task is not None:
+                        if not step_ax_task.done():
+                            step_ax_task.cancel()
+                        with suppress(BaseException):
+                            await step_ax_task
+                        step_ax_task = None
                     if next_tier == "inspect":
+                        can_ax_query = (
+                            "ax.query" in getattr(self.s, "capabilities", ())
+                            and self.s.frame_hold(raw_frame) is None
+                            and not self._cancel_event.is_set()
+                            and not self._closed
+                        )
                         if will_reset_ws:
                             viewport_stack.clear()
                         if next_inspect_roi is not None and not will_reset_ws and self._has_crop_context():
@@ -8578,6 +8754,22 @@ class QwenDirectLiveAgent:
                                             phys_w, phys_h, step_roi_request.focus
                                         )
                             step_requested_region = req_region
+                            if can_ax_query:
+                                step_ax_task_crop = (
+                                    float(req_region[0]),
+                                    float(req_region[1]),
+                                    float(req_region[2]),
+                                    float(req_region[3]),
+                                )
+                                step_ax_task = asyncio.create_task(
+                                    fetch_local_ax_summary(
+                                        self.s,
+                                        raw_frame,
+                                        crop_region=step_ax_task_crop,
+                                        timeout_s=_AX_INSPECT_TIMEOUT_S,
+                                    )
+                                )
+                                step_ax_task_launched = True
                             native_roi_frame, raw_frame = await self._request_roi_frame(
                                 raw_frame, req_region, authority=turn_authority
                             )
@@ -8607,6 +8799,17 @@ class QwenDirectLiveAgent:
                             if self._cancel_event.is_set() or self._closed:
                                 break
                         else:
+                            if can_ax_query and step_roi_request is None:
+                                step_ax_task_crop = None
+                                step_ax_task = asyncio.create_task(
+                                    fetch_local_ax_summary(
+                                        self.s,
+                                        raw_frame,
+                                        crop_region=None,
+                                        timeout_s=_AX_INSPECT_TIMEOUT_S,
+                                    )
+                                )
+                                step_ax_task_launched = True
                             hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
                             step_hires = self._last_hires_status
                             if self._cancel_event.is_set() or self._closed:
@@ -8934,6 +9137,91 @@ class QwenDirectLiveAgent:
                     prev_step_crop_active = step_crop_active
                 step_review = _strip_fullscreen_review_lines(review) if step_crop_active else review
                 observed_frame = native_roi_frame or raw_frame
+                ax_summary_block = ""
+                if (
+                    step_tier == "inspect"
+                    and not audio_only_confirm_step
+                    and "ax.query" in getattr(self.s, "capabilities", ())
+                    and self.s.frame_hold(observed_frame) is None
+                    and not self._cancel_event.is_set()
+                    and not self._closed
+                ):
+                    crop_matches_task = step_ax_task_launched and (
+                        (step_ax_task_crop is None and step_crop_region is None)
+                        or (
+                            step_ax_task_crop is not None
+                            and step_crop_region is not None
+                            and all(
+                                abs(float(step_ax_task_crop[i]) - float(step_crop_region[i])) <= 5.0
+                                for i in range(4)
+                            )
+                        )
+                    )
+                    if crop_matches_task and step_ax_task is not None:
+                        ax_summary_block = await self._await_ax_summary_fail_open(step_ax_task)
+                        step_ax_task = None
+                    else:
+                        if step_ax_task is not None:
+                            if not step_ax_task.done():
+                                step_ax_task.cancel()
+                            with suppress(BaseException):
+                                await step_ax_task
+                            step_ax_task = None
+                        ax_retry_task = asyncio.create_task(
+                            fetch_local_ax_summary(
+                                self.s,
+                                observed_frame,
+                                crop_region=step_crop_region,
+                                timeout_s=_AX_INSPECT_TIMEOUT_S,
+                            )
+                        )
+                        ax_summary_block = await self._await_ax_summary_fail_open(ax_retry_task)
+                    if ax_summary_block:
+                        self.stats["ax_inspect_hits"] += 1
+                elif step_ax_task is not None:
+                    if not step_ax_task.done():
+                        step_ax_task.cancel()
+                    with suppress(BaseException):
+                        await step_ax_task
+                    step_ax_task = None
+                step_frame_age_ms: float | None = None
+                if not audio_only_confirm_step and observed_frame is not None:
+                    obs_t = getattr(observed_frame, "t", None)
+                    if (
+                        isinstance(obs_t, (int, float))
+                        and not isinstance(obs_t, bool)
+                        and math.isfinite(obs_t)
+                        and obs_t >= 0
+                    ):
+                        age_delta_s = step_session_t - float(obs_t)
+                        if math.isfinite(age_delta_s) and age_delta_s >= 0:
+                            step_frame_age_ms = age_delta_s * 1000.0
+                timeline_now_mono = time.monotonic()
+                timeline_note = (
+                    ""
+                    if (audio_only_confirm_step or step_native_turn is not None)
+                    else _format_step_timeline_line(
+                        timeline_now_mono,
+                        turn_start_mono,
+                        last_shown_frame_mono,
+                        last_dispatched_action_mono,
+                        step_frame_age_ms,
+                    )
+                )
+                if not audio_only_confirm_step and observed_frame is not None:
+                    last_shown_frame_mono = timeline_now_mono
+                silent_resume_note = ""
+                if (
+                    self._pending_silent_resume
+                    and not audio_only_confirm_step
+                    and step_native_turn is None
+                    and not self._last_barge_was_stop
+                    and not self.s.stopping
+                ):
+                    if self._held_keys:
+                        await self._release_held_keys()
+                    self._pending_silent_resume = False
+                    silent_resume_note = _SILENT_DUPLEX_RESUME_HINT
                 stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(observed_frame)
                 focus_note = (
                     ""
@@ -9005,6 +9293,23 @@ class QwenDirectLiveAgent:
                         "4) 全部附件核对完毕后将各张金额求和并与申报总额逐项比对，再在 done 中清晰列出每张金额、合计、差异与风险点；"
                         "5) 除非用户明确要求批准/同意/驳回，否则只核对汇报，严禁擅自点击「同意/批准/驳回/拒绝」等终审按钮。]"
                     )
+                step_effort = "none"
+                if (
+                    step_native_turn is None
+                    and not audio_only_confirm_step
+                    and self.s.mode in ("drive", "background")
+                    and not readonly_intent
+                ):
+                    step_effort = select_reasoning_effort(
+                        step_goal_text,
+                        stall_streak=step_stall_streak,
+                        watchdog_triggered=prev_watchdog_triggered,
+                        no_change_streak=max(consecutive_no_visual_clicks, sticky_roi_no_change_streak),
+                        has_negative_constraint=bool(self._active_session_constraints()),
+                        is_model_inspect=(step_inspect_src == "model"),
+                    )
+                watchdog_for_step = prev_watchdog_triggered
+                prev_watchdog_triggered = False
                 advisor_note = ""
                 if (
                     step_native_turn is None
@@ -9016,31 +9321,44 @@ class QwenDirectLiveAgent:
                 ):
                     advisor_reason = pending_advisor_reason
                     pending_advisor_reason = ""
-                    if (
-                        not advisor_reason
-                        and step_tier == "inspect"
-                        and not step_crop_active
-                        and _STRATEGY_LOGIC_GAME_RE.search(step_goal_text)
-                    ):
-                        advisor_reason = "logic_game_hires"
+                    if not advisor_reason and step_effort == "low":
+                        is_urgent_rescue = bool(
+                            watchdog_for_step
+                            or step_stall_streak >= 2
+                            or max(consecutive_no_visual_clicks, sticky_roi_no_change_streak) >= 2
+                        )
+                        has_inspect_cap = "frame.inspect" in getattr(self.s, "capabilities", ())
+                        if is_urgent_rescue:
+                            advisor_reason = "effort_low_rescue"
+                        elif step_tier == "inspect" and (not step_crop_active or step_inspect_src == "model"):
+                            advisor_reason = "logic_game_hires"
+                        elif not has_inspect_cap:
+                            advisor_reason = "effort_low_strategy"
                     if advisor_reason:
                         now_adv = time.monotonic()
                         if (now_adv - advisor_last_ts) >= _STRATEGY_ADVISOR_COOLDOWN_S:
+                            advisor_frame = (
+                                native_roi_frame
+                                if (step_crop_active and native_roi_frame is not None)
+                                else raw_frame
+                            )
                             advice = await self._consult_visual_strategy_advisor(
                                 goal_text=step_goal_text,
-                                frame=raw_frame,
+                                frame=advisor_frame,
                                 reason=advisor_reason,
                                 recent_receipts=turn_recent_receipts,
                                 avoid_summary=step_review or "",
                                 constraints_text=self._active_session_constraints_text(),
+                                local_ax_summary=ax_summary_block,
                                 cancel_event=self._cancel_event,
                             )
                             if advice:
                                 advisor_note = advice
                                 advisor_calls += 1
                                 advisor_last_ts = time.monotonic()
-                            elif self._resolve_slow_brain() is not None:
+                            elif self._resolve_visual_advisor() is not None:
                                 advisor_last_ts = time.monotonic()
+                effort_note = _XLOW_REASONING_HINT if (step_effort == "xlow" and not advisor_note) else ""
                 spend_hint_note = ""
                 if (
                     sensitive_intent
@@ -9059,11 +9377,15 @@ class QwenDirectLiveAgent:
                         filter(
                             None,
                             (
+                                timeline_note,
+                                silent_resume_note,
                                 crop_hint,
+                                ax_summary_block,
                                 focus_note,
                                 calc_note,
                                 schedule_note,
                                 audit_note,
+                                effort_note,
                                 advisor_note,
                                 spend_hint_note,
                                 stale_frame_note,
@@ -9096,10 +9418,14 @@ class QwenDirectLiveAgent:
                         or step_review
                         or step_crop_active
                         or bool(crop_hint)
+                        or (bool(timeline_note) and pending_pcm is None)
+                        or bool(silent_resume_note)
+                        or bool(ax_summary_block)
                         or (bool(focus_note) and pending_pcm is None)
                         or bool(calc_note)
                         or bool(schedule_note)
                         or bool(audit_note)
+                        or (bool(effort_note) and pending_pcm is None)
                         or bool(advisor_note)
                         or (bool(spend_hint_note) and pending_pcm is None)
                     )
@@ -9383,6 +9709,7 @@ class QwenDirectLiveAgent:
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
                     nonlocal incomplete_multi_step_retries, turn_dispatched_clicks
                     nonlocal hollow_unexecuted_done, zero_action_plain_reply, turn_dispatched_action
+                    nonlocal last_dispatched_action_mono
                     nonlocal calc_func_type_guard_retries
                     nonlocal overlay_draw_canvas_guard_retries, overlay_draw_action_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes, l2_drill_failed_count
@@ -10983,11 +11310,18 @@ class QwenDirectLiveAgent:
                                 pending_drive_visual_type_seq = raw_frame.seq
                             else:
                                 unverified_typing = True
+                        if control == "observe" and rcpt == "stale_context":
+                            if self._held_keys:
+                                await self._release_held_keys()
+                            if not self._last_barge_was_stop and not self.s.stopping:
+                                self._pending_silent_resume = True
                         if control == "recall":
                             sid = int(cmd.args["step_id"])
                             recalled_frame = await self.context.recall(sid)
                             rcpt = f"recalled({sid})" if recalled_frame else f"history_unavailable({sid})"
                         executed.append(f"{cmd.verb}->{rcpt}")
+                        if cmd.verb == "combo" and rcpt.startswith("combo_aborted(") and not rcpt.startswith("combo_aborted(0/"):
+                            last_dispatched_action_mono = time.monotonic()
                         if rcpt in (
                             "ok",
                             "dispatched_check_new_frame",
@@ -11040,6 +11374,7 @@ class QwenDirectLiveAgent:
                                 turn_dispatched_clicks += combo_clicks
                             if cmd.verb not in _SPEECH_SAFE_VERBS and not temporary_ink:
                                 turn_dispatched_action = True
+                                last_dispatched_action_mono = time.monotonic()
                             self.context.remember_action(cmd.raw, rcpt)
                             safe_act = _summarize_action_for_turn_memory(cmd, sensitive_intent=sensitive_intent)
                             if safe_act:
@@ -11572,6 +11907,7 @@ class QwenDirectLiveAgent:
                                     await self.adapter.discard_native_output(set(step_native_turn.output_ids))
                             self._checkpoint_paused = False
                             self._takeover_paused = False
+                            self._pending_silent_resume = False
                             self._inspect_next_turn = None
                             self._pending_ask_options.clear()
                             self._awaiting_ask_reply = False
@@ -12393,6 +12729,11 @@ class QwenDirectLiveAgent:
                     is_pure_observe=is_pure_observe,
                 )
                 self._current_consecutive_waits = progress.consecutive_waits
+                prev_watchdog_triggered = bool(verdict.watchdog_hint)
+                if verdict.progressed and not verdict.is_observe_only:
+                    step_stall_streak = 0
+                elif verdict.stall_delta > 0:
+                    step_stall_streak += 1
                 if verdict.is_observe_only and (self.max_steps <= 0 or observe_steps < self.max_observe_steps):
                     observe_steps += 1
                     self.stats["observe_steps"] += 1
@@ -12690,6 +13031,12 @@ class QwenDirectLiveAgent:
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
+            if step_ax_task is not None:
+                if not step_ax_task.done():
+                    step_ax_task.cancel()
+                with suppress(BaseException):
+                    await step_ax_task
+                step_ax_task = None
             await self._release_held_keys()
             self.context.steering = prev_steering
             # Uncommitted handshakes must retire even if the following history writes fail.
@@ -12708,6 +13055,12 @@ class QwenDirectLiveAgent:
             preserve_takeover_goal = bool(
                 is_input_takeover and not revoked_mid_turn and (bool(voice_goal) or self._has_resumable_goal())
             )
+            if self._cancel_event.is_set() and (
+                self._last_barge_was_stop or self._interrupt_reason in ("memory_revoked", "cancel_tools")
+            ):
+                self._pending_silent_resume = False
+            elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self_quit_emitted:
+                self._pending_silent_resume = True
             status = "cancelled" if self._cancel_event.is_set() else outcome
             goal_status = (
                 "paused"

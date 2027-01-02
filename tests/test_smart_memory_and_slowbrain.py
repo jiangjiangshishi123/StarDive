@@ -1277,3 +1277,360 @@ def test_0996_think_primitive_board_l2_protection_and_visual_strategy_advisor(mo
         await ag3.close()
 
     asyncio.run(run())
+
+
+def test_timeline_silent_resume_reasoning_effort_and_raixis_qwen4_advisor_e2e(monkeypatch, tmp_path):
+    """E2E verification:
+    1. Explicit step timeline injection (`_format_step_timeline_line` + live multi-step turn).
+    2. Full-duplex silent resume (`[全双工续跑]`) on non-stop `stale_context` / `voice_barge_in` steering
+       with held-key release & preserved `session_constraints`, strictly respecting explicit-stop finality.
+    3. Dynamic reasoning effort `none / xlow / low` routing without swapping the main GUI model,
+       plus `STARDIVE_ADVISOR_MODEL=raixis:qwen4-35b-a3b` advisor routing receiving both frame and
+       `[局部AX控件摘要]` (and transparent fallback to `raixis:doubao-seed-2-2-turbo`)."""
+    import json
+    from io import BytesIO
+    import httpx
+    from PIL import Image
+    from freefall import raixis_auth
+    from freefall.live import qwen_direct as qd_mod
+    from freefall.live.qwen_direct import (
+        _SILENT_DUPLEX_RESUME_HINT,
+        _XLOW_REASONING_HINT,
+        _format_step_timeline_line,
+    )
+    from freefall.providers import _http as providers_http
+    from freefall.server.session import HEADER
+
+    # 1. Pure helper checks for `_format_step_timeline_line`
+    assert _format_step_timeline_line(10.0, 10.0, None, None, 20.0) == ""
+    assert _format_step_timeline_line(10.0, 10.0, None, None, 260.0) == "[时间线 t=+0.0s | 帧龄 +260ms]"
+    assert (
+        _format_step_timeline_line(12.4, 10.0, 11.58, 11.76, 40.0)
+        == "[时间线 t=+2.4s | 帧间隔 +820ms | 距上次动作 +640ms]"
+    )
+    assert (
+        _format_step_timeline_line(12.4, 10.0, 11.58, 11.76, 260.0)
+        == "[时间线 t=+2.4s | 帧间隔 +820ms | 距上次动作 +640ms | 帧龄 +260ms]"
+    )
+
+    def _jpg(color: tuple[int, int, int], size: tuple[int, int] = (1024, 640)) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    def _sse_reply(text: str) -> httpx.Response:
+        events = [
+            {"type": "response.output_text.delta", "delta": text},
+            {"type": "response.output_text.done", "text": text},
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 40, "output_tokens": 12},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                },
+            },
+        ]
+        body = "".join(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n" for ev in events).encode("utf-8")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    class _MockWS:
+        def __init__(
+            self,
+            holder: list[Session | None],
+            *,
+            first_click_stale_context: bool = False,
+            ax_elements: list[dict] | None = None,
+        ) -> None:
+            self.holder = holder
+            self.first_click_stale_context = first_click_stale_context
+            self.ax_elements = list(ax_elements or [])
+            self.cmds: list[str] = []
+            self.ax_queries: list[dict] = []
+            self.stale_sent = False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                s.media(HEADER.pack(1, ts, nseq) + _jpg((70, 90, 110), (w, h)))
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                await s.receive(
+                    json.dumps({"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta})
+                )
+            elif mtype == "ax.query":
+                self.ax_queries.append(dict(msg.get("data") or {}))
+                qid = (msg.get("data") or {}).get("query_id", "")
+                await s.receive(
+                    json.dumps(
+                        {
+                            "type": "ax.result",
+                            "data": {
+                                "query_id": qid,
+                                "app": "Minesweeper",
+                                "frame": [1000, 1000],
+                                "elements": self.ax_elements,
+                            },
+                        }
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    if self.first_click_stale_context and not self.stale_sent and item["line"].startswith("click "):
+                        self.stale_sent = True
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {
+                                        "results": [
+                                            {
+                                                "cmd_id": item["cmd_id"],
+                                                "ok": False,
+                                                "error": "stale_context",
+                                                "observed": {"via": "none", "posted": "0"},
+                                            }
+                                        ]
+                                    },
+                                }
+                            )
+                        )
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now() + 0.02
+                        s.media(HEADER.pack(1, ts, nseq) + _jpg((90, 90, 90)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {
+                                        "seq": nseq,
+                                        "width": 1024,
+                                        "height": 640,
+                                        "display": 1,
+                                        "scale": 1,
+                                        "captured": ts,
+                                    },
+                                }
+                            )
+                        )
+                        continue
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [
+                                        {"cmd_id": item["cmd_id"], "ok": True, "observed": {"via": "hid-events", "posted": "2"}}
+                                    ]
+                                },
+                            }
+                        )
+                    )
+
+    async def _push_frame(s: Session, seq: int = 1, *, age_s: float = 0.0) -> None:
+        if age_s > 0.0:
+            s.clock.t0_mono -= age_s + 0.2
+        ts = max(0.0, s.clock.now() - age_s)
+        s.media(HEADER.pack(1, ts, seq) + _jpg((30, 30, 30)))
+        if age_s > 0.0 and s.ring.newest() is not None:
+            s.ring.newest().t = ts
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": f"m_{seq}",
+                    "session": s.id,
+                    "ts": ts,
+                    "data": {"seq": seq, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": ts},
+                }
+            )
+        )
+
+    async def run():
+        monkeypatch.setattr(qd_mod, "_STRATEGY_ADVISOR_COOLDOWN_S", 0.0)
+        monkeypatch.delenv("STARDIVE_ADVISOR_MODEL", raising=False)
+        monkeypatch.delenv("FREEFALL_ADVISOR_PROVIDER", raising=False)
+        monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "raixis-e2e-token-1234")
+        monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+        monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+        # A. `none` tier + Timeline injection across Step 0 -> Step 1
+        holder_a: list[Session | None] = [None]
+        ws_a = _MockWS(holder_a)
+        s_a = Session(Config(data_dir=str(tmp_path / "a"), stt="none", provider="fake:scripted"), ws_a)
+        holder_a[0] = s_a
+        s_a.mode = "drive"
+        s_a.modes.add("drive")
+        s_a.capture_mode = "screen"
+        s_a.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_a = _ScriptedFastAdapter([("click 300 400\n", ""), ("done 已点击\n", "")])
+        ag_a = QwenDirectLiveAgent(s_a, adapter=fast_a, enable_roi_guard=False, heartbeat_s=0.05)
+        s_a.live = ag_a
+        await ag_a.start()
+        await _push_frame(s_a, 1)
+        await ag_a.run_text_once("打开飞书")
+        await ag_a.close()
+        assert len(fast_a.calls) == 2
+        assert "[思考档位:xlow]" not in fast_a.calls[0]["user_text"]
+        assert "[策略顾问建议]" not in fast_a.calls[0]["user_text"]
+        assert "[时间线 " not in fast_a.calls[0]["user_text"]
+        assert "[时间线 t=+" in fast_a.calls[1]["user_text"]
+        assert "帧间隔 +" in fast_a.calls[1]["user_text"]
+        assert "距上次动作 +" in fast_a.calls[1]["user_text"]
+
+        # B. `xlow` tier (filter/checkbox goal) + Stale Step 0 frame_age_ms >= 150
+        holder_b: list[Session | None] = [None]
+        ws_b = _MockWS(holder_b)
+        s_b = Session(Config(data_dir=str(tmp_path / "b"), stt="none", provider="fake:scripted"), ws_b)
+        holder_b[0] = s_b
+        s_b.mode = "drive"
+        s_b.modes.add("drive")
+        s_b.capture_mode = "screen"
+        s_b.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_b = _ScriptedFastAdapter([("done 已完成筛选\n", "")])
+        ag_b = QwenDirectLiveAgent(s_b, adapter=fast_b, enable_roi_guard=False, heartbeat_s=0.05)
+        s_b.live = ag_b
+        await ag_b.start()
+        await _push_frame(s_b, 1, age_s=0.35)
+        await ag_b.run_text_once("筛选上午出发并勾选直飞")
+        await ag_b.close()
+        assert _XLOW_REASONING_HINT in fast_b.calls[0]["user_text"]
+        assert "[时间线 t=+" in fast_b.calls[0]["user_text"]
+        assert "帧龄 +" in fast_b.calls[0]["user_text"]
+
+        # C. Full-duplex silent resume on `stale_context` (releases held keys, preserves constraints, one-shot)
+        #    AND explicit stop finality strictly clears `_pending_silent_resume`.
+        holder_c: list[Session | None] = [None]
+        ws_c = _MockWS(holder_c, first_click_stale_context=True)
+        s_c = Session(Config(data_dir=str(tmp_path / "c"), stt="none", provider="fake:scripted"), ws_c)
+        holder_c[0] = s_c
+        s_c.mode = "drive"
+        s_c.modes.add("drive")
+        s_c.capture_mode = "screen"
+        s_c.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_c = _ScriptedFastAdapter([("click 300 400\n", ""), ("click 300 400\n", ""), ("done 已完成\n", "")])
+        ag_c = QwenDirectLiveAgent(s_c, adapter=fast_c, enable_roi_guard=False, heartbeat_s=0.05)
+        s_c.live = ag_c
+        await ag_c.start()
+        await _push_frame(s_c, 1)
+        ag_c._held_keys.append("shift")
+        ag_c._record_session_constraint("禁止按提示")
+        await ag_c.run_text_once("点击提交按钮")
+        assert ag_c._held_keys == []
+        assert any("禁止按提示" in item for item in ag_c._active_session_constraints())
+        assert _SILENT_DUPLEX_RESUME_HINT not in fast_c.calls[0]["user_text"]
+        assert _SILENT_DUPLEX_RESUME_HINT in fast_c.calls[1]["user_text"]
+        assert _SILENT_DUPLEX_RESUME_HINT not in fast_c.calls[2]["user_text"]  # one-shot consumed
+
+        # Explicit stop MUST clear pending silent resume (CAP-STOP-01 / explicit stop finality)
+        ag_c._pending_silent_resume = True
+        ag_c._interrupt_for_voice(stop=True)
+        assert ag_c._pending_silent_resume is False
+        ag_c._pending_silent_resume = True
+        ag_c._last_takeover_scope = ""
+        ag_c.cancel_tools()
+        assert ag_c._pending_silent_resume is False
+        await ag_c.close()
+
+        # D. `low` tier + `STARDIVE_ADVISOR_MODEL=raixis:qwen4-35b-a3b` + concurrent `[局部AX控件摘要]` fed to advisor
+        seen_http: list[httpx.Request] = []
+
+        def _http_handler(request: httpx.Request) -> httpx.Response:
+            seen_http.append(request)
+            return _sse_reply("1) 局面：左上安全。\n2) 推荐：click 240 310\n3) 避开：提示按钮")
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_http_handler))
+        monkeypatch.setattr(providers_http, "client", lambda *_args, **_kwargs: mock_client)
+        monkeypatch.setenv("STARDIVE_ADVISOR_MODEL", "raixis:qwen4-35b-a3b")
+
+        holder_d: list[Session | None] = [None]
+        ws_d = _MockWS(
+            holder_d,
+            ax_elements=[
+                {"role": "AXButton", "title": "提示", "x": 800, "y": 100, "w": 80, "h": 40},
+                {"role": "AXCheckBox", "title": "插旗模式", "value": "0", "x": 200, "y": 290, "w": 80, "h": 40},
+            ],
+        )
+        s_d = Session(
+            Config(data_dir=str(tmp_path / "d"), stt="none", provider="raixis:doubao-seed-2-2-turbo"),
+            ws_d,
+        )
+        holder_d[0] = s_d
+        s_d.mode = "drive"
+        s_d.modes.add("drive")
+        s_d.capture_mode = "screen"
+        s_d.capabilities.update({"frame.inspect", "ax.query"})
+        s_d.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 2, "origin": [0, 0]}}
+        fast_d = _ScriptedFastAdapter([("inspect\n", ""), ("done 按建议点击完成\n", "")])
+        ag_d = QwenDirectLiveAgent(s_d, adapter=fast_d, enable_roi_guard=False, heartbeat_s=0.05)
+        s_d.live = ag_d
+        await ag_d.start()
+        await _push_frame(s_d, 1)
+        try:
+            await ag_d.run_text_once("帮我玩扫雷，禁止按提示")
+        finally:
+            await ag_d.close()
+            await mock_client.aclose()
+
+        assert len(seen_http) == 1
+        req_body = json.loads(seen_http[0].content)
+        assert req_body["model"] == "qwen4-35b-a3b"
+        assert req_body["reasoning"]["effort"] == "low"
+        user_content_parts = req_body["input"][1]["content"]
+        advisor_user_text = "\n".join(
+            part.get("text", "") for part in user_content_parts if isinstance(part, dict) and part.get("type") == "input_text"
+        )
+        assert "[局部AX控件摘要（坐标与当前画面0-1000一致）]" in advisor_user_text
+        assert 'CheckBox "插旗模式"' in advisor_user_text
+        assert "[未勾选]" in advisor_user_text
+        assert any(isinstance(part, dict) and part.get("type") == "input_image" for part in user_content_parts)
+        assert ag_d.stats["ax_inspect_hits"] == 1
+        assert "[局部AX控件摘要（坐标与当前画面0-1000一致）]" in fast_d.calls[1]["user_text"]
+        assert "[策略顾问建议]" in fast_d.calls[1]["user_text"]
+
+        # E. Voice barge-in steering (`interrupted=True, stop=False`) releases held keys, preserves
+        #    constraints, injects `[全双工续跑]` once; explicit stop (`stop=True`) NEVER injects it.
+        holder_e: list[Session | None] = [None]
+        ws_e = _MockWS(holder_e)
+        s_e = Session(Config(data_dir=str(tmp_path / "e"), stt="none", provider="fake:scripted"), ws_e)
+        holder_e[0] = s_e
+        s_e.mode = "drive"
+        s_e.modes.add("drive")
+        s_e.capture_mode = "screen"
+        s_e.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_e = _ScriptedFastAdapter([("done 已调整\n", "")])
+        ag_e = QwenDirectLiveAgent(s_e, adapter=fast_e, enable_roi_guard=False, heartbeat_s=0.05)
+        s_e.live = ag_e
+        await ag_e.start()
+        await _push_frame(s_e, 1)
+        ag_e.context.queue_goal("整理航班列表", "active", source="voice")
+        ag_e._held_keys.append("ctrl")
+        ag_e._record_session_constraint("只选上午出发")
+        ag_e.context.steering = True
+        await ag_e._run_utterance(
+            b"\x01\x00" * 1600,
+            interrupted=True,
+            stop=False,
+            local_transcript="点上面那个",
+        )
+        assert ag_e._held_keys == []
+        assert any("只选上午出发" in item for item in ag_e._active_session_constraints())
+        assert _SILENT_DUPLEX_RESUME_HINT in fast_e.calls[0]["user_text"]
+        assert ag_e._pending_silent_resume is False
+        await ag_e.close()
+
+    asyncio.run(run())

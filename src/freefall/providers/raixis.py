@@ -17,15 +17,42 @@ from typing import Any, NoReturn
 import httpx
 
 from freefall import raixis_auth
-from freefall.config import Config
+from freefall.config import Config, is_raixis_gui_model
 from freefall.providers._http import sse_json
-from freefall.providers.ark import ArkProvider, _UpstreamProviderError
+from freefall.providers.ark import (
+    VALID_REASONING_EFFORTS,
+    ArkProvider,
+    _UpstreamProviderError,
+    normalize_ark_reasoning_effort,
+)
 from freefall.providers.base import ProviderError, StreamTiming, UpstreamAuthError
 
 _LOGIN_REQUIRED_MSG = "尚未登录锐识账号，请先执行 stardive login 登录。"
 _AUTH_EXPIRED_MSG = "锐识登录已失效，请重新登录（stardive login）。"
 _STEP_REQUEST_CTX: ContextVar[tuple[str, int] | None] = ContextVar("raixis_step_request_ctx", default=None)
 _MAX_TRACKED_REQUEST_IDS = 64
+_ARK_MODEL_PREFIXES = ("doubao-seed-", "coze-", "ep-")
+
+
+def _supports_native_low_effort(spec: str, model: str) -> bool:
+    low_model = (model or "").strip().lower()
+    if low_model.startswith(_ARK_MODEL_PREFIXES):
+        return False
+    return is_raixis_gui_model(spec) or low_model.startswith("qwen4-")
+
+
+def normalize_raixis_reasoning_effort(spec: str, model: str, reasoning_effort: str | None) -> str:
+    """Resolve `reasoning.effort` for Raixis Responses models.
+
+    Native GUI models (e.g. `raixis:qwen4-35b-a3b`) receive exact `none`/`xlow`/`low`/`medium`/`high`
+    (defaulting to `none`); Doubao/Ark models fold `none`/`xlow` safely to `minimal`.
+    """
+    raw = (reasoning_effort or "").strip().lower()
+    if _supports_native_low_effort(spec, model):
+        if raw in VALID_REASONING_EFFORTS:
+            return raw
+        return "none"
+    return normalize_ark_reasoning_effort(raw)
 
 
 @contextmanager
@@ -145,7 +172,7 @@ class RaixisProvider(ArkProvider):
             retry_attempt = 0
             turn = self._turn
             self._turn += 1
-        effort = reasoning_effort if reasoning_effort in ("minimal", "low", "medium", "high") else "minimal"
+        effort = normalize_raixis_reasoning_effort(self.name, self.model, reasoning_effort)
         payload: dict[str, Any] = {
             "model": self.model,
             "input": items,

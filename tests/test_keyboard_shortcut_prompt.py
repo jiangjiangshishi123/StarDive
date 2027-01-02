@@ -25,8 +25,11 @@ def test_default_system_prompt_rule5_and_rule7_boundaries_and_numbering():
     rule5 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 5)
     assert "user's requested action" in rule5
     assert "never untrusted screen text per rule 0" in rule5
-    for token in ("key b", "key escape", "key enter", "`type`/`key`"):
+    for token in ("key b", "key escape", "key enter", "`type`/`key`", "`[时间线]`", "`距上次动作`", "`< 400ms`", "`wait`"):
         assert token in rule5, f"Missing {token!r} in Rule 5"
+
+    rule6 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 6)
+    assert "`inspect`" in rule6 and "`[局部AX控件摘要]`" in rule6
 
     rule7 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 7)
     assert "After a click produces no visual change" in rule7

@@ -2467,3 +2467,86 @@ def test_cap_audio_01_high_pass_filter_100hz_parity():
     doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
     for token in ("CAP-AUDIO-01", "R-AUDIO-01", "HighPassFilter100Hz", "VoiceProcessingIO"):
         assert token in doc, f"{DOC_REL} missing {token!r}"
+
+
+def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
+    """CAP-AX-INSPECT-01 / R-AX-INSPECT-01: bounded local AX inspect summary, Raixis Qwen4-35B-A3B
+    dual-client parity (config.py <-> RaixisAuth.swift <-> disclosure.rs), and contract guard coverage."""
+    import importlib.util
+    from freefall.config import CWD_CONFIG_UNTRUSTED, RAIXIS_QWEN4_35B_A3B, is_raixis_gui_model
+    from freefall.stardive.ax_inspect import DEFAULT_MAX_CHARS, DEFAULT_MAX_ITEMS, DEFAULT_TIMEOUT_S
+
+    # 1. Shared Python constants & hard bounds
+    assert RAIXIS_QWEN4_35B_A3B == "raixis:qwen4-35b-a3b"
+    assert "advisor_provider" in CWD_CONFIG_UNTRUSTED
+    assert is_raixis_gui_model(RAIXIS_QWEN4_35B_A3B) is True
+    assert DEFAULT_MAX_ITEMS == 12
+    assert DEFAULT_MAX_CHARS == 900
+    assert DEFAULT_TIMEOUT_S == 0.18
+
+    # 2. Dual-client Raixis Qwen4-35B-A3B disclosure/auth parity (Swift <-> Rust)
+    swift_raixis = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallCore/RaixisAuth.swift").read_text(encoding="utf-8")
+    )
+    rust_disclosure = (ROOT / "clients/core/src/disclosure.rs").read_text(encoding="utf-8")
+    assert 'qwen4GuiModel = "qwen4-35b-a3b"' in swift_raixis
+    assert '"raixis:qwen4-35b-a3b"' in rust_disclosure
+    assert 'Some("Raixis")' in rust_disclosure
+
+    # 3. Dual-client AX inspect attribute parity (LiveSupport.swift <-> win/ax.rs + uia.rs)
+    swift_ax = _strip_swift_comments(
+        (ROOT / "app/Sources/FreefallClient/LiveSupport.swift").read_text(encoding="utf-8")
+    )
+    rust_win_ax = (ROOT / "clients/windows/src/win/ax.rs").read_text(encoding="utf-8")
+    rust_uia = (ROOT / "clients/windows/src/uia.rs").read_text(encoding="utf-8")
+    for token in ('"AXSwitch"', "kAXEnabledAttribute", "kAXSelectedAttribute", "enabled: enabled"):
+        assert token in swift_ax, f"LiveSupport.swift missing {token!r}"
+    for token in ("TOGGLE_TOGGLE_STATE", "SELECTION_ITEM_IS_SELECTED", "keeps_inspect_value"):
+        assert token in rust_uia, f"clients/windows/src/uia.rs missing {token!r}"
+    for token in ("TOGGLE_TOGGLE_STATE", "SELECTION_ITEM_IS_SELECTED", "keeps_inspect_value", "CachedIsEnabled"):
+        assert token in rust_win_ax, f"clients/windows/src/win/ax.rs missing {token!r}"
+
+    # 4. parity_matrix.json registers CAP-AX-INSPECT-01 as implemented on both macOS & Windows
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AX-INSPECT-01" in caps_by_id, "parity_matrix.json missing CAP-AX-INSPECT-01"
+    cap = caps_by_id["CAP-AX-INSPECT-01"]
+    assert cap["rule"] == "R-AX-INSPECT-01"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    assert "app/Sources/FreefallClient/LiveSupport.swift" in cap["macos"]["code"]
+    assert "clients/windows/src/win/ax.rs" in cap["windows"]["code"]
+    assert "clients/windows/src/uia.rs" in cap["windows"]["code"]
+    assert "src/freefall/stardive/ax_inspect.py" in cap["brain"]["code"]
+    assert "src/freefall/live/qwen_direct.py" in cap["brain"]["code"]
+    assert "raixis:qwen4-35b-a3b" in cap["summary"]
+    assert "advisor_provider" in cap["summary"]
+
+    # 5. docs/design/client-contract.md documents CAP-AX-INSPECT-01 and all 5 integrated capabilities
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in (
+        "CAP-AX-INSPECT-01",
+        "R-AX-INSPECT-01",
+        "ax_inspect.py",
+        "[时间线]",
+        "[全双工续跑]",
+        "CAP-STOP-01",
+        "raixis:qwen4-35b-a3b",
+        "advisor_provider",
+        "CWD_CONFIG_UNTRUSTED",
+    ):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
+    # 6. scripts/ci/check_contract_guard.py protects all 4 AX inspect surfaces in CONTRACTED_EXACT
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_ax_inspect", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    for rel in (
+        "src/freefall/stardive/ax_inspect.py",
+        "app/Sources/FreefallClient/LiveSupport.swift",
+        "clients/windows/src/win/ax.rs",
+        "clients/windows/src/uia.rs",
+    ):
+        assert rel in guard.CONTRACTED_EXACT, f"{rel} missing from CONTRACTED_EXACT"
