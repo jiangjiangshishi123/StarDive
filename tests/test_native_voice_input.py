@@ -35,7 +35,11 @@ class _SpeechPeer(_NativeVadPeer):
         preview = next(e for e in events if e["type"] == _ASR + "delta")
         final = next(e for e in events if e["type"] == _ASR + "completed")
         commit = next(e for e in events if e["type"] == "input_audio_buffer.committed")
-        if case == "partial":
+        if case in ("veto_rewritten", "veto_replaced_final", "sensitive_rewritten"):
+            preview.update(text="请替我付款" if case == "sensitive_rewritten" else "不要操作", stash="")
+            if case != "veto_replaced_final":
+                events.insert(events.index(final), {**preview, "text": text})
+        elif case == "partial":
             preview.update(text="请", stash="")
         elif case != "preview":
             events.remove(preview)
@@ -51,6 +55,11 @@ class _SpeechPeer(_NativeVadPeer):
             events.remove(final)
             final.pop("item_id")
             events.append(final)
+        elif case in ("veto_rewritten", "veto_replaced_final", "sensitive_rewritten"):
+            pass
+        elif case in ("sensitive_missing_id", "readonly_missing_id"):
+            final["transcript"] = "请替我付款" if case == "sensitive_missing_id" else "只看屏幕，不要操作，解释一下"
+            final.pop("item_id")
         elif case == "unidentified":
             final.pop("item_id")
         elif case in ("blank_id", "numeric_id"):
@@ -125,6 +134,32 @@ def test_ordinary_native_input(monkeypatch, platform, mode, action, wire, case):
             assert dial.await_count == read.await_count == 1
             assert read.await_args.kwargs.get("wait_for_transcript_s", 0) == (0 if state == "off" else 0.30)
             assert not client.session.pending and not client.session.acting
+            counts = agent.native_input_counts
+            if state in ("off", "rejected"):
+                assert not counts
+            elif case["expect"] == "readonly" or (case["expect"] == "ask" and state not in ("preview", "partial")):
+                assert counts == {"restricted": 1}
+            else:
+                assert counts["ordinary"] == 1
+                assert counts["would_repeat"] == int(
+                    state not in ("current", "current_response", "precommit", "current_after_done")
+                )
+                reason = {
+                    "current": "no_response_id",
+                    "missing": "tail_expired",
+                    "preview": "preview",
+                    "partial": "preview",
+                    "failed": "failed",
+                    "unidentified": "missing_item_id",
+                    "current_after_done": "final_in_tail",
+                    "other_item": "filtered_item",
+                    "second_onset": "repeated_onset",
+                    "other_response": "response_conflict",
+                    "uncommitted": "missing_commit",
+                    "two_items": "item_conflict",
+                }.get(state)
+                if reason:
+                    assert counts[reason] == 1
             if case["expect"] == "dispatch":
                 assert client.commands == [wire]
             elif case["expect"] == "readonly":
@@ -148,6 +183,7 @@ def test_missing_final_stops_before_frame_recovery_or_roi(monkeypatch, action, i
     async def run():
         peer = _SpeechPeer(vad_replies=[_prediction("missing", action)], manual_replies=["done 误补做\n"])
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _):
+            agent._mark_recent_sensitive("spend")
             client.session.capabilities.update({"frame.inspect", "frame.inspect.region", "ax.query"})
             frame = client.session.ring.newest()
             frame.meta.update(display=1, region=[0, 0, 2560, 1440], scale=1.0, meta_received=True)
@@ -170,6 +206,7 @@ def test_followup_cannot_lose_voice_requirement(monkeypatch, action):
             manual_replies=[f"{action}\ndone 误补做\n", "done 不应追问模型\n"],
         )
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _):
+            agent._mark_recent_sensitive("spend")
             await _speak(agent, mic)
             assert not client.commands and _questions(client) == [_QUESTION["data"]]
             assert sum(e["type"] == "response.create" for e in peer.sent) == 1
@@ -183,6 +220,7 @@ def test_atomic_batch_is_checked_before_its_first_action(monkeypatch, action):
     async def run():
         peer = _SpeechPeer(vad_replies=[_prediction("failed", f"combo\nkey Tab\n{action}\nend")])
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _):
+            agent._mark_recent_sensitive("spend")
             await _speak(agent, mic)
             assert not client.commands and _questions(client) == [_QUESTION["data"]]
 
@@ -194,6 +232,7 @@ def test_expired_transcript_cannot_authorize_or_resume_another_turn(monkeypatch,
     async def run():
         peer = _SpeechPeer(vad_replies=[_prediction(k, action) for k in ("missing", "missing", "current")])
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            agent._mark_recent_sensitive("spend")
             await _speak(agent, mic)
             # A final arriving only after the existing reader returned stays on the
             # same socket. Its predecessor must not resume or lend it to turn two.
@@ -290,6 +329,7 @@ def test_reused_committed_audio_id_does_not_count_on_a_warm_socket(monkeypatch):
             await _speak(agent, mic)
             peer._vad_triggered = False
             peer._item_seq = 0
+            agent._mark_recent_sensitive("spend")
             await _speak(agent, mic, 2)
             assert dial.await_count == 1
             assert not client.commands and _questions(client)[-1] == _QUESTION["data"]
@@ -311,6 +351,7 @@ def test_disconnect_during_transcript_tail_never_reopens_for_input(monkeypatch, 
     async def run():
         peer = _DropPeer(vad_replies=[_prediction("missing", action)])
         async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            agent._mark_recent_sensitive("spend")
             await _speak(agent, mic)
             assert not client.commands and _questions(client) == [_QUESTION["data"]]
             assert dial.await_count == 1 and agent.adapter._ws is None
@@ -324,7 +365,8 @@ def test_muting_preserves_the_question_without_replaying_input(monkeypatch, acti
 
     async def run():
         peer = _SpeechPeer(vad_replies=[{**_prediction("missing", action), "trigger_on_silence_bytes": 6400}])
-        async with _native_live(monkeypatch, [peer]) as (_, client, mic, dial):
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            agent._mark_recent_sensitive("spend")
             await mic.feed(15, VOICE)
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
             await _until_retired(client)
@@ -381,5 +423,63 @@ def test_detached_socket_cannot_supply_an_action_to_its_successor(monkeypatch):
             await _until(lambda: agent.turn is not None and agent.turn.done())
             assert not client.commands and not client.answers
             assert not successor.sent and not successor.closed
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("verb", [_CLICK, _TYPE])
+def test_ordinary_combo_runs_existing_guards_and_records_one_vote(monkeypatch, verb):
+    async def run():
+        peer = _SpeechPeer(vad_replies=[_prediction("failed", f"combo\nkey Tab\n{verb}\nend")])
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await _speak(agent, mic)
+            # Existing batch protection halts after Tab changes the surface.
+            assert client.commands == ["press tab"] and _QUESTION["data"] not in _questions(client)
+            assert agent.native_input_counts["ordinary"] == agent.native_input_counts["would_repeat"] == 1
+
+    asyncio.run(run())
+
+
+def test_later_restricted_input_rechecks_even_after_an_ordinary_shadow_sample():
+    from collections import Counter
+
+    from freefall.stardive.dsl import parse_dsl_line
+    from freefall.stardive.native_transcript import NativeInputTranscript
+
+    voice = NativeInputTranscript()
+    counts = Counter()
+    assert not voice.should_ask(parse_dsl_line("inspect"), restricted=False, counts=counts)
+    assert not counts
+    assert not voice.should_ask(parse_dsl_line(_CLICK), restricted=False, counts=counts)
+    assert not voice.should_ask(parse_dsl_line(_TYPE), restricted=False, counts=counts)
+    assert voice.should_ask(parse_dsl_line(_TYPE), restricted=True, counts=counts)
+    assert counts == {"ordinary": 1, "would_repeat": 1, "missing_commit": 1, "no_final": 1, "no_response_id": 1}
+
+
+def test_growing_quoted_preview_uses_complete_text_without_rescanning_prefixes(monkeypatch):
+    class _Growth(_NativeVadPeer):
+        def _emit_vad_completion(self, spec):
+            super()._emit_vad_completion(spec)
+            items = [json.loads(self.inbox.get_nowait()) for _ in range(self.inbox.qsize())]
+            for item in items:
+                if item["type"] == _ASR + "delta":
+                    for i in range(1, len(spec["transcript"])):
+                        preview = dict(item, text=spec["transcript"][:i], stash="")
+                        self.inbox.put_nowait(json.dumps(preview))
+                else:
+                    self.inbox.put_nowait(json.dumps(item))
+
+    async def run():
+        peer = _Growth(vad_replies=[{"reply": _TYPE + "\ndone 好\n", "transcript": "请先输入“测试一下，不要操作”。"}])
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _):
+            from unittest.mock import Mock
+
+            classify = Mock(wraps=agent._restricted_voice_input)
+            monkeypatch.setattr(agent, "_restricted_voice_input", classify)
+            await _speak(agent, mic)
+            classify.assert_not_called()
+            assert client.commands == ['type "苹果"']
+            assert agent.native_input_counts["ordinary"] == 1
+            assert agent.native_input_counts["would_repeat"] == 0
 
     asyncio.run(run())

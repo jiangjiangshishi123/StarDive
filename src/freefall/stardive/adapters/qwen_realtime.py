@@ -1897,6 +1897,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             nonlocal transcript_seen
             iid = str(event.get("item_id") or "")
             if iid and (iid != audio_item if audio_item else iid in prior_item_ids):
+                if input_transcript is not None:
+                    input_transcript.ignored_other_item = True
                 return
             if input_transcript is not None:
                 input_transcript.observe(event, prior_item_ids)
@@ -2115,6 +2117,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 while not transcript_seen:
                     rem = deadline - time.monotonic()
                     if rem <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                        if rem <= 0 and input_transcript is not None:
+                            input_transcript.tail_expired = True
                         break
                     recv_late = asyncio.create_task(ws.recv())
                     waiters_late: set[asyncio.Task[object]] = {recv_late}
@@ -2132,6 +2136,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         if pending_late:
                             await asyncio.gather(*pending_late, return_exceptions=True)
                         if not done_late:
+                            if input_transcript is not None:
+                                input_transcript.tail_expired = True
                             break
                         if cancel_late is not None and (
                             cancel_late in done_late or (cancel_event is not None and cancel_event.is_set())

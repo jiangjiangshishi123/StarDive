@@ -834,10 +834,10 @@
       "id": "CAP-AUDIO-02",
       "area": "audio",
       "rule": "R-AUDIO-02",
-      "summary": "With negotiated native transcription, click and type require a matching final for the current voice item across the whole turn. Otherwise ask for repetition before any batch prefix, frame recovery or retry.",
+      "summary": "Count potential repetitions once per ordinary native voice turn in memory. Retain all existing checks. When a known restriction lacks attributable evidence, stop before any eligible batch prefix and ask for repetition.",
       "brain": {
         "code": ["src/freefall/stardive/native_transcript.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_direct.py"],
-        "tests": ["tests/test_native_voice_input.py", "tests/test_qwen_native_vad.py", "tests/test_voice_pause_decoupled_task.py"]
+        "tests": ["tests/test_native_voice_input.py", "tests/test_bench_native_transcript.py", "tests/test_qwen_native_vad.py", "tests/test_voice_pause_decoupled_task.py"]
       },
       "macos": {
         "status": "implemented",
