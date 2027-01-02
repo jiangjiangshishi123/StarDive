@@ -200,7 +200,7 @@ def test_text_turn_scopes_toggle_advice_to_one_unresolved_loop(monkeypatch, host
         monkeypatch.setattr(agent, "_dispatch_dsl", dispatch)
         monkeypatch.setattr(agent, "_request_inspect_frame", inspect)
         monkeypatch.setattr(agent, "_consult_visual_strategy_advisor", advise)
-        monkeypatch.setattr(agent, "_resolve_visual_advisor", lambda: None)
+        monkeypatch.setattr(agent, "_resolve_visual_advisors", lambda: [])
         try:
             await agent.run_text_once("逐次点击按钮切换到指定页面")
             expected = case["halt"] or len(actions)

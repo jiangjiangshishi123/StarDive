@@ -286,11 +286,13 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "error_codes.json",
         "error_feedback_cases.json",
         "file_fallback_cases.json",
+        "no_change_completion_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "live_step_cause_cases.json",
         "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
@@ -298,6 +300,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "timed_input_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
+        "voice_steering_cases.json",
         "platform_forks_allowlist.json",
         "pending_python.json",
         "pending_swift.json",
@@ -690,6 +693,23 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     win_dialog_ttl_ms = int(round(adapt["dialog_hint_ttl_s"]["windows_dialog_ttl_s"] * 1000))
     assert f"Duration::from_millis({win_dialog_ttl_ms})" in rust_session
     return accessed
+
+
+def test_live_step_causes_are_optional_closed_and_content_free():
+    from freefall.agent_trace import STEP_CAUSES, format_agent_trace, sanitize_agent_trace_line
+
+    fixture = _load_json("live_step_cause_cases.json")
+    assert fixture["rule"] == "R-TIME-12"
+    assert "live_step_cause_cases.json" in (CONTRACT_DIR / "README.md").read_text(encoding="utf-8")
+    allowed = fixture["accepted"]
+    assert STEP_CAUSES == {line.split("step_cause=")[1] for line in allowed if "step_cause=" in line}
+    for line in allowed:
+        assert sanitize_agent_trace_line(line) == line
+    for line in fixture["rejected"]:
+        assert sanitize_agent_trace_line(line) is None
+    for value in ("private_label", "10,20", {"args": "private_label"}):
+        line = format_agent_trace(agent="stardive", ev="timing", step_cause=value)
+        assert "private_label" not in line and "10,20" not in line and "step_cause=" not in line
 
 
 def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
@@ -2244,9 +2264,9 @@ def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
     from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
 
     ax_cases = _load_json("ax_guard_cases.json")["cases"]
-    assert len(ax_cases) >= 35, f"expected AXG-01..35 in ax_guard_cases.json, got {len(ax_cases)}"
+    assert len(ax_cases) >= 40, f"expected AXG-01..40 in ax_guard_cases.json, got {len(ax_cases)}"
     target_cases = [c for c in ax_cases if c["kind"] == "target"]
-    assert len(target_cases) >= 29, "expected base + live-tipping + card_context target cases in ax_guard_cases.json"
+    assert len(target_cases) >= 34, "expected base + live-tipping + card_context + payment_only target cases"
 
     seen_card_ids: set[str] = set()
     for case in target_cases:
@@ -2518,6 +2538,9 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     assert "clients/windows/src/win/ax.rs" in cap["windows"]["code"]
     assert "clients/windows/src/uia.rs" in cap["windows"]["code"]
     assert "src/freefall/stardive/ax_inspect.py" in cap["brain"]["code"]
+    assert "src/freefall/stardive/no_change.py" in cap["brain"]["code"]
+    assert "tests/test_qwen_no_change_recovery.py" in cap["brain"]["tests"]
+    assert _load_json("no_change_completion_cases.json")["rule"] == cap["rule"]
     assert "src/freefall/live/qwen_direct.py" in cap["brain"]["code"]
     assert "raixis:qwen4-35b-a3b" in cap["summary"]
     assert "advisor_provider" in cap["summary"]
@@ -2537,7 +2560,7 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     ):
         assert token in doc, f"{DOC_REL} missing {token!r}"
 
-    # 6. scripts/ci/check_contract_guard.py protects all 4 AX inspect surfaces in CONTRACTED_EXACT
+    # 6. scripts/ci/check_contract_guard.py protects the inspect and recovery surfaces.
     guard_path = ROOT / "scripts/ci/check_contract_guard.py"
     spec = importlib.util.spec_from_file_location("check_contract_guard_ax_inspect", guard_path)
     assert spec is not None and spec.loader is not None
@@ -2545,8 +2568,102 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     spec.loader.exec_module(guard)
     for rel in (
         "src/freefall/stardive/ax_inspect.py",
+        "src/freefall/stardive/no_change.py",
         "app/Sources/FreefallClient/LiveSupport.swift",
         "clients/windows/src/win/ax.rs",
         "clients/windows/src/uia.rs",
     ):
         assert rel in guard.CONTRACTED_EXACT, f"{rel} missing from CONTRACTED_EXACT"
+
+
+def test_cap_agentos_03_native_slow_brain_contract_and_config_guards():
+    """CAP-AGENTOS-03 / R-AGENTOS-03: Native slow-brain Harness, dual-edition routing config guards,
+    Sidecar host, Skill engine, and Personal Agent pre-flight alignment stay synced in contract & guard."""
+    import importlib.util
+
+    from freefall.config import CWD_CONFIG_UNTRUSTED, RAIXIS_STAR_SLOW_AUTO
+    from freefall.raixis_auth import is_raixis_slow_brain_provider
+
+    assert RAIXIS_STAR_SLOW_AUTO == "raixis:star-slow-auto"
+    assert "slow_brain_provider" in CWD_CONFIG_UNTRUSTED
+    assert is_raixis_slow_brain_provider(RAIXIS_STAR_SLOW_AUTO) is True
+    assert is_raixis_slow_brain_provider("deepseek:deepseek-chat") is False
+
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AGENTOS-03" in caps_by_id, "parity_matrix.json missing CAP-AGENTOS-03"
+    cap = caps_by_id["CAP-AGENTOS-03"]
+    assert cap["rule"] == "R-AGENTOS-03"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    for rel in (
+        "src/freefall/providers/tool_stream.py",
+        "src/freefall/stardive/engines/document_evidence.py",
+        "src/freefall/stardive/engines/host.py",
+        "src/freefall/stardive/engines/native/engine.py",
+    ):
+        assert rel in cap["brain"]["code"], f"{rel} missing from CAP-AGENTOS-03 brain.code"
+
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in (
+        "CAP-AGENTOS-03",
+        "R-AGENTOS-03",
+        "NativeSlowBrainEngine",
+        "slow_brain_provider",
+        "raixis:star-slow-auto",
+        "SlowBrainHost",
+        "PreFlightAlignment",
+    ):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_agentos_03", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert "src/freefall/providers/tool_stream.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/document_evidence.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/host.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/native/" in guard.CONTRACTED_PREFIXES
+
+
+def test_cap_agentos_04_streamlined_payment_only_and_dual_platform_gates():
+    """CAP-AGENTOS-04 / R-AGENTOS-04: Default payment_only profile + zero-latency local decider,
+    narrowed dual-platform Gate 4 (AXG-01..40), scoped Gate 3 ROI, and non-freezing SecureFieldMask."""
+    from freefall.config import Config
+    from freefall.safety.gate import resolve_risk_profile
+    from freefall.server.action_approval import sensitive_control
+
+    assert Config().safety_profile == "payment_only"
+    assert resolve_risk_profile(Config()) == "payment_only"
+    assert resolve_risk_profile(Config(safety_profile="strict")) == "strict"
+
+    # Ordinary send & soft delete are released; payment & catastrophic destruction stay blocked.
+    assert sensitive_control({"role": "AXButton", "title": "发送"}) is False
+    assert sensitive_control({"role": "AXButton", "title": "删除"}) is False
+    assert sensitive_control({"role": "AXButton", "title": "永久删除"}) is True
+    assert sensitive_control({"role": "AXButton", "title": "注销账号"}) is True
+    assert sensitive_control({"role": "AXButton", "title": "立即支付"}) is True
+
+    # Dual-platform Gate 3 ROI scoping & non-freezing SecureFieldMask symmetry.
+    swift_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
+    rust_session = (ROOT / "clients/core/src/session.rs").read_text(encoding="utf-8")
+    swift_mask = (ROOT / "app/Sources/FreefallClient/SecureFieldMask.swift").read_text(encoding="utf-8")
+    assert "let validatePatch = strictHover && (checkPatch || (requireSharedSurfaceGuard && directPixels))" in swift_session
+    assert "let enforce_gate3_roi =" in rust_session
+    assert "setHoldDetail(.secureInput)" in swift_mask
+    assert "return .hold(.noBounds)" in swift_mask
+    assert "setHoldDetail(.webPageFound)" in swift_mask
+
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AGENTOS-04" in caps_by_id, "parity_matrix.json missing CAP-AGENTOS-04"
+    cap = caps_by_id["CAP-AGENTOS-04"]
+    assert cap["rule"] == "R-AGENTOS-04"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in ("CAP-AGENTOS-04", "R-AGENTOS-04", "payment_only", "AXG-01..40", "enforce_gate3_roi", "SecureFieldMask"):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
