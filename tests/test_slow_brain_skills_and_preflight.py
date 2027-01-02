@@ -187,5 +187,25 @@ def test_preflight_alignment_three_cases_and_zero_private_body_leak(tmp_path: Pa
         dec_c = pf.evaluate("把刚才那个发给洪波", coordinator=coord, current_matter_id="M-sd")
         assert dec_c.action == "clarify_required"
         assert len(dec_c.options) >= 2
+
+        # Spoken Chinese / Arabic / English ordinals, polite prefixes, particles, and exact labels
+        for spoken, expected_mode in (
+            ("选第一个吧", "update_artifact"),
+            ("麻烦帮我选第二个", "use_profile_new"),
+            ("我就选第三个呀", "fresh_independent"),
+            ("please choose the second one", "use_profile_new"),
+            ("pick 3", "fresh_independent"),
+            ("完全独立的新主题（不带旧项目内容）", "fresh_independent"),
+        ):
+            opt, _extra = resolve_preflight_reply(spoken, dec_b)
+            assert opt is not None and opt.mode == expected_mode, f"failed on {spoken!r}: got {opt}"
+
+        opt_extra, trailing = resolve_preflight_reply("麻烦选第一个吧，重点突出成本对比", dec_b)
+        assert opt_extra is not None and opt_extra.mode == "update_artifact"
+        assert "成本对比" in trailing
+
+        # Out-of-range ordinal does not match any option
+        opt_oob, _ = resolve_preflight_reply("选第五个吧", dec_b)
+        assert opt_oob is None
     finally:
         store.close()
