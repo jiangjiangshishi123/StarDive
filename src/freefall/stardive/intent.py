@@ -152,22 +152,27 @@ _KEYBOARD_REQUEST = re.compile(r"(?:用|[通透][过過]|按)(?:[键鍵][盘盤]
 # still needs the prohibition even when ASR omits a pause.
 _COMPOUND_END = re.compile(
     r"(?:(?<!部)分|(?<![这這那哪每几幾两兩一二三四五六七八九十\d])[个個]|[识識特类類区區性]|"
-    r"(?:按(?:照)?|依[据據]?|根[据據]|各|同|不同)[级級]|[无無有]差)"
+    r"(?:各|同|不同)[级級]|[无無有]差|"
+    # Require an ordering phrase before a qualified 级别. In e.g. 年级别执行
+    # the final two words can still mean “grade, do not execute”.
+    r"(?:按(?![钮鈕键鍵下])(?:照)?|依[据據]?|根[据據])"
+    r"(?:[\u4e00-\u9fff]{1,8}(?<![年班一二三四五六七八九十]))?[级級])"
     r"[别別](?=[执執]行|操作|[动動]作)"
 )
 # A value must belong to an instruction in the same clause. A question
 # (是否输入) or an unmatched quote does not establish an operand.
 _QUOTED = r"""(?:“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|"[^"]*"|'[^']*')"""
 _INPUT_VERB = r"(?:[输輸填写寫键鍵]入|粘[贴貼]|貼上)"
+_POSITION = r"(?:[上下左右][侧側方]|[上下]角|[顶頂底中]部|[里裡中内內])"
 _ACTION_VALUE = re.compile(
     r"(?:^|[，,。.!！?？;；]|[请請]|[帮幫替]我|(?<!最)[后後]|再|[并並](?:且)?|\b(?:please|and|then)\s+)\s*"
     r"(?:先|直接)?\s*"
     rf"(?:[把将將]\s*(?P<operand>{_QUOTED})(?=\s*{_INPUT_VERB})|"
-    r"(?:[在往]\w{1,12}[框栏欄格区區][中里裡内內]?)?"
+    rf"(?:[在往]\w{{0,12}}(?:[框栏欄格区區][中里裡内內]?|{_POSITION})(?:直接|先)?)?"
     rf"(?:{_INPUT_VERB}|(?:[把将將]\w{{1,12}})?改[成为為]|\b(?:type(?:\s+in)?|write|paste)\b)"
     rf"\s*(?:[:：]\s*)?(?P<input>{_QUOTED})|"
-    r"(?:[点點](?:[击擊选選])?|[单單双雙][击擊]|[选選][择擇]|按下|\b(?:click|select|press)\b(?:\s+the)?)"
-    r"(?:一下)?\s*(?:(?:\w{1,12}的|\w{0,8}(?:[上下左右][侧側方]|[上下]角|[里裡中内內]))\s*)?"
+    r"(?:[点點](?:[击擊选選])?|[单單双雙][击擊]|[选選][择擇]|按下|\b(?:click(?:\s+on)?|select|press)\b(?:\s+the)?)"
+    rf"(?:一下)?\s*(?:(?:\w{{1,12}}的|\w{{0,8}}{_POSITION})\s*)?"
     rf"(?P<label>{_QUOTED}|[暂暫]不(?:操作|[执執]行)))",
     re.I,
 )
