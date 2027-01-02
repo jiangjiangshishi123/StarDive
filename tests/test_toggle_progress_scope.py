@@ -157,11 +157,25 @@ def test_text_turn_scopes_toggle_advice_to_one_unresolved_loop(monkeypatch, host
             session.state = {"frontmost_app": "Other", "ax_focus": {"context": "Page"}}
             adapter._ws_pruned_items += 1
 
+        # Run the real consultation, including its per-turn budget and cleanup.
+        # Only the provider's network stream is synthetic.
+        streams = []
+
+        class Advisor:
+            supports_images = True
+
+            async def stream(self, messages, **kwargs):
+                streams.append(len(clicks))
+                if case.get("switch_app") == "advisor":
+                    switch_app()
+                if not case.get("empty_advice"):
+                    yield "请核对目标"
+
+        consult = agent._consult_visual_strategy_advisor
+
         async def advise(*, reason, **kwargs):
             advice.append((len(clicks), reason))
-            if case.get("switch_app") == "advisor":
-                switch_app()
-            return "" if case.get("empty_advice") else "请核对目标"
+            return await consult(reason=reason, **kwargs)
 
         async def dispatch(cmd, *args, **kwargs):
             if cmd.verb == "done":
@@ -200,7 +214,7 @@ def test_text_turn_scopes_toggle_advice_to_one_unresolved_loop(monkeypatch, host
         monkeypatch.setattr(agent, "_dispatch_dsl", dispatch)
         monkeypatch.setattr(agent, "_request_inspect_frame", inspect)
         monkeypatch.setattr(agent, "_consult_visual_strategy_advisor", advise)
-        monkeypatch.setattr(agent, "_resolve_visual_advisors", lambda: [])
+        monkeypatch.setattr(agent, "_resolve_visual_advisors", lambda: [Advisor()])
         try:
             await agent.run_text_once("逐次点击按钮切换到指定页面")
             expected = case["halt"] or len(actions)
@@ -209,6 +223,7 @@ def test_text_turn_scopes_toggle_advice_to_one_unresolved_loop(monkeypatch, host
             assert adapter.calls == expected + int(not case["halt"])
             assert not ws.commands
             assert advice == [(step, "toggle_loop") for step in case["advisor_steps"]]
+            assert streams == case["advisor_steps"]
             if step := case.get("prune"):
                 for text in samples[step]:
                     assert ("已反复点击无效的切换区域" in text) == (not case.get("switch_app"))

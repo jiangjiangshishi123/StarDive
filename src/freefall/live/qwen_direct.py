@@ -10437,6 +10437,7 @@ class QwenDirectLiveAgent:
                 watchdog_for_step = prev_watchdog_triggered
                 prev_watchdog_triggered = False
                 advisor_note = ""
+                advisor_consulted = False
                 if (
                     step_native_turn is None
                     and not audio_only_confirm_step
@@ -10492,6 +10493,7 @@ class QwenDirectLiveAgent:
                                     ),
                                 )
                             )
+                            advisor_consulted = True
                             if advisor_reason == "toggle_loop":
                                 toggle_advisor_requested = True
                             advice = await self._consult_visual_strategy_advisor(
@@ -10511,10 +10513,14 @@ class QwenDirectLiveAgent:
                                 advisor_last_frame_jpeg = raw_frame.jpeg
                             elif self._resolve_visual_advisor() is not None:
                                 advisor_last_ts = time.monotonic()
-                            if _sync_toggle_scope():
-                                advisor_note = ""
-                                step_review = step_review.removesuffix(TOGGLE_LOOP_WATCHDOG).rstrip()
                 effort_note = _XLOW_REASONING_HINT if (step_effort == "xlow" and not advisor_note) else ""
+                # An awaited provider can outlive the page that requested advice.
+                # Discard that page's hint and restore any suppressed reasoning note.
+                if advisor_consulted and _sync_toggle_scope():
+                    advisor_note = ""
+                    step_review = step_review.removesuffix(TOGGLE_LOOP_WATCHDOG).rstrip()
+                    if step_effort == "xlow":
+                        effort_note = _XLOW_REASONING_HINT
                 spend_hint_note = ""
                 if (
                     sensitive_intent
