@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from freefall.act.quartz import RecordingBackend
 from freefall.audio import write_wav
 from freefall.audio.local_speech import LocalSpeechError
 from freefall.audio.stt import (
@@ -521,12 +522,98 @@ class _NoopInputMonitor:
 
 
 # ------------------------------------------------- the done checks, offline
+def fixture_decider(monkeypatch, task, check, *, claim=None):
+    """Judge only the explicit final claim against this test's simulated app.
+
+    Leave the normal local rules intact for safety, voice and speculative
+    checks. Without an observer, even successful dispatch has no verdict.
+    """
+    from freefall.decide.local import create
+
+    if check is None:
+        return "local"
+
+    class Readback(LocalDecider):
+        async def decide(self, questions, *, text="", images=(), **kwargs):
+            # A two-turn fixture can defer its check until the final report.
+            explicit = claim is None or text.startswith(f"Task: {task}\nExpected effect: {claim}")
+            if [q.name for q in questions] == ["step_done"] and explicit:
+                matched = text.startswith(f"Task: {task}\n") and len(images) == 1 and check(images[0])
+                return [dq.Answer("step_done", "predicate", probability=float(matched), backend="fixture")]
+            return await super().decide(questions, text=text, images=images, **kwargs)
+
+    monkeypatch.setattr(
+        "freefall.decide.local.create", lambda rest, cfg: Readback() if rest == "fixture" else create(rest, cfg)
+    )
+    return "local:fixture"
+
+
+def assert_wire_outcome(events, outcome):
+    updates = [e["data"] for e in events if e["type"] == "task.updated"]
+    errors = [e["data"] for e in events if e["type"] == "error"]
+    cmd_ids = [c["cmd_id"] for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
+    assert len(set(cmd_ids)) == len(cmd_ids)
+    assert {u["task_id"] for u in updates} == {updates[0]["task_id"]}
+    (final,) = [u for u in updates if u["state"] in ("done", "stopped", "failed")]
+    if outcome == "done":
+        assert final["state"] == "done" and errors == []
+    else:
+        assert final["state"] == "stopped"
+        (error,) = errors
+        assert error["task_id"] == final["task_id"] and error["terminal"] is True
+        assert error["code"] == "unverified" and error["category"] == "task"
+        assert final["notes"][-1].startswith("Not verified: ")
+        reason = {
+            "unknown": "step_done returned no verdict",
+            "mismatch": "The local check did not confirm the requested outcome.",
+        }[outcome]
+        assert reason in error["message"]
+    return final
+
+
+def assert_cli_outcome(code, out, verified, summary, *, turns=1, commands=2):
+    counts = f"after {turns} turn(s), {commands} command(s)"
+    assert out.count("result: ") == 1, out
+    if verified:
+        assert code == 0 and f"result: done {counts}: {summary}" in out, out
+        assert "step_done p=1.00 (fixture," in out, out
+    else:
+        assert code == 1 and f"result: unverified {counts}; model claimed: {summary}" in out, out
+        assert "step_done returned no verdict" in out, out
+
+
+class FixtureBrowser(RecordingBackend):
+    """One simulated browser window. Neither ACKs nor done lines create tabs."""
+
+    shortcut = [("key_down", "cmd"), ("key_down", "t"), ("key_up", "t"), ("key_up", "cmd")]
+
+    def __init__(self, monkeypatch, task, observe):
+        super().__init__()
+        self.tabs = ["original"]
+        self.decider = fixture_decider(monkeypatch, task, self.opened if observe else None)
+
+    def opened(self, frame):
+        return self.tabs == ["original", "new"]
+
+    def accept(self, line):
+        if line == "press cmd+t":
+            self.tabs.append("new")
+
+    def post(self, event):
+        super().post(event)
+        if [(e.kind, e.key) for e in self.posted[-4:]] == self.shortcut:
+            self.tabs.append("new")
+
+    def assert_cli(self, code, out, observed):
+        assert [(e.kind, e.key) for e in self.posted] == self.shortcut
+        assert_cli_outcome(code, out, observed, "opened a new tab")
+
+
 def _fake_capture(monkeypatch):
     from PIL import Image
 
     from freefall.act import backend as act_backend
     from freefall.act import interrupt as act_interrupt
-    from freefall.act.quartz import RecordingBackend
     from freefall.types import DisplayGeometry
 
     class Backend:
@@ -539,16 +626,18 @@ def _fake_capture(monkeypatch):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a, **k: Backend())
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *a, **k: display)
     monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (10.0, 10.0))
+    monkeypatch.setattr("freefall.act.ax.element_chain", lambda *_: [])
+    monkeypatch.setattr("freefall.act.focus.make_front_app", lambda: None)
     if getattr(act_backend.live_backend, "__module__", "") == "freefall.act.backend":
         monkeypatch.setattr(act_backend, "live_backend", lambda: RecordingBackend())
     if getattr(act_interrupt.UserInputMonitor, "__module__", "") == "freefall.act.interrupt":
         monkeypatch.setattr(act_interrupt, "UserInputMonitor", _NoopInputMonitor)
 
 
-def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("observe", [False, True], ids=["dispatch", "tab"])
+def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys, observe):
     """Done check 1: networking to anything but loopback blocked, `stardive run
     --voice-file` with the local speech-to-text spec transcribes a `say` WAV."""
-    from freefall.act.quartz import RecordingBackend
     from freefall.providers.fake import FakeProvider
 
     wav = say_wav("Open a new tab", tmp_path / "request.wav")
@@ -556,7 +645,8 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
     monkeypatch.setattr(
         "freefall.providers.get_provider", lambda *_: FakeProvider(script='press cmd+t\ndone "opened a new tab"\n')
     )
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
+    browser = FixtureBrowser(monkeypatch, whisper.text, observe)
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: browser)
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     _fake_capture(monkeypatch)
@@ -569,7 +659,7 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
             "--provider",
             "ollama:scripted",
             "--decider",
-            "local",
+            browser.decider,
             "--voice-file",
             str(wav),
             "--stt",
@@ -579,14 +669,17 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
         ]
     )
     out = capsys.readouterr().out
-    assert code == 0, out
+    browser.assert_cli(code, out, observe)
     assert "-> whisper-local:whisper-1" in out and "task: Open a new tab." in out and "press cmd+t" in out
     posts = whisper.posts()
     assert posts and all(p["fields"]["language"] == "en" and p["audio"]["rate"] == 16000 for p in posts)
     assert offline == []
 
 
-def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(offline, whisper, tmp_path, monkeypatch):
+@pytest.mark.parametrize("observe", [False, True], ids=["ack", "tab"])
+def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(
+    offline, whisper, tmp_path, monkeypatch, observe
+):
     """Done check 2 (offline half): a Spanish `say` WAV goes through the
     app's audio path into a dry-run session; the language reaches the
     transcription request and the planner prompt, and the scripted model's
@@ -614,7 +707,8 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     assert rate == 24000 and len(pcm) / 2 / rate > 0.8
     planner = FakeProvider("scripted", 'press cmd+t\ndone "abrí una pestaña nueva"\n')
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-    hub = Hub(Config(provider="fake:scripted", decider="local", stt="whisper-local", stt_language="es"))
+    browser = FixtureBrowser(monkeypatch, SPANISH, observe)
+    hub = Hub(Config(provider="fake:scripted", decider=browser.decider, stt="whisper-local", stt_language="es"))
 
     async def run():
         seen = []
@@ -633,12 +727,15 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
                         seen.append(ev)
                         if ev["type"] == "computer.commands":
                             for c in ev["data"]["cmds"]:
+                                browser.accept(c["line"])
                                 await send(
                                     ws,
                                     "computer.command.results",
                                     results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, error="")],
                                 )
-                        if ev["type"] == "task.updated" and ev["data"].get("state") == "done":
+                        if ev["type"] == "error":
+                            assert ev["data"]["code"] == "unverified", ev
+                        if ev["type"] == "task.updated" and ev["data"].get("state") in ("done", "stopped", "failed"):
                             return seen
 
     events = asyncio.run(run())
@@ -647,7 +744,9 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     titles = [e["data"]["title"] for e in events if e["type"] == "task.updated"]
     assert titles[0] == SPANISH
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
-    assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "drive" for c in cmds)
+    assert [c["line"] for c in cmds] == ["press cmd+t", 'done "abrí una pestaña nueva"']
+    assert all(c["mode"] == "drive" for c in cmds) and len(planner.calls) == 1
+    assert_wire_outcome(events, "done" if observe else "unknown")
     prompt = planner.calls[0]["messages"][0].content
     assert "the user speaks Spanish" in prompt
     assert planner.calls[0]["messages"][1].content.startswith(f"Task: {SPANISH}")

@@ -214,10 +214,11 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 
 
 @pytest.mark.parametrize("provider", ["vercel:openai/gpt-6-luna", "ollama:fixture"])
-def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider):
+@pytest.mark.parametrize("observe", [False, True], ids=["dispatch", "apply"])
+def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider, observe):
     """Synthetic frames and two turns through the configured loopback server."""
     from freefall.act.quartz import RecordingBackend
-    from test_voice_local import _fake_capture
+    from test_voice_local import _fake_capture, assert_cli_outcome, fixture_decider
 
     local = provider.startswith("ollama:")
     turns = iter(
@@ -233,7 +234,23 @@ def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch
     monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", server.url + "/v1")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "unrelated")
-    rec = RecordingBackend()
+
+    class ApplyButton(RecordingBackend):
+        pressed = False
+        applied = 0
+
+        def post(self, event):
+            super().post(event)
+            if event.kind in ("mouse_down", "mouse_up"):
+                inside = 35 <= event.x < 46 and 45 <= event.y < 56 and event.button == "left"
+                if event.kind == "mouse_up" and inside and self.pressed:
+                    self.applied += 1
+                self.pressed = event.kind == "mouse_down" and inside
+
+    rec = ApplyButton()
+    decider = fixture_decider(
+        monkeypatch, "click Apply", (lambda _: rec.applied == 1) if observe else None, claim="clicked Apply"
+    )
     monkeypatch.setattr("freefall.act.backend.live_backend", lambda: rec)
     monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
     monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
@@ -247,16 +264,20 @@ def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch
             str(conf),
             "--provider",
             provider,
+            *(["--decider", decider] if observe else []),
             "--yes-live",
             "--text",
             "click Apply",
         ]
     )
     out = capsys.readouterr().out
-    assert code == 0, out
     assert "cmd 1.1  click 40 50" in out
-    assert any(e.kind == "mouse_move" and (e.x, e.y) == (40.5, 50.5) for e in rec.posted)
-    assert "result: done after 2 turn(s)" in out and "clicked Apply" in out
+    assert [(e.kind, e.x, e.y) for e in rec.posted] == [
+        ("mouse_move", 40.5, 50.5),
+        ("mouse_down", 40.5, 50.5),
+        ("mouse_up", 40.5, 50.5),
+    ]
+    assert_cli_outcome(code, out, observe, "clicked Apply", turns=2)
     assert len(server.requests) == 2 and KEY not in out
     for request in server.requests:
         assert request["body"]["model"] == provider.split(":", 1)[1]

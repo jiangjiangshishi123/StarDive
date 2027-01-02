@@ -20,15 +20,18 @@ import pytest
 from freefall.audio import read_wav
 from freefall.audio.sources import resample
 from freefall.audio.utterance import clean_transcript, heard_speech, is_stop
+from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 
 from brain_host import as_brain_host
+from test_voice_local import assert_wire_outcome, fixture_decider
 from test_voice_local import offline, whisper  # noqa: F401  (fixtures)
 
 FIX = Path(__file__).parent / "fixtures" / "voice"
 SCRIPT = 'click 100 50\ntype "hello"\nsay "I typed hello"\ndone "typed hello"\n'
 FIRST = "click 100 50"
+REQUESTED = {"en": "hello", "fr": "bonjour", "ar": "مرحباً"}
 
 # What whisper.cpp v1.9.5 with ggml-base.bin wrote for each fixture, language set.
 RECORDED = {
@@ -157,9 +160,25 @@ def test_not_stop_words(text):
 
 
 # -------------------------------------------------------- through the wire
+class Notes:
+    """A simulated Notes form. Clicking the heading cannot edit the body."""
+
+    def __init__(self):
+        self.focus = None
+        self.fields = {"heading": "", "body": ""}
+
+    def apply(self, line):
+        cmd = parse_line(line)
+        if cmd.verb == "click":
+            self.focus = {(100, 20): "heading", (100, 50): "body"}.get((cmd.args["x"], cmd.args["y"]))
+        elif cmd.verb == "type" and self.focus:
+            self.fields[self.focus] += cmd.args["text"]
+
+
 class Client:
-    def __init__(self, ws):
+    def __init__(self, ws, notes=None):
         self.ws, self.events, self.lines = ws, [], []
+        self.notes = notes
         self.hold = asyncio.Event()
         self.hold.set()
         self.reader = asyncio.create_task(self.read())
@@ -180,6 +199,9 @@ class Client:
 
         self.lines += [c["line"] for c in cmds]
         await self.hold.wait()
+        if self.notes is not None:
+            for c in cmds:
+                self.notes.apply(c["line"])
         try:
             await self.send(
                 "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, error="") for c in cmds]
@@ -222,7 +244,7 @@ def paused(ev):
     return ev["type"] == "computer.label.updated" and ev["data"]["label"] == "Paused"
 
 
-def wire(cfg, body, monkeypatch):
+def wire(cfg, body, monkeypatch, *, script=SCRIPT, readback=False):
     """Run `body(client, created, planner)` against a Hub on loopback."""
     from PIL import Image
     from websockets.asyncio.client import connect
@@ -231,7 +253,15 @@ def wire(cfg, body, monkeypatch):
     from freefall.server import Hub
     from freefall.server.session import HEADER
 
-    planner = FakeProvider("scripted", SCRIPT)
+    planner = FakeProvider("scripted", script)
+    notes = Notes() if readback else None
+    if notes is not None:
+        lang = cfg.stt_language
+        cfg.decider = fixture_decider(
+            monkeypatch,
+            RECORDED[f"{lang}_open_type"],
+            lambda _: notes.fields == {"heading": "", "body": REQUESTED[lang]},
+        )
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_a, **_k: planner)
     buf = io.BytesIO()
     Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
@@ -240,7 +270,7 @@ def wire(cfg, body, monkeypatch):
         async with serve(Hub(cfg).websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as server:
             port = server.sockets[0].getsockname()[1]
             async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20, proxy=None) as ws:
-                c = Client(ws)
+                c = Client(ws, notes)
                 await c.send(
                     "session.create",
                     mode="background",
@@ -262,12 +292,22 @@ def local(lang):
 
 
 @pytest.mark.parametrize("lang", ["en", "fr", "ar"])
-def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisper, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("case", ["ack", "matched", "wrong-text", "wrong-field"])
+def test_spoken_request_reaches_the_planner_and_the_fixture(lang, case, offline, whisper, monkeypatch):  # noqa: F811
     """Check 1 and 3: the transcript becomes the task, the planner gets it,
     the fixture gets the planned actions, the reply comes back as `say`, and
     nothing leaves the Mac."""
     as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[f"{lang}_open_type"]
+    # Preserve the original English-only script for all three ACK-only runs.
+    # Even with a readback, "hello" cannot satisfy the French or Arabic request.
+    word = REQUESTED[lang]
+    if case == "ack":
+        word = "hello"
+    elif case == "wrong-text":
+        word = "bonjour" if lang == "en" else "hello"
+    first = "click 100 20" if case == "wrong-field" else FIRST
+    script = SCRIPT.replace(FIRST, first).replace("hello", word)
 
     async def body(c, created, planner):
         await c.speak(f"{lang}_open_type")
@@ -277,11 +317,17 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert c.of("task.updated")[0]["title"] == RECORDED[f"{lang}_open_type"]
         assert c.of("task.updated")[0]["origin"] == "user"
         assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
-        assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
-        assert [s["text"] for s in c.of("say")] == ["I typed hello"]
-        assert c.of("error") == []
+        assert len(planner.calls) == 1
+        assert c.lines == [first, f'type "{word}"', f'say "I typed {word}"', f'done "typed {word}"']
+        assert [s["text"] for s in c.of("say")] == [f"I typed {word}"]
+        if case == "ack":
+            assert_wire_outcome(c.events, "unknown")
+        else:
+            field = "heading" if case == "wrong-field" else "body"
+            assert c.notes.fields[field] == word
+            assert_wire_outcome(c.events, "done" if case == "matched" else "mismatch")
 
-    wire(local(lang), body, monkeypatch)
+    wire(local(lang), body, monkeypatch, script=script, readback=case != "ack")
     (req,) = whisper.posts()
     assert req["fields"]["language"] == lang and req["auth"] is None and req["audio"]["rate"] == 16000
     assert offline == []
@@ -334,7 +380,8 @@ def test_stop_mid_task_stops_before_the_next_command(how, offline, whisper, monk
 
 
 @pytest.mark.parametrize("name", ["silence", "cough"])
-def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisper, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("readback", [False, True], ids=["ack", "notes"])
+def test_noise_starts_nothing_and_the_session_still_answers(name, readback, offline, whisper, monkeypatch):  # noqa: F811
     """Check 5: silence is not even transcribed; a cough's "[gunshot]" plans
     nothing. Both say "No speech heard", and the next request still runs."""
     as_brain_host(monkeypatch, "macos")
@@ -349,26 +396,34 @@ def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisp
         mark = len(c.events)
         whisper.text = RECORDED["en_open_type"]
         await c.speak("en_open_type")
-        assert (await c.wait(finished, 10, mark))["data"]["state"] == "done"
+        await c.wait(finished, 10, mark)
+        assert len(planner.calls) == 1 and c.lines == SCRIPT.splitlines()
+        assert c.of("task.updated", mark)[0]["title"] == RECORDED["en_open_type"]
+        assert_wire_outcome(c.events[mark:], "done" if readback else "unknown")
 
-    wire(local("en"), body, monkeypatch)
+    wire(local("en"), body, monkeypatch, readback=readback)
     assert len(whisper.posts()) == (1 if name == "silence" else 2)
     assert offline == []
 
 
-def test_a_very_fast_speaker_does_not_crash_the_session(offline, whisper, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("corrected", [False, True], ids=["misheard", "corrected-transcript"])
+def test_a_very_fast_speaker_does_not_crash_the_session(corrected, offline, whisper, monkeypatch):  # noqa: F811
     """Check 5: whisper mishears a 480 wpm request; it is planned like any
     other request (push to talk is addressed to StarDive) and nothing breaks."""
     as_brain_host(monkeypatch, "macos")
-    whisper.text = RECORDED["en_fast"]
+    # Same WAV. The control injects an accurate transcript and a Notes readback.
+    whisper.text = RECORDED["en_open_type" if corrected else "en_fast"]
 
     async def body(c, created, planner):
         await c.speak("en_fast")
-        assert (await c.wait(finished, 10))["data"]["state"] == "done"
-        assert c.of("task.updated")[0]["title"] == RECORDED["en_fast"]
-        assert c.of("error") == []
+        await c.wait(finished, 10)
+        assert c.of("task.updated")[0]["title"] == whisper.text
+        assert len(planner.calls) == 1 and c.lines == SCRIPT.splitlines()
+        assert_wire_outcome(c.events, "done" if corrected else "unknown")
 
-    wire(local("en"), body, monkeypatch)
+    wire(local("en"), body, monkeypatch, readback=corrected)
+    (req,) = whisper.posts()
+    assert req["fields"]["language"] == "en" and req["audio"]["rate"] == 16000
     assert offline == []
 
 

@@ -335,7 +335,8 @@ def test_windows_capture_never_silently_ignores_exclusions():
         backends.make_backend("auto", ["secret"])
 
 
-def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("observe", [False, True], ids=["dispatch", "recording"])
+def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys, observe):
     from contextlib import nullcontext
 
     import mss
@@ -345,6 +346,7 @@ def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
     from freefall.capture import displays
     from freefall.providers.fake import DEMO_SCRIPT, FakeProvider
     from freefall.types import DisplayGeometry
+    from test_voice_local import assert_cli_outcome, fixture_decider
 
     display = DisplayGeometry(2, -1280, -80, 1280, 720, 1, False)
     regions = []
@@ -354,11 +356,26 @@ def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
         return SimpleNamespace(size=(1280, 720), bgra=bytes(1280 * 720 * 4))
 
     rec = RecordingBackend()
+    # This check covers only the recording in the simulated secondary display.
+    recording = [
+        ("mouse_move", -639.5, 280.5, None),
+        ("mouse_move", -639.5, 280.5, None),
+        ("mouse_down", -639.5, 280.5, None),
+        ("mouse_up", -639.5, 280.5, None),
+        ("unicode", None, None, "hello from StarDive"),
+    ]
+
+    def recorded(frame):
+        return [(e.kind, e.x, e.y, e.text) for e in rec.posted] == recording
+
+    task = "Record the demo on the secondary display" if observe else "demo"
+    decider = fixture_decider(monkeypatch, task, recorded if observe else None)
     monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(displays, "list_displays", lambda: [display])
     monkeypatch.setattr(displays, "cursor_position", lambda: (-100, 100))
     monkeypatch.setattr(mss, "MSS", lambda: nullcontext(SimpleNamespace(grab=grab)))
     monkeypatch.setattr(backend, "live_backend", lambda: rec)
+    monkeypatch.setattr("freefall.act.focus.make_front_app", lambda: None)
     monkeypatch.setattr(providers, "get_provider", lambda *a, **kw: FakeProvider("demo", DEMO_SCRIPT))
     monkeypatch.setattr(
         "freefall.act.interrupt.UserInputMonitor",
@@ -371,15 +388,16 @@ def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
         "load_config",
         lambda *_: cli.Config(
             provider="ollama:demo",
-            decider="local",
+            decider=decider,
             confirmations=False,
             data_dir=str(tmp_path),
             runs_dir=str(tmp_path),
         ),
     )
-    assert cli.main(["run", "--yes-live", "--text", "demo"]) == 0
+    code = cli.main(["run", "--yes-live", "--text", task])
     assert regions[0] == {"left": -1280, "top": -80, "width": 1280, "height": 720}
-    assert any(e.kind == "mouse_move" and (e.x, e.y) == (-639.5, 280.5) for e in rec.posted)
+    assert [(e.kind, e.x, e.y, e.text) for e in rec.posted] == recording
+    assert_cli_outcome(code, capsys.readouterr().out, observe, "demo finished", commands=5)
 
 
 def test_windows_cannot_disable_live_hooks(monkeypatch, capsys):

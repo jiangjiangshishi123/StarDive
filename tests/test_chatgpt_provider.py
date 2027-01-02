@@ -903,11 +903,15 @@ async def send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 
 
-def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
+@pytest.mark.parametrize("observe", [False, True], ids=["ack", "tab"])
+def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex, monkeypatch, observe):
     """The done check: speech-free text task -> StarDive brain -> chatgpt: provider ->
     stub Codex app-server -> freefall_commands tool -> safety gate -> dry-run
-    command for the FixtureApp client, acknowledged, task done."""
-    cfg = Config(provider="chatgpt:", decider="local", codex_bin=codex.exe, data_dir=str(codex.home / "data"))
+    command for the FixtureApp client. Only a checked new tab completes it."""
+    from test_voice_local import FixtureBrowser, assert_wire_outcome
+
+    browser = FixtureBrowser(monkeypatch, "open a new Safari tab", observe)
+    cfg = Config(provider="chatgpt:", decider=browser.decider, codex_bin=codex.exe, data_dir=str(codex.home / "data"))
 
     async def run():
         hub = Hub(cfg)
@@ -933,13 +937,14 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
                             d = ev["data"]
                             if ev["type"] == "computer.commands":
                                 for c in d["cmds"]:
+                                    browser.accept(c["line"])
                                     await send(
                                         ws,
                                         "computer.command.results",
                                         results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)],
                                     )
                             elif ev["type"] == "error":
-                                raise AssertionError(d)
+                                assert d["code"] == "unverified", d
                             elif ev["type"] == "task.updated" and d.get("state") in ("done", "stopped", "failed"):
                                 break
         finally:
@@ -947,8 +952,7 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         return events
 
     events = asyncio.run(run())
-    final = [e["data"] for e in events if e["type"] == "task.updated"][-1]
-    assert final["state"] == "done", final
+    final = assert_wire_outcome(events, "done" if observe else "unknown")
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
     assert [c["line"] for c in cmds] == ["press cmd+t", 'done "opened a new Safari tab"']
     safety = [e["data"] for e in events if e["type"] == "computer.safety.finished"]
@@ -956,6 +960,7 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     created = next(e["data"] for e in events if e["type"] == "session.created")
     assert created.get("mode", "drive") == "drive"
     sent = [e["in"] for e in codex.entries() if "in" in e]
+    assert sum(m.get("method") == "turn/start" for m in sent) == 1
     tool_answers = [m for m in sent if "result" in m and "contentItems" in m["result"]]
     assert len(tool_answers) == 1
     print(

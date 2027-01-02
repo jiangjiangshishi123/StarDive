@@ -21,7 +21,7 @@ from freefall.audio import write_wav
 from freefall.audio.voice import TranscriptionFailed, stt_failure_reason
 from freefall.cli import main
 
-from test_voice_local import _fake_capture
+from test_voice_local import FixtureBrowser, _fake_capture
 
 RATE = 16000
 STT = "openai-compatible:whisper-1"
@@ -36,7 +36,7 @@ def silence(seconds):
     return b"\x00\x00" * int(RATE * seconds)
 
 
-def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
+def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1", *, browser=None):
     from freefall.act.quartz import RecordingBackend
     from freefall.providers.fake import FakeProvider
 
@@ -44,7 +44,8 @@ def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
     write_wav(wav, pcm, RATE)
     planner = FakeProvider(script='press cmd+t\ndone "opened a new tab"\n')
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
+    recorder = browser if browser is not None else RecordingBackend()
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: recorder)
     monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", base_url)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")  # keyless works too once #101 lands
     conf = tmp_path / "c.toml"
@@ -59,7 +60,7 @@ def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
             "--provider",
             "ollama:scripted",
             "--decider",
-            "local",
+            browser.decider if browser is not None else "local",
             "--voice-file",
             str(wav),
             "--stt",
@@ -104,11 +105,13 @@ def test_a_silent_wav_is_still_no_utterance(tmp_path, monkeypatch, capsys):
     assert "speech-to-text failed" not in out and calls == [], "no speech, no transcription request"
 
 
-def test_a_200_transcript_runs_the_task(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("observe", [False, True], ids=["dispatch", "tab"])
+def test_a_200_transcript_runs_the_task(tmp_path, monkeypatch, capsys, observe):
+    browser = FixtureBrowser(monkeypatch, "Open a new tab.", observe)
     with mocked(lambda req: httpx.Response(200, json={"text": "Open a new tab."})):
-        code = run(tmp_path, monkeypatch, silence(0.3) + tone(1.0) + silence(0.8))
+        code = run(tmp_path, monkeypatch, silence(0.3) + tone(1.0) + silence(0.8), browser=browser)
     out = capsys.readouterr().out
-    assert code == 0, out
+    browser.assert_cli(code, out, observe)
     assert "task: Open a new tab." in out and "speech-to-text failed" not in out
 
 
@@ -198,10 +201,12 @@ def test_speech_meant_for_someone_else_is_no_utterance_not_a_failure(tmp_path, m
     assert "no utterance addressed to the agent; nothing to do" in out and "speech-to-text failed" not in out
 
 
-def test_a_later_utterance_that_works_still_runs_the_task(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("observe", [False, True], ids=["dispatch", "tab"])
+def test_a_later_utterance_that_works_still_runs_the_task(tmp_path, monkeypatch, capsys, observe):
+    browser = FixtureBrowser(monkeypatch, "Open a new tab.", observe)
     answers = iter([httpx.Response(503), httpx.Response(200, json={"text": "Open a new tab."})])
     with mocked(lambda req: next(answers)):
-        code = run(tmp_path, monkeypatch, TWO_UTTERANCES)
+        code = run(tmp_path, monkeypatch, TWO_UTTERANCES, browser=browser)
     out = capsys.readouterr().out
-    assert code == 0, out
+    browser.assert_cli(code, out, observe)
     assert "task: Open a new tab." in out and "speech-to-text failed" not in out

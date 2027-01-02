@@ -25,15 +25,18 @@ class Notes(FakeLiveBackend):
         await super().send_text(text)
 
 
-async def delegated(monkeypatch, script, ack=False):
+async def delegated(monkeypatch, script, ack=False, *, task="draft notes", decider="local", client=None):
     """A Live session that delegated a task to a planner running `script`.
     The client leaves commands waiting for their acknowledgement, unless
     `ack`: then it accepts each one."""
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script=script))
     s, _ = local_session()
+    s.cfg.decider = decider
     sent = asyncio.Event()
 
     async def emit(kind, **data):
+        if client is not None:
+            client(s, kind, data)
         if kind == "computer.commands":
             sent.set()
             if ack:
@@ -45,7 +48,7 @@ async def delegated(monkeypatch, script, ack=False):
     backend = Notes()
     agent = LiveAgent(s, backend, None, None)
     s.live = agent
-    r = await agent.tool_task("delegate", "draft notes")
+    r = await agent.tool_task("delegate", task)
     assert r["ok"], r
     # Its watcher: the agent's only task (in `tasks` before this fix).
     (watcher,) = set(getattr(agent, "delegates", ())) | agent.tasks
@@ -101,12 +104,50 @@ def test_the_live_model_own_stop_also_gets_the_note(monkeypatch):
     asyncio.run(run())
 
 
-def test_control_a_natural_end_sends_the_note(monkeypatch):
+@pytest.mark.parametrize("draft", [None, "Other text", "Meeting notes"], ids=["claim", "wrong-draft", "draft"])
+def test_control_a_natural_end_sends_the_note(monkeypatch, draft):
+    from freefall.commands import parse_line
+    from test_server import frame
+    from test_voice_local import fixture_decider
+
+    received, errors = [], []
+    editor = ""
+
+    def client(session, kind, data):
+        nonlocal editor
+        if kind == "error":
+            errors.append(data)
+        if kind == "computer.commands":
+            for cmd in data["cmds"]:
+                received.append(cmd["line"])
+                command = parse_line(cmd["line"])
+                if command.verb == "type":
+                    editor += command.args["text"]
+                    session.media(frame(2, "gray", (1280, 831)))
+
+    task = 'draft notes containing "Meeting notes"' if draft is not None else "draft notes"
+    decider = fixture_decider(monkeypatch, task, (lambda _: editor == "Meeting notes") if draft is not None else None)
+    script = (f'type "{draft}"\n' if draft is not None else "") + 'done "drafted"\n'
+
     async def run():
-        s, agent, backend, task_id, watcher, _ = await delegated(monkeypatch, 'done "drafted"\n', ack=True)
+        s, agent, backend, task_id, watcher, _ = await delegated(
+            monkeypatch, script, ack=True, task=task, decider=decider, client=client
+        )
         try:
             text = await note_of(watcher, backend)
-            assert text == f"[StarDive note] Delegated task #{task_id} ended (done): drafted", text
+            assert received == script.splitlines()
+            assert editor == (draft or "")
+            state = s.describe(s.tasks.get(task_id))["state"]
+            if draft == "Meeting notes":
+                assert state == "done" and errors == []
+                assert text == f"[StarDive note] Delegated task #{task_id} ended (done): drafted", text
+            else:
+                assert state == "stopped"
+                (error,) = errors
+                assert error["code"] == "unverified" and error["task_id"] == task_id
+                assert ("step_done returned no verdict" if draft is None else "did not confirm") in error["message"]
+                assert text == f"[StarDive note] Delegated task #{task_id} ended (stopped): Not verified: drafted", text
+            assert watcher.done() and not agent.tasks
         finally:
             await s.close()
 

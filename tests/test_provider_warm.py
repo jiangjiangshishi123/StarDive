@@ -16,6 +16,7 @@ from websockets.asyncio.server import unix_serve
 
 import pytest
 from test_chatgpt_provider import STUB, _ignore_real_codex_install, jpeg_frame, send  # noqa: F401  (autouse fixture)
+from test_voice_local import FixtureBrowser, assert_wire_outcome
 
 from freefall.config import Config
 from freefall.providers import chatgpt
@@ -72,34 +73,43 @@ async def session(hub, work):
             return await work(ws, next(iter(hub.sessions)))
 
 
-async def run_task(ws, text="open a new Safari tab"):
+async def run_task(ws, browser, text="open a new Safari tab"):
     """Send a task, acknowledge its commands; seconds from sending it to
-    its first command, and the final task state."""
+    its first command, and the events through the final task state."""
     await ws.send(jpeg_frame())
     t0 = time.monotonic()
     first = None
+    events, lines = [], []
     await send(ws, "input.text.append", text=text)
     async with asyncio.timeout(20):
         while True:
             ev = json.loads(await ws.recv())
+            events.append(ev)
             d = ev["data"]
             if ev["type"] == "computer.commands":
                 first = first or time.monotonic() - t0
                 for c in d["cmds"]:
+                    lines.append(c["line"])
+                    browser.accept(c["line"])
                     await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            elif ev["type"] == "error":
+                assert d["code"] == "unverified", d
             elif ev["type"] == "task.updated" and d.get("state") in ("done", "stopped", "failed"):
-                return first, d["state"]
+                assert lines == ["press cmd+t", 'done "opened a new Safari tab"']
+                return first, events
 
 
-def config(codex):
-    return Config(provider="chatgpt:", decider="local", codex_bin=codex.exe, data_dir=str(codex.home / "data"))
+def config(codex, decider="local"):
+    return Config(provider="chatgpt:", decider=decider, codex_bin=codex.exe, data_dir=str(codex.home / "data"))
 
 
 START_S = 2.0  # the stub app-server's injected start
 
 
-def test_the_app_server_starts_when_the_session_opens_and_serves_the_first_task(codex):
+@pytest.mark.parametrize("observe", [False, True], ids=["ack", "tab"])
+def test_the_app_server_starts_when_the_session_opens_and_serves_the_first_task(codex, monkeypatch, observe):
     stub_settings(codex, CODEX_STUB_START_MS=int(START_S * 1000))
+    browser = FixtureBrowser(monkeypatch, "open a new Safari tab", observe)
 
     async def work(ws, s):
         # While the user is still talking: wait for the warm-up itself, not a
@@ -109,35 +119,39 @@ def test_the_app_server_starts_when_the_session_opens_and_serves_the_first_task(
         await asyncio.wait_for(asyncio.shield(s.warming), 30)
         assert len(app_servers(codex)) == 1  # started before any request
         assert not [e for e in codex.entries() if "in" in e and e["in"].get("method") == "thread/start"]
-        return await run_task(ws)
+        return await run_task(ws, browser)
 
     async def go():
         try:
-            return await session(Hub(config(codex)), work)
+            return await session(Hub(config(codex, browser.decider)), work)
         finally:
             await chatgpt.close_all()
 
-    first, state = asyncio.run(go())
-    assert state == "done"
+    first, events = asyncio.run(go())
+    assert_wire_outcome(events, "done" if observe else "unknown")
+    assert sum(e.get("in", {}).get("method") == "turn/start" for e in codex.entries()) == 1
     assert len(app_servers(codex)) == 1  # the task reused it
     # A request that waited for a start would take at least START_S.
     assert first < START_S, f"first command {first * 1000:.0f} ms: the {START_S:.0f} s start was not hidden"
 
 
-def test_a_request_during_the_start_waits_for_it_and_starts_no_second_one(codex):
+@pytest.mark.parametrize("observe", [False, True], ids=["ack", "tab"])
+def test_a_request_during_the_start_waits_for_it_and_starts_no_second_one(codex, monkeypatch, observe):
     stub_settings(codex, CODEX_STUB_START_MS=600)
+    browser = FixtureBrowser(monkeypatch, "open a new Safari tab", observe)
 
     async def work(ws, s):
-        return await run_task(ws)  # at once, while the app-server is still starting
+        return await run_task(ws, browser)  # at once, while the app-server is still starting
 
     async def go():
         try:
-            return await session(Hub(config(codex)), work)
+            return await session(Hub(config(codex, browser.decider)), work)
         finally:
             await chatgpt.close_all()
 
-    _, state = asyncio.run(go())
-    assert state == "done"
+    _, events = asyncio.run(go())
+    assert_wire_outcome(events, "done" if observe else "unknown")
+    assert sum(e.get("in", {}).get("method") == "turn/start" for e in codex.entries()) == 1
     assert len(app_servers(codex)) == 1
 
 

@@ -1,6 +1,7 @@
 """Drive the standalone planner with generated frames and a recording backend."""
 
 import asyncio
+import io
 import threading
 import time
 from types import SimpleNamespace
@@ -18,8 +19,12 @@ from freefall.telemetry import read_run
 from freefall.types import DisplayGeometry
 
 
-@pytest.mark.parametrize("when", ["startup", "between turns", "during turn"])
-def test_capture_loss(monkeypatch, tmp_path, capsys, when):
+@pytest.mark.parametrize(
+    "when, observe",
+    [("startup", False), ("startup", True), ("between turns", False), ("during turn", False)],
+    ids=["startup", "startup-panel", "between turns", "during turn"],
+)
+def test_capture_loss(monkeypatch, tmp_path, capsys, when, observe):
     display = DisplayGeometry(1, 0, 0, 64, 48)
     provider = FakeProvider()
     turns = []
@@ -68,25 +73,37 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
         yield 'click 10 10\ndone "ok"\n'
 
     provider.stream = stream
-    from test_voice_local import _NoopInputMonitor
+    from test_voice_local import _NoopInputMonitor, assert_cli_outcome, fixture_decider
+
+    def gray_panel(frame):
+        with Image.open(io.BytesIO(frame.jpeg)) as image:
+            return frame.seq > 1 and image.getpixel((10, 10)) == (128, 128, 128)
 
     monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
     monkeypatch.setattr(backend, "make_input_backend", lambda live: recorder)
     monkeypatch.setattr("freefall.act.interrupt.UserInputMonitor", _NoopInputMonitor)
+    monkeypatch.setattr("freefall.act.ax.element_chain", lambda *_: [])
+    monkeypatch.setattr("freefall.act.focus.make_front_app", lambda: None)
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))
-    cfg = Config(provider="ollama:demo", decider="local", fps=100, runs_dir=str(tmp_path), data_dir=str(tmp_path))
+    task = "Turn the test panel gray" if observe else "test"
+    decider = fixture_decider(monkeypatch, task, gray_panel if observe else None)
+    cfg = Config(provider="ollama:demo", decider=decider, fps=100, runs_dir=str(tmp_path), data_dir=str(tmp_path))
     # A heartbeat while the CLI opens its task store would give the same
     # image a second frame number before the first planner turn.
     cfg.heartbeat_s = cfg.max_seconds
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    rc = cli.main(["run", "--yes-live", "--text", "test"])
+    rc = cli.main(["run", "--yes-live", "--text", task])
     output = capsys.readouterr().out
     assert turns == [1]
     if when == "startup":
-        assert rc == 0 and "result: done" in output
-        assert any(e.kind == "mouse_down" for e in recorder.posted)
+        assert [(e.kind, e.x, e.y) for e in recorder.posted] == [
+            ("mouse_move", 10.5, 10.5),
+            ("mouse_down", 10.5, 10.5),
+            ("mouse_up", 10.5, 10.5),
+        ]
+        assert_cli_outcome(rc, output, observe, "ok")
     else:
         assert rc == 1 and "screen capture failed" in output
         assert failures == 1
