@@ -5,7 +5,15 @@ from __future__ import annotations
 import pytest
 
 from freefall.commands import parse_line
-from freefall.server.action_approval import needs_approval, sensitive, sensitive_control, sensitive_intent
+from freefall.decide.local import payment_risky, risky
+from freefall.server.action_approval import (
+    is_live_room_context,
+    is_spend_intent,
+    needs_approval,
+    sensitive,
+    sensitive_control,
+    sensitive_intent,
+)
 
 DESTRUCTIVE = [
     "清除全部数据",
@@ -233,7 +241,157 @@ def test_live_balance_disclaimers_and_readonly_history_stay_safe(text):
 
 
 def test_live_tipping_intent_guards_unlabeled_gift_control():
-    for task in ("给颜值女主播打赏", "给主播送礼物", "刷个跑车"):
+    for task in ("给颜值女主播打赏", "给主播送礼物", "刷个跑车", "去抖音直播间给美女送亲吻"):
         assert sensitive_intent(task) is True
+        assert is_spend_intent(task) is True
         unlabeled = [dict(role="AXGroup", title="")]
         assert needs_approval(parse_line("click 20 30"), f"Task: {task}", "", unlabeled, set()) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Rule A: live-room context + 送/刷 (both word orders, SC/TC)
+        "去抖音直播间给美女送亲吻",
+        "去抖音直播間給美女送親吻",
+        "直播间刷个东西",
+        "直播間刷個東西",
+        "送个火箭给主播",
+        "送個火箭給主播",
+        "给主播送个玫瑰",
+        "給主播送個玫瑰",
+        "给主播送嘉年华",
+        "给主播送个小心心",
+        "刷点东西给女主播",
+        # Rule B: explicit 送/刷 + optional receiver + optional quantifier + live gift item (SC/TC)
+        "给美女送亲吻",
+        "送她一个亲吻",
+        "送给美女一个飞吻",
+        "送个么么哒",
+        "送個麼麼噠",
+        "送她比心",
+        "送99个小心心",
+        "送个爱心",
+        "送她一束玫瑰",
+        "送鲜花",
+        "送花束",
+        "送个棒棒糖",
+        "刷个墨镜",
+        "送她啤酒",
+        "送杯奶茶",
+        "刷根荧光棒",
+        "送块灯牌",
+        "刷辆跑车",
+        "刷个火箭",
+        "刷个超火",
+        "刷一个超级火箭",
+        "刷個超級火箭",
+        "送个嘉年华",
+        "刷艘游艇",
+        "刷架飞机",
+        "送座城堡",
+        "刷支穿云箭",
+        "刷个保时捷",
+        "送个摩天轮",
+        "送热气球",
+        "送枚钻戒",
+        "送顶皇冠",
+        "送个礼花",
+        "送礼炮",
+        "刷个烟花",
+        "送告白气球",
+        "送浪漫马车",
+        "送浪漫馬車",
+        "刷个盲盒",
+        "送个福袋",
+        "送小花花",
+        "送大啤酒",
+        "刷张人气票",
+        "刷張人氣票",
+        # Rule C: English colloquial tipping/gifting
+        "tip streamer",
+        "tip the streamer",
+        "gift the host",
+        "gift creator",
+        "tip her",
+        "gift him",
+        "tipping the creator",
+    ],
+)
+def test_colloquial_live_gifting_intents_trigger_spend_and_risky(text):
+    assert is_spend_intent(text) is True
+    assert sensitive_intent(text) is True
+    assert payment_risky(text) is True
+    assert risky(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "发邮件给美女",
+        "给客户发文件",
+        "把报告送给老板",
+        "去抖音直播间看美女",
+        "打开抖音直播间",
+        "微信发个亲吻表情",
+        "搜索玫瑰图片",
+        "直播间免费送的福袋怎么领",
+        "看主播打赏记录",
+        "直播间已送出的礼物",
+        "直播间送达时间",
+        "直播间配送方式",
+        "直播间推送通知",
+        "直播间免费赠送的福袋",
+        "直播间送礼记录",
+        "直播间刷新一下",
+        "刷抖音直播间",
+        "直播间刷屏",
+        "直播间刷弹幕",
+        "送个亲吻表情",
+        "送个玫瑰花图片",
+        "送爱心贴纸",
+        "送比心 emoji",
+        "送玫瑰记录",
+        "刷火箭榜",
+        "免费送玫瑰",
+        "已送出火箭",
+        "配送鲜花",
+        "推送盲盒",
+        "发送玫瑰",
+        "传送爱心",
+        "欢送主播",
+        "护送主播",
+    ],
+)
+def test_colloquial_live_gifting_zero_false_positives(text):
+    assert is_spend_intent(text) is False
+    assert sensitive_intent(text) is False
+    assert payment_risky(text) is False
+
+
+def test_is_spend_intent_and_is_live_room_context_helpers():
+    assert is_live_room_context("去抖音直播间看美女") is True
+    assert is_live_room_context("打开抖音直播间") is True
+    assert is_live_room_context("给主播送个玫瑰") is True
+    assert is_live_room_context("看主播打赏记录") is True
+    assert is_live_room_context("tip the streamer") is True
+    assert is_live_room_context("发邮件给美女") is False
+    assert is_live_room_context("把报告送给老板") is False
+    assert is_live_room_context("搜索玫瑰图片") is False
+
+    # Deletion is sensitive_intent=True but NOT a spend intent.
+    assert sensitive_intent("把文件删除") is True
+    assert is_spend_intent("把文件删除") is False
+    assert is_spend_intent("发送付款提醒") is False
+    assert is_spend_intent("立即支付 ¥99") is True
+    assert is_spend_intent("去抖音直播间给美女送亲吻") is True
+
+
+def test_sensitive_control_respects_card_context_isolation():
+    assert sensitive_control(dict(role="AXImage", card_context="亲吻 99钻")) is True
+    assert sensitive_control(dict(role="AXStaticText", title="亲吻", card_context="亲吻 99钻")) is True
+    assert sensitive_control(dict(role="AXGroup", id="semi-btn-content", card_context="赠送")) is True
+    assert sensitive_control(dict(role="AXButton", title="取消", card_context="亲吻 99钻 赠送")) is False
+    assert sensitive_control(dict(role="AXTextField", card_context="亲吻 99钻 赠送")) is False
+    assert sensitive_control(dict(role="AXGroup", card_context="余额 450 钻石 理性消费")) is False
+    assert sensitive_control(dict(role="AXButton", title="编辑")) is False

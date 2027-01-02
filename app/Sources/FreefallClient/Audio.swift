@@ -63,6 +63,80 @@ public final class PCMConverter {
     }
 }
 
+/// Second-order Butterworth high-pass biquad filter (100 Hz cutoff at 24 kHz)
+/// matching Windows `HighPassFilter(24_000, 100.0)` to attenuate DC offset,
+/// desk resonance, fan hum, and low-frequency speaker rumble before chunking
+/// without touching AUHAL / VoiceProcessingIO.
+public struct HighPassFilter100Hz: Sendable {
+    public static let defaultSampleRate: Double = 24_000.0
+    public static let defaultCutoffHz: Double = 100.0
+
+    public let b0: Float
+    public let b1: Float
+    public let b2: Float
+    public let a1: Float
+    public let a2: Float
+    private var z1: Float = 0
+    private var z2: Float = 0
+
+    public init(sampleRate: Double = defaultSampleRate, cutoffHz: Double = defaultCutoffHz) {
+        let fs = max(8_000.0, sampleRate)
+        let fc = min(max(cutoffHz, 10.0), fs * 0.45)
+        let w0 = 2.0 * Double.pi * fc / fs
+        let cosW0 = cos(w0)
+        let sinW0 = sin(w0)
+        let q = 0.5.squareRoot() // Butterworth Q = 1 / sqrt(2)
+        let alpha = sinW0 / (2.0 * q)
+        let a0 = 1.0 + alpha
+        self.b0 = Float(((1.0 + cosW0) * 0.5) / a0)
+        self.b1 = Float((-(1.0 + cosW0)) / a0)
+        self.b2 = Float(((1.0 + cosW0) * 0.5) / a0)
+        self.a1 = Float((-2.0 * cosW0) / a0)
+        self.a2 = Float((1.0 - alpha) / a0)
+    }
+
+    @inline(__always)
+    public mutating func processSample(_ input: Float) -> Float {
+        let x = input.isFinite ? input : 0
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+
+    public mutating func processInPlace(_ samples: inout [Float]) {
+        for i in samples.indices {
+            samples[i] = processSample(samples[i])
+        }
+    }
+
+    public mutating func processInPlace(_ samples: UnsafeMutableBufferPointer<Int16>) {
+        for i in samples.indices {
+            let x = Float(samples[i]) / 32_768.0
+            let y = processSample(x)
+            let scaled = (y * 32_768.0).rounded()
+            if scaled >= 32_767.0 {
+                samples[i] = Int16.max
+            } else if scaled <= -32_768.0 {
+                samples[i] = Int16.min
+            } else {
+                samples[i] = Int16(scaled)
+            }
+        }
+    }
+
+    public mutating func processInPlace(_ samples: inout [Int16]) {
+        samples.withUnsafeMutableBufferPointer { buf in
+            processInPlace(buf)
+        }
+    }
+
+    public mutating func reset() {
+        z1 = 0
+        z2 = 0
+    }
+}
+
 /// Collects samples and emits fixed-size chunks (default 20 ms at 24 kHz: 480 samples / 960 bytes).
 public struct PCMChunker {
     public static let defaultChunkMs = 20
@@ -1358,6 +1432,7 @@ private final class MicRecording {
     private let onChunk: ((Data) -> Void)?
     let onFailure: ((Error) -> Void)?
     private var converter: PCMConverter?
+    private var highPass = HighPassFilter100Hz()
     private var chunker = PCMChunker()
     private var cancelled = false
 
@@ -1378,8 +1453,9 @@ private final class MicRecording {
     func receive(_ buffer: AVAudioPCMBuffer) {
         lock.withLock {
             guard !cancelled, let converter else { return }
-            let samples = converter.convert(buffer)
+            var samples = converter.convert(buffer)
             guard !samples.isEmpty else { return }
+            highPass.processInPlace(&samples)
             let batch = (AudioLevel.level(samples), chunker.push(samples))
             if starting != nil {
                 starting?.append(batch)
@@ -1415,6 +1491,7 @@ private final class MicRecording {
         lock.withLock {
             chunker = PCMChunker()
             converter?.reset()
+            highPass.reset()
         }
         // The previous destination has been detached. Drain its already queued
         // packets before the owner attaches another one, without holding lock.
@@ -1425,6 +1502,7 @@ private final class MicRecording {
         lock.withLock {
             cancelled = true
             converter = nil
+            highPass.reset()
             chunker = PCMChunker()
             starting = nil
         }
@@ -1944,11 +2022,13 @@ public final class MicStreamer: MicrophoneStreaming {
 
     // Synthetic buffers are independent of any installed tap.
     private var converter: PCMConverter?
+    private var highPass = HighPassFilter100Hz()
     private var chunker = PCMChunker()
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
         if converter == nil { converter = PCMConverter(from: buf.format) }
-        guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
+        guard var samples = converter?.convert(buf), !samples.isEmpty else { return }
+        highPass.processInPlace(&samples)
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }
     }

@@ -247,10 +247,13 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
 
         let chunks = lock.withLock { received }
         #expect(chunks.map(\.count) == [960])
+        var expectedFilter = HighPassFilter100Hz()
+        var expectedSamples: [Int16] = [-8_192]
+        expectedFilter.processInPlace(&expectedSamples)
         let firstSample = chunks.first?.withUnsafeBytes {
             Int16(littleEndian: $0.loadUnaligned(as: Int16.self))
         }
-        #expect(firstSample == -8_192)
+        #expect(firstSample == expectedSamples[0])
     }
 
     @Test func inFlightRenderBeforeDiscardIsRejectedAfterDiscardCompletes() throws {
@@ -298,10 +301,13 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
 
         let chunks = lock.withLock { received }
         #expect(chunks.map(\.count) == [960])
+        var expectedFilter = HighPassFilter100Hz()
+        var expectedSamples: [Int16] = [-8_192]
+        expectedFilter.processInPlace(&expectedSamples)
         let firstSample = chunks.first?.withUnsafeBytes {
             Int16(littleEndian: $0.loadUnaligned(as: Int16.self))
         }
-        #expect(firstSample == -8_192)
+        #expect(firstSample == expectedSamples[0])
     }
 
     @Test func renderContextCapsBacklogAndReportsPersistentRenderErrorsOnce() throws {

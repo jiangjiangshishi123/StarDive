@@ -7,6 +7,7 @@ public enum RaixisAccount {
     public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
     public static let jevPreference = testGateway ? "raixisTestJevAvailable" : "raixisJevAvailable"
     public static let defaultModel = "doubao-seed-2-2-turbo"
+    public static let qwen4GuiModel = "qwen4-35b-a3b"
     public static func defaultRechargeURL(testGateway: Bool = testGateway) -> URL {
         let host = testGateway ? "test.raixis.com" : "www.raixis.com"
         return URL(string: "https://\(host)/recharge?tab=credits&from=stardive")!

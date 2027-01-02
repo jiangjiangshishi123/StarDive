@@ -516,6 +516,27 @@ class ConversationCoordinator:
                     invalidated += 1
             return invalidated
 
+    def consume_observation(self, observation_id: str) -> bool:
+        """Consume one specific observation token after a mutating action so it cannot be reused."""
+        with self._lock:
+            tok = self._observations.get(observation_id)
+            if tok is None or not tok.active:
+                return False
+            self._observations[observation_id] = ObservationToken(
+                observation_id=tok.observation_id,
+                task_id=tok.task_id,
+                run_id=tok.run_id,
+                target_id=tok.target_id,
+                target_generation=tok.target_generation,
+                window_identity=tok.window_identity,
+                frame_seq=tok.frame_seq,
+                captured_at=tok.captured_at,
+                privacy_epoch=tok.privacy_epoch,
+                execution_epoch=tok.execution_epoch,
+                active=False,
+            )
+            return True
+
     def validate_observation(
         self,
         observation_id: str,
@@ -554,13 +575,13 @@ class ConversationCoordinator:
     # ------------------------------------------------------------------
 
     def forget_matter(self, matter_id: str) -> int:
-        epoch = self.store.forget_matter(matter_id)
+        # A locked export can raise after the database already forgot this matter.
         self.invalidate_observations("forget_matter")
         with self._lock:
             if self._current_matter_id == matter_id:
                 self._current_matter_id = None
                 self._focus_artifact_ref = None
-        return epoch
+        return self.store.forget_matter(matter_id)
 
     def purge_if_open(self) -> bool:
         """A borrowed handle can close independently. Check under the same lock as close()."""

@@ -29,7 +29,8 @@ extension AppState {
     }
 
     static var screenStoppedMessage: String {
-        tr("屏幕共享已停止。需要继续时，请重新连接。", "Screen sharing stopped. Reconnect to resume.")
+        tr("屏幕共享已停止。点「恢复屏幕共享」即可继续，无需重启应用。",
+           "Screen sharing stopped. Click “Resume screen sharing” to continue—no need to restart.")
     }
 
     var screenCaptureRefused: Bool { defaults.bool(forKey: PermissionRepair.refusedKey) }

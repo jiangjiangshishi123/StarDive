@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 import sqlite3
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -128,6 +129,15 @@ def _pending(store):
     return store.db.execute("SELECT value FROM os_meta WHERE key='pending_purge_epoch'").fetchone()[0]
 
 
+_unlink = Path.unlink
+
+
+def _locked_rule_file(path, *args, **kwargs):
+    if path.name == "rules.md":
+        raise PermissionError("synthetic lock")
+    return _unlink(path, *args, **kwargs)
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_locked_exports_do_not_block_database_erasure_or_delete_a_new_session(tmp_path, monkeypatch, replace):
     path = tmp_path / "old.sqlite"
@@ -138,7 +148,7 @@ def test_locked_exports_do_not_block_database_erasure_or_delete_a_new_session(tm
         st.cold_store.upsert_task("cold", "旧归档")
         before = st.privacy_epoch()
         with monkeypatch.context() as patch:
-            patch.setattr(shutil, "rmtree", Mock(side_effect=PermissionError("synthetic lock")))
+            patch.setattr(Path, "unlink", _locked_rule_file)
             with pytest.raises(PermissionError):
                 st.purge_all()
         assert not st.get_matter("old") and not st.cold_store.list_tasks()
@@ -264,7 +274,7 @@ def test_archive_writer_retries_locked_exports_without_reclearing_database(tmp_p
                 agent._sync_agent_os_store()
                 assert s.agent_os_store.cold_store is not disk and root.is_dir()
             with monkeypatch.context() as patch:
-                patch.setattr(shutil, "rmtree", Mock(side_effect=PermissionError("synthetic lock")))
+                patch.setattr(Path, "unlink", _locked_rule_file)
                 s.set_memory("", enabled=False, clear=True)
                 await asyncio.wait_for(agent.context.writes.join(), 3)
                 assert not disk.list_tasks() and not store.get_matter("old")
@@ -514,5 +524,187 @@ def test_a_closed_or_replaced_audio_owner_never_clears_successor_audio(monkeypat
             agent._active_turn = None
             await agent.close()
             await agent.s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["before", "after_read", "during_check", "retained"])
+def test_snapshot_rule_recheck_needs_continuous_permission(tmp_path, monkeypatch, when):
+    with closing(AgentOSStore(db_path=tmp_path / "read.db", markdown_dir=tmp_path / "views")) as st:
+        matter = st.upsert_matter(matter_id="m", title="合成事项")
+        rules = st.matter_markdown_dir(matter) / "rules.md"
+        allowed = when != "before"
+        original = Path.read_text
+        reads = []
+
+        def read_text(path, *args, **kwargs):
+            nonlocal allowed
+            result = original(path, *args, **kwargs)
+            if path == rules:
+                reads.append(allowed)
+                if when == "during_check" and len(reads) == 2:
+                    allowed = False
+            return result
+
+        def snapshot():
+            nonlocal allowed
+            with st.committed_read(allowed=lambda: allowed):
+                assert st.db is not st.cold_store.db
+                st.import_edited_matter_rules("m")
+                if when == "after_read":
+                    allowed = False
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        if when == "retained":
+            snapshot()
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                snapshot()
+        assert reads == [True] * {"before": 0, "after_read": 1, "during_check": 2, "retained": 2}[when]
+        assert st.db is st.cold_store.db
+        with st.committed_read():
+            assert st.get_matter("m")
+
+
+@pytest.mark.parametrize("mode", ["off", "unset", "on", "revoke", "matter", "session", "replace", "rule"])
+@pytest.mark.parametrize("has_file", [False, True])
+def test_busy_snapshot_respects_history_permission(tmp_path, monkeypatch, mode, has_file):
+    async def run():
+        agent, adapter, ws = _agent(monkeypatch, db_path=tmp_path / "busy.db")
+        s = agent.s
+        authorized = mode not in {"off", "unset", "rule"}
+        if authorized:
+            s.set_memory("合成授权", enabled=True)
+        elif mode == "off":
+            # Keep this disk binding to catch an in-flight permission change.
+            monkeypatch.setattr(s, "_client_memory_enabled", False)
+        assert s.memory_on == authorized
+        coord = s.coordinator
+        store = coord.store
+        assert store.cold_store.path != ":memory:"
+        store.upsert_matter(matter_id="m", title="合成事项")
+        coord.set_current_matter("m")
+        if has_file:
+            coord.register_artifact(
+                artifact_id="old",
+                artifact_type="pptx",
+                title="旧文件内容",
+                location=str(tmp_path / "old.pptx"),
+            )
+        if mode == "rule":
+            coord.scope.record_explicit_user_rule(
+                matter_id=None, explicit_global=True, rule_key="format", value="合成约束"
+            )
+        entered, release = threading.Event(), threading.Event()
+        history_reads = []
+        original = store.list_artifacts
+
+        def artifacts(*args, **kwargs):
+            history_reads.append("list")
+            result = original(*args, **kwargs)
+            if mode == "revoke":
+                monkeypatch.setattr(s, "_client_memory_enabled", False)
+            elif mode == "matter":
+                coord.set_current_matter("other")
+            elif mode == "session":
+                monkeypatch.setattr(s, "voice_session_id", "replacement")
+            elif mode == "replace":
+                monkeypatch.setattr(s, "context_views", None)
+            return result
+
+        def hold():
+            with store.cold_store._lock:
+                entered.set()
+                return release.wait(4)
+
+        holder = asyncio.create_task(asyncio.to_thread(hold))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "list_artifacts", artifacts)
+                lookup = Mock(wraps=store.get_artifact_by_ref)
+                patch.setattr(store, "get_artifact_by_ref", lookup)
+                build = Mock(wraps=s.context_views.build_fast_brain_view)
+                patch.setattr(s.context_views, "build_fast_brain_view", build)
+                request = agent._fast_turn_view("改一下", agent._capture_authority())
+                if mode in {"revoke", "matter", "session", "replace"}:
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                    build.assert_not_called()
+                elif mode == "rule" or (mode == "on" and has_file):
+                    with pytest.raises(sqlite3.OperationalError):
+                        await request
+                else:
+                    view, snapshot_only = await request
+                    assert snapshot_only
+                    assert "旧文件内容" not in str(view)
+                assert history_reads == (["list"] if authorized else [])
+                if not authorized:
+                    lookup.assert_not_called()
+            assert not adapter.turn_texts and not any(m["type"] == "computer.commands" for m in ws.messages)
+        finally:
+            release.set()
+            assert await holder
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_cancelling_busy_snapshot_stops_the_worker_before_reading_context(tmp_path, monkeypatch):
+    async def run():
+        agent, _, _ = _agent(monkeypatch, db_path=tmp_path / "cancel.db")
+        s = agent.s
+        s.set_memory("合成授权", enabled=True)
+        coord = s.coordinator
+        store = coord.store
+        coord.set_current_matter("m")
+        started, release = threading.Event(), threading.Event()
+        writer, finish = threading.Event(), threading.Event()
+        stopped = threading.Event()
+
+        def hold():
+            with store.cold_store._lock:
+                writer.set()
+                return finish.wait(5)
+
+        original = store.list_artifacts
+        original_snapshot = store.committed_read
+
+        def artifacts(*args, **kwargs):
+            found = original(*args, **kwargs)
+            started.set()
+            assert release.wait(4)
+            return found
+
+        @contextmanager
+        def track(**kwargs):
+            try:
+                with original_snapshot(**kwargs):
+                    yield
+            finally:
+                stopped.set()
+
+        holder = asyncio.create_task(asyncio.to_thread(hold))
+        try:
+            assert await asyncio.to_thread(writer.wait, 1)
+            build = Mock(wraps=s.context_views.build_fast_brain_view)
+            monkeypatch.setattr(s.context_views, "build_fast_brain_view", build)
+            monkeypatch.setattr(store, "list_artifacts", artifacts)
+            monkeypatch.setattr(store, "committed_read", track)
+            task = asyncio.create_task(agent._fast_turn_view("查看内容", agent._capture_authority()))
+            assert await asyncio.to_thread(started.wait, 1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            assert await asyncio.to_thread(stopped.wait, 2)
+            build.assert_not_called()
+        finally:
+            release.set()
+            finish.set()
+            assert await holder
+            await agent.close()
+            await s.close()
 
     asyncio.run(run())

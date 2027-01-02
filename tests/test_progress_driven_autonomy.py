@@ -926,3 +926,86 @@ def test_progressive_stepper_clicks_avoid_false_repeat_action_loop_while_stalls_
             halted_rev = v
             break
     assert halted_rev is not None and halted_rev.halt_reason in {"page_revisit", "repeat_action_loop", "click_cycle"}
+
+
+def test_replan_loop_counter_survives_interleaved_wait_and_resets_on_real_action():
+    """PvZ regression: an interleaved `wait` between `skipped_roi_mutated` replans must NOT
+    zero `consecutive_replans`, whereas dispatching a real non-wait action or switching pages does."""
+    frames = [_distinct_jpeg(i) for i in range(30)]
+    prog = TaskProgress(stall_limit=5.0, max_consecutive_replans=10)
+
+    # Interleave `skipped_roi_mutated` with animated `wait` (even with changing frames) -> halts on 10th replan!
+    halted = None
+    replan_count = 0
+    for step in range(25):
+        if step % 2 == 0:
+            replan_count += 1
+            v = prog.evaluate_step(
+                verbs=["click"],
+                receipts=["click->skipped_roi_mutated(31.2)"],
+                before_jpeg=frames[step % len(frames)],
+                after_jpeg=frames[(step + 1) % len(frames)],
+                page_key=("Browser", "LawnGame"),
+            )
+            if v.should_halt:
+                halted = (replan_count, v.halt_reason)
+                break
+        else:
+            v_wait = prog.evaluate_step(
+                verbs=["wait"] if step % 4 == 1 else ["think", "wait"],
+                receipts=["wait->waited(500ms)"],
+                before_jpeg=frames[step % len(frames)],
+                after_jpeg=frames[(step + 1) % len(frames)],
+                page_key=("Browser", "LawnGame"),
+            )
+            assert not v_wait.should_halt
+            assert prog.consecutive_replans == replan_count
+    assert halted == (10, "replan_loop")
+
+    # A real dispatched non-wait external action resets `consecutive_replans` cleanly.
+    prog2 = TaskProgress(stall_limit=5.0, max_consecutive_replans=10)
+    for i in range(4):
+        prog2.evaluate_step(
+            verbs=["click"],
+            receipts=["click->skipped_roi_mutated(29.0)"],
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+            page_key=("Browser", "LawnGame"),
+        )
+    assert prog2.consecutive_replans == 4
+    prog2.evaluate_step(
+        verbs=["wait"],
+        receipts=["wait->waited(300ms)"],
+        before_jpeg=frames[4],
+        after_jpeg=frames[5],
+        page_key=("Browser", "LawnGame"),
+    )
+    assert prog2.consecutive_replans == 4
+    prog2.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_check_new_frame"],
+        before_jpeg=frames[5],
+        after_jpeg=frames[6],
+        page_key=("Browser", "LawnGame"),
+        click_points=[(300, 300)],
+    )
+    assert prog2.consecutive_replans == 0
+
+    # `wait` that genuinely transitions to a new page also resets `consecutive_replans`.
+    prog3 = TaskProgress(stall_limit=5.0, max_consecutive_replans=10)
+    prog3.evaluate_step(
+        verbs=["click"],
+        receipts=["click->skipped_roi_mutated(28.0)"],
+        before_jpeg=frames[0],
+        after_jpeg=frames[1],
+        page_key=("Browser", "PageA"),
+    )
+    assert prog3.consecutive_replans == 1
+    prog3.evaluate_step(
+        verbs=["wait"],
+        receipts=["wait->waited(300ms)"],
+        before_jpeg=frames[1],
+        after_jpeg=frames[2],
+        page_key=("Browser", "PageB"),
+    )
+    assert prog3.consecutive_replans == 0

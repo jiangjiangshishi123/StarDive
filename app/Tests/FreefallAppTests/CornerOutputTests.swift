@@ -235,3 +235,23 @@ func cornerOutputAcceptsAnotherSurfaceWithTheSameFallback(_ nextID: String) {
     island.refresh()
     #expect(island.corner?.content == .text("Different failure"))
 }
+
+@MainActor @Test func sharingStoppedCopyAndIslandRecoveryActionsAreWired() {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .off
+    state.arkCaptureIssue = ScreenCapturer.sharingStopped
+    state.showProblem(AppState.screenStoppedMessage, pane: .privacy)
+
+    #expect(state.isSharingStopped)
+    #expect(state.offersReconnect)
+    #expect(AppState.screenStoppedMessage.contains("恢复屏幕共享") || AppState.screenStoppedMessage.contains("Resume screen sharing"))
+
+    let island = IslandSession(state: state)
+    island.send(.invoke)
+    island.refresh()
+    #expect(island.phase == .problem)
+    let view = AgentIsland(session: island)
+    let menuIDs = view.moreMenuSections.flatMap(\.items).map(\.id)
+    #expect(menuIDs.contains("resume-sharing"))
+}

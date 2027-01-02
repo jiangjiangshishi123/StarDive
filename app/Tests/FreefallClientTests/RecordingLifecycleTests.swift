@@ -59,6 +59,13 @@ import Testing
         return buf
     }
 
+    private func highPassed(_ raw: [Int16]) -> [Int16] {
+        var filter = HighPassFilter100Hz()
+        var out = raw
+        filter.processInPlace(&out)
+        return out
+    }
+
     @Test func permissionPrecedesDeviceSelectionAndRequiresRetry() throws {
         let backend = Input()
         let mic = MicStreamer(backend: backend)
@@ -103,7 +110,7 @@ import Testing
         backend.taps[0](early)
         mic.stop()
         #expect(levels == 1)
-        #expect(received == [PCMChunker.littleEndian(Array(repeating: -8_192, count: 240))])
+        #expect(received == [PCMChunker.littleEndian(highPassed(Array(repeating: -8_192, count: 240)))])
     }
 
     @Test func finalTapInsideStopCompletesAPacketBeforeTheTail() throws {
@@ -120,7 +127,7 @@ import Testing
         mic.stop()
         #expect(first.map(\.count) == [960, 960, 48])
         #expect(first.reduce(Data(), +) == PCMChunker.littleEndian(
-            Array(repeating: 0, count: 720) + Array(repeating: 16_384, count: 264)))
+            highPassed(Array(repeating: 0, count: 720) + Array(repeating: 16_384, count: 264))))
 
         backend.onStop = nil
         mic.onChunk = { second.append($0) }
@@ -131,7 +138,7 @@ import Testing
         mic.stop()
         fresh(last)
         #expect(first.count == 3)
-        #expect(second == [PCMChunker.littleEndian(Array(repeating: -8_192, count: 240))])
+        #expect(second == [PCMChunker.littleEndian(highPassed(Array(repeating: -8_192, count: 240)))])
     }
 
     @Test(arguments: [24_000.0, 44_100.0, 48_000.0])
@@ -216,7 +223,7 @@ import Testing
         let (count, captured) = lock.withLock { (levels, packets) }
         #expect(count == 3)
         #expect(captured.map(\.count) == Array(repeating: 960, count: 15))
-        let expected = Array<Int16>(repeating: 0, count: 4_800) + Array(repeating: 16_384, count: 2_400)
+        let expected = highPassed(Array<Int16>(repeating: 0, count: 4_800) + Array(repeating: 16_384, count: 2_400))
         #expect(captured.reduce(Data(), +) == PCMChunker.littleEndian(expected))
     }
 

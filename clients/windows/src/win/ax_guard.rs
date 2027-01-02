@@ -11,19 +11,26 @@
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ax_guard::{APPROVED_QUERY_BUDGET_MS, AxReadOutcome, AxTargetSnapshot, QUERY_BUDGET_MS};
+use freefall_client_core::ax_guard::{
+    APPROVED_QUERY_BUDGET_MS, AxReadOutcome, AxTargetSnapshot, CardNodeInfo, CardRect, QUERY_BUDGET_MS,
+    collect_card_context,
+};
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTreeWalker,
-    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TextControlTypeId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
+    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetWindowTextW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_USER,
@@ -241,6 +248,7 @@ fn open() -> windows::core::Result<(IUIAutomation, IUIAutomationCacheRequest)> {
         // Optional properties may fail on older Windows builds; keep the worker alive.
         for prop in [
             UIA_AutomationIdPropertyId,
+            UIA_BoundingRectanglePropertyId,
             UIA_IsDialogPropertyId,
             UIA_WindowIsModalPropertyId,
             UIA_ClassNamePropertyId,
@@ -268,11 +276,148 @@ fn control_type_role(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) 
         "Link"
     } else if ct == UIA_MenuItemControlTypeId {
         "MenuItem"
+    } else if ct == UIA_TabItemControlTypeId {
+        "TabItem"
+    } else if ct == UIA_TextControlTypeId {
+        "Text"
+    } else if ct == UIA_ImageControlTypeId {
+        "Image"
+    } else if ct == UIA_GroupControlTypeId {
+        "Group"
+    } else if ct == UIA_ListItemControlTypeId {
+        "ListItem"
+    } else if ct == UIA_DataItemControlTypeId {
+        "DataItem"
+    } else if ct == UIA_PaneControlTypeId {
+        "Pane"
+    } else if ct == UIA_CustomControlTypeId {
+        "Custom"
     } else if ct == UIA_WindowControlTypeId {
         "Window"
     } else {
         "Control"
     }
+}
+
+fn dpi_scale_for(point: Option<POINT>, elem: &IUIAutomationElement) -> f64 {
+    // SAFETY: read-only monitor handle and effective DPI lookups.
+    let hmon = unsafe {
+        if let Some(p) = point {
+            MonitorFromPoint(p, MONITOR_DEFAULTTONULL)
+        } else if let Ok(hwnd) = elem.CachedNativeWindowHandle()
+            && !hwnd.0.is_null()
+        {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)
+        } else {
+            let front = GetForegroundWindow();
+            if !front.0.is_null() {
+                MonitorFromWindow(front, MONITOR_DEFAULTTONULL)
+            } else {
+                HMONITOR::default()
+            }
+        }
+    };
+    if hmon.0.is_null() {
+        return 1.0;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: valid HMONITOR and writable u32 out pointers.
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() && dpi_x >= 96 {
+        (dpi_x as f64 / 96.0).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn rect_to_dip(r: RECT, dpi_scale: f64) -> Option<CardRect> {
+    let w_px = r.right.saturating_sub(r.left);
+    let h_px = r.bottom.saturating_sub(r.top);
+    if w_px <= 0 || h_px <= 0 {
+        return None;
+    }
+    let scale = dpi_scale.max(1.0);
+    Some(CardRect {
+        x: r.left as f64 / scale,
+        y: r.top as f64 / scale,
+        width: w_px as f64 / scale,
+        height: h_px as f64 / scale,
+    })
+}
+
+fn cached_dip_rect(elem: &IUIAutomationElement, dpi_scale: f64) -> Option<CardRect> {
+    unsafe { elem.CachedBoundingRectangle() }
+        .ok()
+        .and_then(|r| rect_to_dip(r, dpi_scale))
+}
+
+fn inspect_uia_card_node(elem: &IUIAutomationElement, pid: u32, dpi_scale: f64) -> Option<CardNodeInfo> {
+    let el_pid = unsafe { elem.CachedProcessId() }.unwrap_or(0) as u32;
+    let el_class = unsafe { elem.CachedClassName() }
+        .ok()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if el_class == "#32769" || (el_pid != 0 && el_pid != pid) {
+        return None;
+    }
+    let is_password = unsafe { elem.CachedIsPassword() }.is_ok_and(|b| b.as_bool());
+    let ct = unsafe { elem.CachedControlType() }.unwrap_or_default();
+    let role = control_type_role(ct).to_string();
+    let title = if is_password {
+        String::new()
+    } else {
+        unsafe { elem.CachedName() }
+            .ok()
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default()
+    };
+    let help = if is_password {
+        String::new()
+    } else {
+        unsafe { elem.CachedHelpText() }
+            .ok()
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default()
+    };
+    Some(CardNodeInfo {
+        role,
+        title,
+        label: String::new(),
+        value: String::new(),
+        help,
+        is_password,
+        frame: cached_dip_rect(elem, dpi_scale),
+    })
+}
+
+fn bounded_uia_children(
+    walker: &IUIAutomationTreeWalker,
+    cache: &IUIAutomationCacheRequest,
+    elem: &IUIAutomationElement,
+    limit: usize,
+    deadline: Instant,
+) -> Vec<IUIAutomationElement> {
+    let mut out = Vec::new();
+    if limit == 0 || Instant::now() >= deadline {
+        return out;
+    }
+    let Ok(mut child) = (unsafe { walker.GetFirstChildElementBuildCache(elem, cache) }) else {
+        return out;
+    };
+    for _ in 0..limit {
+        if Instant::now() >= deadline {
+            break;
+        }
+        out.push(child.clone());
+        if out.len() >= limit {
+            break;
+        }
+        match unsafe { walker.GetNextSiblingElementBuildCache(&child, cache) } {
+            Ok(next) => child = next,
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 fn is_actionable_child_text_type(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
@@ -348,7 +493,7 @@ fn read_point(
             };
         }
     };
-    extract_snapshot(uia, cache, &elem, target, false, deadline)
+    extract_snapshot(uia, cache, &elem, target, Some(point), false, deadline)
 }
 
 fn read_focused(
@@ -382,7 +527,7 @@ fn read_focused(
             };
         }
     };
-    extract_snapshot(uia, cache, &elem, target, true, deadline)
+    extract_snapshot(uia, cache, &elem, target, None, true, deadline)
 }
 
 /// Query a native Win32 dialog's default pushbutton caption (`DM_GETDEFID`) within
@@ -440,6 +585,7 @@ fn extract_snapshot(
     cache: &IUIAutomationCacheRequest,
     elem: &IUIAutomationElement,
     target: Option<TargetBinding>,
+    point: Option<POINT>,
     include_default_button: bool,
     deadline: Instant,
 ) -> AxReadOutcome {
@@ -585,13 +731,56 @@ fn extract_snapshot(
         identifier,
         dialog,
         default_button,
+        card_context: String::new(),
     };
     if snap.dialog.is_empty() && !window_title.is_empty() {
         snap.dialog = freefall_client_core::ax_guard::high_risk_window_context(&snap, &window_title);
     }
+    if Instant::now() < deadline
+        && let Some(ref walker) = walker
+    {
+        let dpi_scale = dpi_scale_for(point, elem);
+        let dip_point = point.map(|p| (p.x as f64 / dpi_scale, p.y as f64 / dpi_scale));
+        let root_info = CardNodeInfo {
+            role: snap.role.clone(),
+            title: snap.title.clone(),
+            label: snap.label.clone(),
+            value: String::new(),
+            help: snap.help.clone(),
+            is_password: false,
+            frame: cached_dip_rect(elem, dpi_scale),
+        };
+        let card_context = collect_card_context(
+            elem.clone(),
+            &root_info,
+            &snap,
+            dip_point,
+            || Instant::now() < deadline,
+            |node| inspect_uia_card_node(node, pid, dpi_scale),
+            |node| {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let parent = unsafe { walker.GetParentElementBuildCache(node, cache) }.ok()?;
+                let p_pid = unsafe { parent.CachedProcessId() }.unwrap_or(0) as u32;
+                let p_class = unsafe { parent.CachedClassName() }
+                    .ok()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if p_class == "#32769" || (p_pid != 0 && p_pid != pid) {
+                    return None;
+                }
+                Some(parent)
+            },
+            |node, limit| bounded_uia_children(walker, cache, node, limit, deadline),
+            |a, b| unsafe { uia.CompareElements(a, b) }.is_ok_and(|v| v.as_bool()),
+        );
+        snap.card_context = card_context;
+    }
     if Instant::now() >= deadline
         && snap.dialog.is_empty()
         && snap.default_button.is_empty()
+        && snap.card_context.is_empty()
         && freefall_client_core::ax_guard::is_generic_or_empty(Some(&snap), include_default_button)
     {
         return AxReadOutcome::TimedOut;

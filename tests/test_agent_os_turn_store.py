@@ -487,6 +487,7 @@ def test_clear_while_archive_owns_write_lock_revokes_now_and_drains_in_order(tmp
 def test_locked_snapshot_never_dispatches_or_exposes_an_uncommitted_rule(tmp_path, monkeypatch):
     async def run():
         agent, adapter, ws = _agent(monkeypatch, db_path=tmp_path / "memory.sqlite")
+        agent.s.set_memory("合成授权", enabled=True)
         store = agent.s.coordinator.store
         agent.s.coordinator.scope.record_explicit_user_rule(
             matter_id=None, explicit_global=True, rule_key="format", value="合成约束"

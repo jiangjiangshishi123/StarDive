@@ -73,7 +73,7 @@ import FreefallCore
 
         session.screensWoke()
         #expect(!session.screensAsleep && session.captureRestart != nil)
-        #expect(logs.last == "capture: the displays woke; restarting in 1 s")
+        #expect(logs.last == "capture: the displays woke; restarting in 1.5 s")
         session.close()
     }
 
@@ -473,5 +473,96 @@ import FreefallCore
         distributed.post(name: ClientSession.screenLockedNotification, object: nil)
         workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         distributed.post(name: ClientSession.screenUnlockedNotification, object: nil)
+    }
+
+    @Test func wakeWindowTransient3817RetriesTwiceWithBoundedBackoffAndStopsOnThirdOrActiveStream() {
+        var cfg = SessionConfig()
+        cfg.capture.preflight = { true }
+        let session = ClientSession(config: cfg)
+        defer { session.close() }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("wake-3817-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let store = ClientLogStore(logURL: logDir.appendingPathComponent("client.log"), maxFileBytes: 64 * 1024, keepRotations: 2, mirrorToOSLog: false)
+        session.logger = store
+
+        var logs: [String] = []
+        var interruptions: [ScreenCaptureInterruption] = []
+        session.events.log = { logs.append($0) }
+        session.events.captureInterrupted = { interruptions.append($0) }
+        let stopped = NSError(domain: SCStreamError.errorDomain, code: -3817)
+
+        // 1) Wake sets lastWakeOrUnlockAt; fresh stream (framesSeen == 0) with preflight == true
+        //    gets 2 bounded retries (2s -> 4s), then 3rd -3817 enters .stopped with sanitized diagnostics.
+        let c1 = session.newCapturer()
+        session.capturer = c1
+        session.captureRestarts = 1
+        session.screensWoke()
+        #expect(session.lastWakeOrUnlockAt != nil)
+        #expect(logs.last == "capture: the displays woke; restarting in 1.5 s")
+        session.cancelCaptureRestart()
+
+        session.captureStopped(c1, error: stopped)
+        #expect(interruptions.isEmpty && session.wakeStoppedRetries == 1 && session.captureRestart != nil)
+        #expect(logs.last == "capture: transient wake stop; restarting in 2 s")
+
+        // Second -3817 on replacement stream (framesSeen == 0) backs off to 4s.
+        session.cancelCaptureRestart()
+        let c2 = session.newCapturer()
+        session.capturer = c2
+        session.captureStopped(c2, error: stopped)
+        #expect(interruptions.isEmpty && session.wakeStoppedRetries == 2 && session.captureRestart != nil)
+        #expect(logs.last == "capture: transient wake stop; restarting in 4 s")
+
+        // Third -3817 exhausts the bounded retry budget -> enters .stopped with real permitted=true & prior_restarts.
+        session.cancelCaptureRestart()
+        let c3 = session.newCapturer()
+        session.capturer = c3
+        session.captureStopped(c3, error: stopped)
+        #expect(interruptions == [.stopped] && session.captureRestart == nil && c3.stopped)
+        let logText = store.logsForReport().map(\.text).joined(separator: "\n")
+        #expect(logText.contains("permitted=true"))
+        #expect(logText.contains("prior_restarts=4"))
+        #expect(logText.contains("frames_seen=0"))
+
+        // 2) Active stream (framesSeen > 0) receiving -3817 even right after wake MUST NOT retry
+        //    (the user explicitly clicked macOS "Stop Sharing").
+        var activeCfg = SessionConfig()
+        activeCfg.capture.preflight = { true }
+        let activeSession = ClientSession(config: activeCfg)
+        defer { activeSession.close() }
+        var activeInterruptions: [ScreenCaptureInterruption] = []
+        activeSession.events.captureInterrupted = { activeInterruptions.append($0) }
+        let activeCapturer = activeSession.newCapturer()
+        activeCapturer.framesSeen = 5
+        activeSession.capturer = activeCapturer
+        activeSession.screensWoke()
+        activeSession.captureStopped(activeCapturer, error: stopped)
+        #expect(activeInterruptions == [.stopped] && activeSession.captureRestart == nil && activeSession.wakeStoppedRetries == 0)
+
+        // 3) Preflight == false NEVER retries -3817 even within the wake window.
+        var deniedCfg = SessionConfig()
+        deniedCfg.capture.preflight = { false }
+        let deniedSession = ClientSession(config: deniedCfg)
+        defer { deniedSession.close() }
+        var deniedInterruptions: [ScreenCaptureInterruption] = []
+        deniedSession.events.captureInterrupted = { deniedInterruptions.append($0) }
+        let deniedCapturer = deniedSession.newCapturer()
+        deniedSession.capturer = deniedCapturer
+        deniedSession.screensWoke()
+        deniedSession.captureStopped(deniedCapturer, error: stopped)
+        #expect(deniedInterruptions == [.stopped] && deniedSession.captureRestart == nil && deniedSession.wakeStoppedRetries == 0)
+
+        // 4) Outside the 10 s wake window, -3817 NEVER retries even with framesSeen == 0.
+        var lateCfg = SessionConfig()
+        lateCfg.capture.preflight = { true }
+        let lateSession = ClientSession(config: lateCfg)
+        defer { lateSession.close() }
+        var lateInterruptions: [ScreenCaptureInterruption] = []
+        lateSession.events.captureInterrupted = { lateInterruptions.append($0) }
+        let lateCapturer = lateSession.newCapturer()
+        lateSession.capturer = lateCapturer
+        lateSession.lastWakeOrUnlockAt = lateSession.clock.now() - 12.0
+        lateSession.captureStopped(lateCapturer, error: stopped)
+        #expect(lateInterruptions == [.stopped] && lateSession.captureRestart == nil)
     }
 }

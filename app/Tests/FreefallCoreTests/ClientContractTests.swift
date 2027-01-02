@@ -778,6 +778,19 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences.isEmpty, "Unlisted Swift contract divergences:\n\(tracker.unlistedDivergences.joined(separator: "\n"))")
     }
 
+    @Test("R-TIME-13 keeps only complete, content-free connection durations")
+    func realtimeConnectionDiagnostics() throws {
+        struct Cases: Decodable {
+            let accepted: [String]
+            let rejected: [String]
+        }
+        let cases: Cases = try Self.load("realtime_connection_cases.json")
+        let log = (cases.accepted + cases.rejected).joined(separator: "\n")
+        let report = DiagnosticReport.safeLines(log, secrets: [], home: "")
+        #expect(report.lines == cases.accepted)
+        #expect(report.left == cases.rejected.count)
+    }
+
     @Test("PendingTracker catches unrecorded ghost IDs, unlisted divergences, and resolved stale pending entries")
     func pendingTrackerEnforcesBidirectionalDiscipline() throws {
         let syntheticPending = PendingFile(
@@ -815,7 +828,8 @@ struct ClientContractTests {
                 let clear: Bool?
             }
             let pause, resume, erase, legacy_erase: Event<Setting>
-            let failure: Event<ErrorEvent>
+            let private_export: [String: String]
+            let failure, clear_failure, refresh_failure: Event<ErrorEvent>
         }
         let file = try Self.load("memory_lifecycle_cases.json", as: Fixture.self)
         for event in [file.pause, file.resume, file.erase, file.legacy_erase] {
@@ -826,9 +840,19 @@ struct ClientContractTests {
         #expect(file.resume.data.enabled == true && file.resume.data.clear == nil)
         #expect(file.erase.data.enabled == true && file.erase.data.clear == true)
         #expect(file.legacy_erase.data.enabled == nil && file.legacy_erase.data.clear == nil)
+        #expect(file.private_export.count == 3)
+        for value in file.private_export.values {
+            #expect(!file.clear_failure.data.message.contains(value))
+        }
         #expect(file.failure.type == EventType.error)
         #expect(file.failure.data.code == "task" && file.failure.data.category == "task")
         #expect(file.failure.data.terminal == true && !file.failure.data.message.isEmpty)
+        for failure in [file.clear_failure, file.refresh_failure] {
+            #expect(failure.type == EventType.error)
+            #expect(failure.data.code == "task" && failure.data.category == "task")
+            #expect(failure.data.terminal == true && !failure.data.message.isEmpty)
+            #expect(failure.data.message != file.failure.data.message)
+        }
     }
 
     private struct ErrorFeedbackFile: Decodable {
@@ -846,6 +870,26 @@ struct ClientContractTests {
         let schema: Int
         let categories: [String]
         let cases: [Case]
+    }
+
+    @Test("Temporary Live labels respect the annotation epoch and clear only the overlay")
+    func liveTemporaryInk() throws {
+        struct Fixture: Decodable {
+            let events: [Envelope]
+            let interrupted_after_label: [String]
+        }
+        let fixture: Fixture = try Self.load("live_ink_cases.json")
+        #expect(fixture.interrupted_after_label == ["text", "clear"])
+        try #require(fixture.events.map(\.type) == [EventType.inkDraw, EventType.inkDraw])
+        let label = try fixture.events[0].payload(InkDraw.self)
+        #expect(label.shape == "text" && label.coord_space == "norm_1000")
+        #expect(label.frame_seq == 1 && label.params["text"]?.string == "这里")
+        let gate = FinalReviewGate()
+        #expect(gate.evaluateAnnotation(frameTs: label.frame_ts, epoch: label.epoch).isAllowed)
+        gate.recordInterrupt(at: 2)
+        #expect(!gate.evaluateAnnotation(frameTs: label.frame_ts, epoch: label.epoch).isAllowed)
+        let clear = try fixture.events[1].payload(InkDraw.self)
+        #expect(clear == InkDraw(shape: "clear", params: [:]))
     }
 
     @Test("Swift structured ErrorEvent classification matches all shared error_feedback_cases.json fixtures")
@@ -931,5 +975,27 @@ struct ClientContractTests {
         // Int.max start_ms must reject cleanly without arithmetic overflow trap, and commas are rejected.
         #expect(CommandParser.parse("timed_keys w:9223372036854775807:20")?.command == nil)
         #expect(CommandParser.parse("timed_keys right:0:400,d:0:400")?.command == nil)
+    }
+
+    @Test("R-TAKE-24: takeover questions and follow-ups decode without approval or options")
+    func takeoverQuestions() throws {
+        struct Cases: Decodable {
+            let questions: [Envelope]
+            let followups: [Envelope]
+        }
+        let cases: Cases = try Self.load("takeover_resume_cases.json")
+        for pair in [cases.questions, cases.followups] {
+            #expect(pair.map(\.type) == [EventType.say, EventType.liveTranscript])
+            for event in pair {
+                if event.type == EventType.say {
+                    let say = try event.payload(SayEvent.self)
+                    #expect(say.kind == "question" && !say.text.isEmpty && say.options == nil)
+                } else {
+                    let reply = try event.payload(LiveTranscript.self)
+                    #expect(reply.kind == "question" && reply.role == "agent" && reply.final == true)
+                    #expect(!reply.text.isEmpty && reply.confirm_id == nil && reply.audio_seq == nil && reply.options == nil)
+                }
+            }
+        }
     }
 }
