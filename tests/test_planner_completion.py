@@ -395,3 +395,17 @@ def test_an_additional_offline_verdict_cannot_request_another_plan(monkeypatch, 
     assert (result.status, result.verified_p) == ("unverified", 0.05)
     assert requests == calls
     assert posted == ["click 10 10", "click 20 20"][:calls]
+
+
+def test_only_offline_fake_demo_local_dryrun_exempts_verify_done():
+    from freefall.providers.fake import FakeProvider
+
+    assert Session(Config(provider="fake:demo", decider="local")).brain(planning=True).cfg.verify_done is False
+    assert Session(Config(provider="fake:scripted", decider="local")).brain(planning=True).cfg.verify_done is True
+    assert Session(Config(provider="fake:demo", decider="fake")).brain(planning=True).cfg.verify_done is True
+    assert (
+        Session(Config(provider="fake:demo", decider="local"))
+        .brain(planning=True, model=FakeProvider("demo"))
+        .cfg.verify_done
+        is True
+    )

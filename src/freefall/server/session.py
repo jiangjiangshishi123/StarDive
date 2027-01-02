@@ -86,6 +86,7 @@ from freefall.stardive.agent_os.takeover_resume import (
     YieldedRun,
     parse_nack_reason,
 )
+from freefall.first_model import DEMO_SPEC
 from freefall.stardive.intent import is_readonly_intent, is_self_quit_intent
 from freefall.stardive.uncertain_input import UncertainInput
 
@@ -2928,9 +2929,11 @@ class Session:
         sink.sync_held()
         gate = WireGate(self, decision, direct=gate_direct, live_step=live_step)
         sink.gate = gate
+        eff_provider_spec = (provider or cfg.provider or "").strip().lower()
+        eff_decider = completion if completion is not None else decision
         b = SessionBrain(
             provider=model or self._build_provider(provider or cfg.provider, cfg),
-            decider=completion if completion is not None else decision,
+            decider=eff_decider,
             planning_decider=decision if completion is not None else None,
             ring=self.ring,
             executor=sink,
@@ -2964,6 +2967,16 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                # `fake:demo` is the offline onboarding / `--self-test` dry-run
+                # (plain placeholder frames, non-OS poster, `decider=local`).
+                # Only this offline demo exempts completion verification; all
+                # real models and scripted benchmarks retain CAP-AGENTOS-04 checks.
+                verify_done=not (
+                    planning
+                    and model is None
+                    and eff_provider_spec == DEMO_SPEC
+                    and getattr(eff_decider, "name", None) == "local"
+                ),
             ),
         )
         if planning and not self.local and self.mode == "background":
