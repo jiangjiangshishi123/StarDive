@@ -9,7 +9,7 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -92,7 +92,11 @@ class AgentOSStore:
         encrypt: bool = False,
         encryption_key: bytes | None = None,
         markdown_dir: str | Path | None = None,
+        revision_generation: Callable[[], int | None] | None = None,
     ) -> None:
+        # A suspended or detached session returns None. Resuming grants only
+        # fresh operations permission to look at previously authorized records.
+        self.revision_generation = revision_generation or (lambda: 0)
         self._owns_cold_store = cold_store is None
         self.cold_store = cold_store or ColdMemoryStore(
             db_path,
@@ -487,7 +491,7 @@ class AgentOSStore:
         eid = (event_id or f"ev-{uuid.uuid4().hex}").strip()
         sanitized_payload = self._sanitize_payload(payload)
         now = time.time()
-        with self._lock, self.db:
+        with self.cold_store._write_txn():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -619,7 +623,7 @@ class AgentOSStore:
         min_revision: int | None = None,
     ) -> TaskRecord | None:
         now = time.time()
-        with self._lock, self.db:
+        with self.cold_store._write_txn():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -677,7 +681,7 @@ class AgentOSStore:
                     now,
                 ),
             )
-        return self.get_task(task.task_id)
+            return self.get_task(task.task_id)
 
     def _row_to_task(self, row: tuple[Any, ...]) -> TaskRecord:
         try:
@@ -784,6 +788,7 @@ class AgentOSStore:
         verification_status: str = "verified",
         summary: str = "",
         capabilities: Sequence[str] = (),
+        sync_matter: bool = True,
         expected_privacy_epoch: int | None = None,
     ) -> ArtifactRecord | None:
         aid = (artifact_id or f"A-{uuid.uuid4().hex[:8]}").strip()
@@ -793,7 +798,7 @@ class AgentOSStore:
         caps = tuple(dict.fromkeys(str(c).strip().lower() for c in capabilities if str(c).strip()))
         if not caps and artifact_type.lower() in ("pptx", "ppt", "slides", "pdf", "docx"):
             caps = ("pages",)
-        with self._lock, self.db:
+        with self.cold_store._write_txn():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             row = self.db.execute(
@@ -828,7 +833,7 @@ class AgentOSStore:
                 ),
             )
         rec = self.get_artifact(aid, version=next_ver)
-        if matter_id:
+        if matter_id and sync_matter:
             self.sync_matter_markdown(matter_id)
         return rec
 
@@ -1112,6 +1117,24 @@ class AgentOSStore:
     # Engine runs (StarDive-managed mirror of authorized Codex/ACP threads)
     # ------------------------------------------------------------------
 
+    def engine_task_current(self, task: TaskRecord) -> bool:
+        """Check ownership without reading a successor's goal, transcript or other history."""
+        with self._lock:
+            row = self.db.execute(
+                """
+                SELECT 1 FROM os_tasks t JOIN os_engine_runs r ON t.run_id = r.run_id
+                WHERE t.task_id = ? AND t.run_id = ? AND t.matter_id IS ? AND t.revision = ?
+                  AND t.status = ? AND t.privacy_epoch = ? AND t.privacy_epoch = (
+                      SELECT value FROM os_meta WHERE key = 'privacy_epoch'
+                  )
+                  AND r.revoked = 0 AND r.task_id = t.task_id AND r.matter_id IS t.matter_id
+                  AND r.status = t.status AND r.engine_kind = t.engine_kind AND r.thread_id = t.engine_thread_id
+                  AND r.privacy_epoch = t.privacy_epoch
+                """,
+                (task.task_id, task.run_id, task.matter_id, task.revision, task.status, task.privacy_epoch),
+            ).fetchone()
+            return row is not None
+
     def save_engine_run(
         self,
         run: EngineRunRecord,
@@ -1120,7 +1143,7 @@ class AgentOSStore:
     ) -> EngineRunRecord | None:
         now = time.time()
         safe_transcript = self._sanitize_payload(run.transcript)
-        with self._lock, self.db:
+        with self.cold_store._write_txn():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
@@ -1154,7 +1177,7 @@ class AgentOSStore:
                     now,
                 ),
             )
-        return self.get_engine_run(run.run_id)
+            return self.get_engine_run(run.run_id)
 
     def _row_to_engine_run(self, row: tuple[Any, ...]) -> EngineRunRecord:
         try:
@@ -1655,7 +1678,7 @@ class AgentOSStore:
         safe_outline = redact_memory_text(snapshot.outline_text.strip(), limit=2200, preserve_newlines=True)
         now = snapshot.captured_at or time.time()
         with self._lock, self.db:
-            if not self._epoch_valid_locked(expected_privacy_epoch):
+            if self.revision_generation() is None or not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
             self.db.execute(
@@ -1811,7 +1834,7 @@ class AgentOSStore:
         safe_md = redact_memory_text(delta.delta_summary_md.strip(), limit=800, preserve_newlines=True)
         now = delta.created_at or time.time()
         with self._lock, self.db:
-            if not self._epoch_valid_locked(expected_privacy_epoch):
+            if self.revision_generation() is None or not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
             self.db.execute(
@@ -1982,7 +2005,7 @@ class AgentOSStore:
             return None
         now = time.time()
         with self._lock, self.db:
-            if not self._epoch_valid_locked(expected_privacy_epoch):
+            if self.revision_generation() is None or not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
             self.db.execute(

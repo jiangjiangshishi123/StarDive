@@ -20,7 +20,7 @@ Required Check:
   Rule 3 (`parity_matrix.json` Integrity):
     When `protocol/client-contract/parity_matrix.json` exists in the repo,
     validates its schema, unique capability IDs, platform statuses, pending
-    metadata (`reason`, `tracking`), and existence of every listed `code`/`tests`
+    metadata (`reason`, `tracking`), and existence of every listed `code`/`tests`/`fixtures`
     relative path.
 
 On non-PR events (`push`, `workflow_dispatch`, `local`) without explicit file
@@ -82,6 +82,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
+        "src/freefall/stardive/agent_os/delivery_identity.py",
         "src/freefall/stardive/agent_os/memory_scope.py",
         "src/freefall/stardive/agent_os/models.py",
         "src/freefall/stardive/agent_os/revision_delta.py",
@@ -410,7 +411,7 @@ def _validate_relative_paths(
     resolved_root: Path,
     errors: list[str],
 ) -> None:
-    for field_name in ("code", "tests"):
+    for field_name in ("code", "tests", "fixtures"):
         if field_name not in container or container[field_name] is None:
             continue
         entries = container[field_name]
@@ -547,7 +548,7 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
     return errors
 
 
-_UNORDERED_PATH_LIST_KEYS: frozenset[str] = frozenset({"code", "tests"})
+_UNORDERED_PATH_LIST_KEYS: frozenset[str] = frozenset({"code", "tests", "fixtures"})
 
 
 def _canonicalize_json(obj: object, *, key: str | None = None) -> object:

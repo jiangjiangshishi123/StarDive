@@ -8,6 +8,9 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+from test_document_evidence import _make_pptx
+
 from freefall.providers.tool_stream import AgentMessage, TaskRoutingHint, TextDelta, ToolCall, ToolCallReady, TurnDone
 from freefall.stardive.agent_os.context_view import ContextViewBuilder
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
@@ -105,7 +108,8 @@ def test_classify_concurrent_input_five_level_priority(tmp_path: Path) -> None:
     assert classify_concurrent_input("做一份PPT", active_run=None) == ConcurrentInputAction.NONE
 
 
-def test_host_preflight_pause_then_background_run_steer_progress_and_complete(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_deck", [True, False])
+def test_host_preflight_pause_then_background_run_steer_progress_and_complete(tmp_path: Path, with_deck) -> None:
     store = AgentOSStore(db_path=":memory:", markdown_dir=tmp_path / "md")
     coord = ConversationCoordinator(store, conversation_id="conv-host")
     views = ContextViewBuilder(coord)
@@ -168,16 +172,27 @@ def test_host_preflight_pause_then_background_run_steer_progress_and_complete(tm
         assert d_steer.action == ConcurrentInputAction.STEER_SLOW_BRAIN
         assert d_steer.handled is True
 
-        # Release gate -> completes cleanly and delivers callback with steered turn!
+        # The Markdown is a working note. Only the positive control actually
+        # creates the deck requested by the user, after the workspace snapshot.
+        if with_deck:
+            _make_pptx(
+                d_ans.submit_outcome.run.workdir / "汇报.pptx",
+                slide_body="<p:sp><p:txBody><a:p><a:r><a:t>Q2 汇报</a:t></a:r></a:p></p:txBody></p:sp>",
+            )
         gate.set()
         await asyncio.wait_for(completed_evt.wait(), timeout=2.0)
         assert len(completed_results) == 1
         finished_run, res = completed_results[0]
-        assert res.status == "completed"
-        assert "Q2 汇报" in res.final_text
         assert any("加一页下季度目标" in m.content for m in client.calls[1]["messages"])
         assert host.is_running is False
-        assert finished_run.status == "completed"
+        assert len(client.calls) == 2
+        if with_deck:
+            assert res.status == "completed" and finished_run.status == "completed"
+            assert "Q2 汇报" in res.final_text
+            assert [Path(art.location).name for art in res.artifacts] == ["汇报.pptx"]
+        else:
+            assert res.status == "incomplete" and finished_run.status == "incomplete"
+            assert not res.artifacts and not store.list_artifacts()
 
     try:
         asyncio.run(run())

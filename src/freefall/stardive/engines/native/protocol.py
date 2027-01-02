@@ -54,6 +54,7 @@ class ToolContext:
     loaded_skills: set[str] = field(default_factory=set)
     registered_artifacts: list[ArtifactRecord] = field(default_factory=list)
     steer_notes: list[str] = field(default_factory=list)
+    pending_outputs: dict[Path, ArtifactRecord | None] | None = None
     denied_in_turn: bool = False
     desktop_used: bool = False
 

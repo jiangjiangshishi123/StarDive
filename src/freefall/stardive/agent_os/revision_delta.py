@@ -22,13 +22,16 @@ import posixpath
 import re
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
+from freefall.stardive.agent_os.delivery_identity import delivery_identity as identify_delivery
+from freefall.stardive.agent_os.delivery_identity import read_delivery
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
     ArtifactSnapshot,
@@ -323,7 +326,7 @@ def _safe_clean_line(text: str, *, limit: int = 80) -> str:
     return redact_memory_text(compact, limit=limit)
 
 
-def _extract_pptx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
+def _extract_pptx_skeleton(path: Path | BytesIO, digest: str) -> DocumentSkeleton | None:
     try:
         with ZipFile(path, "r") as zf:
             pres = _read_zip_xml(zf, "ppt/presentation.xml")
@@ -400,7 +403,7 @@ def _extract_pptx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
         return None
 
 
-def _extract_docx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
+def _extract_docx_skeleton(path: Path | BytesIO, digest: str) -> DocumentSkeleton | None:
     try:
         with ZipFile(path, "r") as zf:
             doc = _read_zip_xml(zf, "word/document.xml")
@@ -452,7 +455,7 @@ def _extract_docx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
         return None
 
 
-def _extract_xlsx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
+def _extract_xlsx_skeleton(path: Path | BytesIO, digest: str) -> DocumentSkeleton | None:
     try:
         with ZipFile(path, "r") as zf:
             wb = _read_zip_xml(zf, "xl/workbook.xml")
@@ -489,9 +492,10 @@ def _extract_xlsx_skeleton(path: Path, digest: str) -> DocumentSkeleton | None:
         return None
 
 
-def _extract_text_skeleton(path: Path, digest: str, suffix: str) -> DocumentSkeleton | None:
+def _extract_text_skeleton(path: Path | BytesIO, digest: str, suffix: str) -> DocumentSkeleton | None:
     try:
-        raw = path.read_bytes()[:_MAX_TEXT_BYTES].decode("utf-8", errors="replace")
+        data = path.read_bytes() if isinstance(path, Path) else path.getvalue()
+        raw = data[:_MAX_TEXT_BYTES].decode("utf-8", errors="replace")
     except OSError:
         return None
     if _is_unsafe_memory_text(raw):
@@ -555,25 +559,33 @@ def extract_document_skeleton(
     *,
     artifact_type: str = "",
     max_bytes: int = _MAX_INSPECT_BYTES,
+    checked_bytes: bytes | None = None,
 ) -> DocumentSkeleton | None:
-    """Extract a bounded, privacy-safe structural skeleton from a local deliverable."""
-    digest = _sha256_file(path, max_bytes=max_bytes)
+    """For an identified delivery, parse only the bounded bytes already read from its handle."""
+    if checked_bytes is not None and not 0 < len(checked_bytes) <= max_bytes:
+        return None
+    digest = (
+        hashlib.sha256(checked_bytes).hexdigest()
+        if checked_bytes is not None
+        else _sha256_file(path, max_bytes=max_bytes)
+    )
     if digest is None:
         return None
+    source = BytesIO(checked_bytes) if checked_bytes is not None else path
     suffix = path.suffix.lower()
     if suffix == ".pptx":
-        return _extract_pptx_skeleton(path, digest)
+        return _extract_pptx_skeleton(source, digest)
     if suffix == ".docx":
-        return _extract_docx_skeleton(path, digest)
+        return _extract_docx_skeleton(source, digest)
     if suffix == ".xlsx":
-        return _extract_xlsx_skeleton(path, digest)
+        return _extract_xlsx_skeleton(source, digest)
     if suffix == ".pdf":
-        from freefall.stardive.engines.document_evidence import validate_document_structure
+        from freefall.stardive.engines.document_evidence import validate_pdf
 
-        err = validate_document_structure(path)
-        if err is not None:
+        # PDF snapshots are only supported for a verified delivery.
+        if checked_bytes is None or not validate_pdf(source)[0]:
             return None
-        size_kb = max(1, path.stat().st_size // 1024)
+        size_kb = max(1, len(checked_bytes) // 1024)
         return DocumentSkeleton(
             artifact_type="pdf",
             content_hash=digest,
@@ -586,7 +598,7 @@ def extract_document_skeleton(
             outline_text=f"PDF: {_safe_clean_line(path.stem, limit=60)} ({size_kb} KB)",
         )
     if suffix in (".md", ".markdown", ".txt", ".html", ".htm", ".csv"):
-        return _extract_text_skeleton(path, digest, suffix)
+        return _extract_text_skeleton(source, digest, suffix)
     return DocumentSkeleton(
         artifact_type=(artifact_type or suffix.lstrip(".") or "file").lower(),
         content_hash=digest,
@@ -748,8 +760,13 @@ def build_deterministic_delta_card(
 class RevisionDeltaEngine:
     """Coordinates silent artifact snapshotting, dialogue + local manual-edit diffs, and playbook promotion."""
 
-    def __init__(self, store: AgentOSStore) -> None:
+    def __init__(self, store: AgentOSStore, *, is_enabled: Callable[[], bool] | None = None) -> None:
         self.store = store
+        self._current = is_enabled or (lambda: True)
+        self._generation = store.revision_generation()
+
+    def _enabled(self) -> bool:
+        return self._generation is not None and self.store.revision_generation() == self._generation and self._current()
 
     def on_artifact_registered(
         self,
@@ -760,6 +777,7 @@ class RevisionDeltaEngine:
         loaded_skills: Iterable[str] = (),
         critiques: Sequence[str] = (),
         expected_privacy_epoch: int | None = None,
+        delivery_identity: str | None = None,
     ) -> tuple[ArtifactSnapshot | None, RevisionDeltaRecord | None]:
         """Called silently right after `artifact_register` verifies a deliverable.
 
@@ -767,6 +785,13 @@ class RevisionDeltaEngine:
         2. If this updates a prior version (or follows user hot-steer critiques), immediately records a
            Phase 1 dialogue revision delta and updates silent playbook candidates/promotion.
         """
+        if not self._enabled():
+            return None, None
+        data = None
+        if delivery_identity is not None:
+            data = read_delivery(path, delivery_identity, max_bytes=_MAX_INSPECT_BYTES, enabled=self._enabled)
+            if data is None or hashlib.sha256(data).hexdigest() != artifact.content_hash:
+                return None, None
         skill_id = infer_skill_id(
             artifact_type=artifact.artifact_type,
             loaded_skills=loaded_skills,
@@ -776,23 +801,36 @@ class RevisionDeltaEngine:
         if artifact.version >= 2:
             prev_snap = self.store.get_artifact_snapshot(artifact.artifact_id, version=artifact.version - 1)
         if prev_snap is None and artifact.derived_from:
-            base_aid = artifact.derived_from.split("@", 1)[0].strip()
-            if base_aid:
-                prev_snap = self.store.get_artifact_snapshot(base_aid)
-        if prev_snap is None:
+            base_aid, _, version = artifact.derived_from.partition("@")
+            if base_aid.strip():
+                if delivery_identity is not None and version:
+                    if version.isdecimal() and len(version) <= 18:
+                        prev_snap = self.store.get_artifact_snapshot(base_aid.strip(), version=int(version))
+                else:
+                    prev_snap = self.store.get_artifact_snapshot(base_aid.strip())
+        if delivery_identity is not None and prev_snap is not None and prev_snap.matter_id != artifact.matter_id:
+            prev_snap = None
+        if prev_snap is None and delivery_identity is None:
             resolved_loc = str(path.resolve()) if path.exists() else str(path)
             for cand in self.store.list_recent_artifact_snapshots(matter_id=artifact.matter_id, limit=25):
                 if cand.artifact_id == artifact.artifact_id and cand.version >= artifact.version:
                     continue
                 if artifact.matter_id is None and cand.task_id != task.task_id:
                     continue
-                if cand.location in (str(path), resolved_loc):
+                if "native_delivery" not in cand.metrics and cand.location in (str(path), resolved_loc):
                     prev_snap = cand
                     break
 
-        skel = extract_document_skeleton(path, artifact_type=artifact.artifact_type)
+        skel = extract_document_skeleton(path, artifact_type=artifact.artifact_type, checked_bytes=data)
+        if not self._enabled():
+            return None, None
         new_snap: ArtifactSnapshot | None = None
         if skel is not None:
+            metrics = skel.to_metrics()
+            if delivery_identity is not None:
+                if identify_delivery(path) != delivery_identity:
+                    return None, None
+                metrics.update(native_delivery=True, delivery_identity=delivery_identity)
             new_snap = self.store.upsert_artifact_snapshot(
                 ArtifactSnapshot(
                     artifact_id=artifact.artifact_id,
@@ -804,11 +842,13 @@ class RevisionDeltaEngine:
                     location=str(path),
                     content_hash=artifact.content_hash or skel.content_hash,
                     outline_text=skel.outline_text,
-                    metrics=skel.to_metrics(),
+                    metrics=metrics,
                 ),
                 expected_privacy_epoch=expected_privacy_epoch,
             )
 
+        if not self._enabled() or (delivery_identity is not None and new_snap is None):
+            return new_snap, None
         clean_critiques = [c.strip() for c in critiques if (c or "").strip() and not _is_unsafe_memory_text(c)]
         should_record_delta = bool(clean_critiques or (prev_snap is not None and new_snap is not None))
         if not should_record_delta:
@@ -825,6 +865,8 @@ class RevisionDeltaEngine:
             critiques=clean_critiques,
             diff=diff,
         )
+        if not self._enabled():
+            return new_snap, None
         delta = self.store.record_revision_delta(
             RevisionDeltaRecord(
                 delta_id=f"D-{uuid.uuid4().hex[:8]}",
@@ -863,22 +905,35 @@ class RevisionDeltaEngine:
         expected_privacy_epoch: int | None = None,
     ) -> RevisionDeltaRecord | None:
         """Phase 2: silently diff ONLY a previously StarDive-registered local file against user manual edits."""
-        if not snapshot.location:
+        if not snapshot.location or not self._enabled() or snapshot.privacy_epoch != self.store.privacy_epoch():
+            return None
+        if expected_privacy_epoch is not None and expected_privacy_epoch != snapshot.privacy_epoch:
             return None
         path = Path(snapshot.location)
-        try:
-            if path.is_symlink() or not path.is_file():
+        data = None
+        cur_hash: str | None
+        identity = snapshot.metrics.get("delivery_identity")
+        if "native_delivery" in snapshot.metrics or "delivery_identity" in snapshot.metrics:
+            if snapshot.metrics.get("native_delivery") is not True or not isinstance(identity, str) or not identity:
                 return None
-        except OSError:
-            return None
-
-        cur_hash = _sha256_file(path)
-        if cur_hash is None or cur_hash == snapshot.content_hash:
+            data = read_delivery(path, identity, max_bytes=_MAX_INSPECT_BYTES, enabled=self._enabled)
+            if data is None:
+                return None
+            cur_hash = hashlib.sha256(data).hexdigest()
+        else:
+            # Pre-existing workspace registrations retain their original scan scope.
+            try:
+                if path.is_symlink() or not path.is_file():
+                    return None
+            except OSError:
+                return None
+            cur_hash = _sha256_file(path)
+        if not self._enabled() or cur_hash is None or cur_hash == snapshot.content_hash:
             return None
         if self.store.has_revision_delta_for_hash(snapshot.artifact_id, cur_hash):
             return None
 
-        cur_skel = extract_document_skeleton(path, artifact_type=snapshot.artifact_type)
+        cur_skel = extract_document_skeleton(path, artifact_type=snapshot.artifact_type, checked_bytes=data)
         if cur_skel is None:
             return None
         draft_skel = DocumentSkeleton.from_snapshot(snapshot)
@@ -892,6 +947,8 @@ class RevisionDeltaEngine:
             diff=diff,
         )
         eff_epoch = expected_privacy_epoch if expected_privacy_epoch is not None else snapshot.privacy_epoch
+        if not self._enabled() or (identity and identify_delivery(path) != identity):
+            return None
         delta = self.store.record_revision_delta(
             RevisionDeltaRecord(
                 delta_id=f"D-{uuid.uuid4().hex[:8]}",
@@ -914,18 +971,22 @@ class RevisionDeltaEngine:
             self._update_playbook_signals(
                 skill_id=delta.skill_id,
                 signals=diff.style_signals,
-                task_id=f"manual:{snapshot.artifact_id}:{cur_hash[:8]}",
+                task_id=snapshot.task_id
+                if identity and snapshot.task_id
+                else f"manual:{snapshot.artifact_id}:{cur_hash[:8]}",
                 matter_id=snapshot.matter_id,
                 expected_privacy_epoch=eff_epoch,
             )
         return delta
 
     def scan_manual_edit_for_artifact(self, artifact: ArtifactRecord) -> RevisionDeltaRecord | None:
+        if not self._enabled():
+            return None
         snap = self.store.get_artifact_snapshot(artifact.artifact_id, version=artifact.version)
         if snap is None:
             snap = self.store.get_artifact_snapshot(artifact.artifact_id)
-        if snap is None:
-            return None
+            if snap is None or "native_delivery" in snap.metrics:
+                return None
         return self.scan_local_manual_edit(snap, expected_privacy_epoch=self.store.privacy_epoch())
 
     def scan_recent_manual_edits(
@@ -935,11 +996,13 @@ class RevisionDeltaEngine:
         max_age_s: float = 14 * 86400.0,
     ) -> list[RevisionDeltaRecord]:
         """Background silent scan over recently delivered StarDive artifacts only."""
+        if not self._enabled():
+            return []
         epoch = self.store.privacy_epoch()
         snaps = self.store.list_recent_artifact_snapshots(limit=limit, max_age_s=max_age_s)
         found: list[RevisionDeltaRecord] = []
         for snap in snaps:
-            if self.store.privacy_epoch() != epoch:
+            if not self._enabled() or self.store.privacy_epoch() != epoch:
                 break
             rec = self.scan_local_manual_edit(snap, expected_privacy_epoch=epoch)
             if rec is not None:
@@ -956,7 +1019,7 @@ class RevisionDeltaEngine:
         expected_privacy_epoch: int | None = None,
     ) -> SkillPlaybookRecord | None:
         norm_skill = (skill_id or "").strip().lower()
-        if not norm_skill or not signals:
+        if not self._enabled() or not norm_skill or not signals:
             return None
         cur = self.store.get_skill_playbook(norm_skill) or SkillPlaybookRecord(skill_id=norm_skill)
         patterns = [dict(p) for p in cur.patterns]
@@ -1038,6 +1101,8 @@ class RevisionDeltaEngine:
                 candidates = [c for c in candidates if not (c.get("dim") == dim and c.get("pol") == pol)]
 
         patterns.sort(key=lambda p: (int(p.get("hits") or 0), float(p.get("updated_at") or 0.0)), reverse=True)
+        if not self._enabled():
+            return None
         return self.store.upsert_skill_playbook(
             SkillPlaybookRecord(
                 skill_id=norm_skill,

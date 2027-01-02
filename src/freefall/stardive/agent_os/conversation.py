@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -250,9 +253,10 @@ class ConversationCoordinator:
         verification_status: str = "verified",
         summary: str = "",
         capabilities: tuple[str, ...] = (),
+        _defer_publish: bool = False,
         expected_privacy_epoch: int | None = None,
     ) -> ArtifactRecord | None:
-        eff_matter = matter_id if matter_id is not None else self.current_matter_id
+        eff_matter = matter_id if matter_id is not None or _defer_publish else self.current_matter_id
         art = self.store.register_artifact(
             artifact_id=artifact_id,
             matter_id=eff_matter,
@@ -265,11 +269,12 @@ class ConversationCoordinator:
             verification_status=verification_status,
             summary=summary,
             capabilities=capabilities,
+            sync_matter=not _defer_publish,
             expected_privacy_epoch=expected_privacy_epoch,
         )
         if art is None:
             return None
-        self.store.append_event(
+        event = self.store.append_event(
             conversation_id=self.conversation_id,
             matter_id=eff_matter,
             task_id=task_id,
@@ -286,9 +291,46 @@ class ConversationCoordinator:
             },
             expected_privacy_epoch=expected_privacy_epoch,
         )
+        if _defer_publish:
+            return art if event is not None else None
         with self._lock:
             self._focus_artifact_ref = art.ref
         return art
+
+    @contextmanager
+    def artifact_batch(self, task: TaskRecord, candidates: Sequence[ArtifactRecord]) -> Iterator[list[ArtifactRecord]]:
+        """Commit verified artifacts, their events and the caller's terminal records together."""
+        registered = []
+        with self._lock:
+            with self.store.cold_store._write_txn():
+                for candidate in candidates:
+                    art = self.register_artifact(
+                        artifact_id=candidate.artifact_id or None,
+                        matter_id=task.matter_id,
+                        task_id=task.task_id,
+                        artifact_type=candidate.artifact_type,
+                        title=candidate.title,
+                        location=candidate.location,
+                        content_hash=candidate.content_hash,
+                        derived_from=candidate.derived_from,
+                        summary=candidate.summary,
+                        capabilities=candidate.capabilities,
+                        expected_privacy_epoch=task.privacy_epoch,
+                        _defer_publish=True,
+                    )
+                    if art is None:
+                        raise RuntimeError("artifact_registration_declined")
+                    registered.append(art)
+                yield registered
+            if registered:
+                self._focus_artifact_ref = registered[-1].ref
+        if registered and task.matter_id:
+            # This derived view must never publish a partial batch. A failed refresh
+            # cannot undo the database commit or authorize a second delivery.
+            try:
+                self.store.sync_matter_markdown(task.matter_id)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("artifact_view_refresh_failed err=%s", type(exc).__name__)
 
     def resolve_artifact_reference(
         self,

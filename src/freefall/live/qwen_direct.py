@@ -4837,12 +4837,28 @@ class QwenDirectLiveAgent:
             text_input=text_input,
         )
         call_fn = engine.resume_task if (resumable is not None and resumable.engine_thread_id) else engine.start_task
+        delivery_target = None
         call_kwargs: dict[str, Any] = {"workdir": ws_root}
         if resumable is not None and resumable.engine_thread_id:
             call_kwargs["followup_prompt"] = cleaned
         try:
             sig = inspect.signature(call_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if engine_kind == "stardive_native" and "delivery_target" in sig.parameters:
+                from freefall.stardive.engines.native.delivery import DeliveryTarget
+
+                def can_publish() -> bool:
+                    return (
+                        getattr(self.s, "_active_slow_brain_task", None) is task
+                        and not self._closed
+                        and not self.s.stopping
+                        and not self._cancel_event.is_set()
+                        and not self._turn_block_reason(authority)
+                        and self.s.frame_hold() is None
+                    )
+
+                delivery_target = DeliveryTarget(lambda: self._resolve_codex_visible_output_dir(ws_root), can_publish)
+                call_kwargs["delivery_target"] = delivery_target
             if "progress_callback" in sig.parameters or has_var_kw:
                 call_kwargs["progress_callback"] = _on_codex_progress
             if "desktop_hooks" in sig.parameters or has_var_kw:
@@ -4859,9 +4875,17 @@ class QwenDirectLiveAgent:
             self._last_native_vad_barge_aborts = int(getattr(self.native_vad, "barge_aborts", 0) or 0)
         try:
             res = await call_fn(task, sb_view, **call_kwargs)
+            if (
+                delivery_target
+                and delivery_target.requested
+                and (res.run_id != task.run_id or res.task_id != task.task_id or not delivery_target.current())
+            ):
+                return "", "cancelled"
         except Exception as exc:
             _log.warning("slow_brain_engine_failed engine=%s err=%s", engine_kind, type(exc).__name__)
             print(f"stardive agent_os.{engine_kind} failed err={type(exc).__name__}", file=sys.stderr, flush=True)
+            if delivery_target and delivery_target.requested:
+                return "文件交付中断，尚未核实结果。", "incomplete"
             return None, "none"
         finally:
             self._in_background_slow_brain = False
@@ -4887,9 +4911,20 @@ class QwenDirectLiveAgent:
             await self._emit_reply(ask_q, text_input=text_input, kind="question")
             return ask_q, "asked"
 
+        if delivery_target and delivery_target.requested and delivery_target.published is None:
+            notice = res.final_text if res.status == "incomplete" else ""
+            return notice or "文件交付中断，尚未核实结果。", "incomplete"
+
         requires_file = bool(self._CODEX_FILE_DELIVERABLE_RE.search(cleaned))
         final_text = (res.final_text or "").strip()
-        if (
+        partial_note = (
+            delivery_target is not None
+            and delivery_target.published is not None
+            and res.status == "incomplete"
+            and res.error == "length"
+            and bool(res.artifacts)
+        )
+        if not partial_note and (
             res.status != "completed"
             or res.evidence_state in (EvidenceState.DENIED, EvidenceState.UNKNOWN)
             or (requires_file and len(res.artifacts) == 0)
@@ -4906,7 +4941,12 @@ class QwenDirectLiveAgent:
         if final_text:
             parts.append(final_text)
         if res.artifacts:
-            target_dir, copied_paths, folder_label = self._mirror_artifacts_to_visible_dir(res.artifacts, ws_root)
+            if delivery_target and delivery_target.published is not None:
+                target_dir = delivery_target.directory
+                copied_paths = list(delivery_target.published)
+                folder_label = delivery_target.label
+            else:
+                target_dir, copied_paths, folder_label = self._mirror_artifacts_to_visible_dir(res.artifacts, ws_root)
             if (
                 target_dir is not None
                 and copied_paths
@@ -4945,7 +4985,7 @@ class QwenDirectLiveAgent:
         reply = "\n\n".join(parts).strip()
         if not reply:
             return None, "none"
-        return reply, "done"
+        return reply, "incomplete" if partial_note else "done"
 
     def _apply_vfs_write_state(self, rev: int, notes_seq: int, result: dict[str, Any], notes_text: str | None) -> None:
         """Apply hot-memory VFS updates strictly on the event loop even if the awaiting task cancelled."""
@@ -9741,6 +9781,11 @@ class QwenDirectLiveAgent:
                         active_native_turn = None
                         outcome = "cancelled"
                         early_confirm_done = True
+                    elif codex_status == "incomplete":
+                        active_native_turn = None
+                        outcome = "incomplete"
+                        early_confirm_done = True
+                        await report_unverified(codex_reply or "文件交付中断，尚未核实结果。")
                     elif active_native_turn is not None and active_native_turn.cancel_event.is_set():
                         active_native_turn = None
                 if not early_confirm_done and slow_query:
@@ -13648,7 +13693,7 @@ class QwenDirectLiveAgent:
                                         generation=_turn_write_gen(),
                                         turn_action_summaries=turn_action_summaries,
                                     )
-                            if native_slow_status in ("done", "confirm_handoff", "asked", "cancelled"):
+                            if native_slow_status in ("done", "confirm_handoff", "asked", "cancelled", "incomplete"):
                                 if (
                                     step_native_turn is not None
                                     and step_native_turn.output_ids
@@ -13671,6 +13716,10 @@ class QwenDirectLiveAgent:
                                 elif native_slow_status == "cancelled":
                                     executed.append("codex->cancelled")
                                     control = "cancelled"
+                                elif native_slow_status == "incomplete":
+                                    await report_unverified(native_slow_reply or "文件交付中断，尚未核实结果。")
+                                    executed.append("slow_brain->incomplete")
+                                    control = "incomplete"
                                 else:
                                     if native_slow_reply:
                                         turn_replies.append(native_slow_reply)

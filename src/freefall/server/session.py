@@ -867,6 +867,7 @@ class Session:
         self.slow_brain_host = None
         self._codex_probe_result = None
         self._active_slow_brain_task = None
+        self._memory_revocations = 0
         self._resume_watchdog = None
         self._yielded_resume_ctx: YieldedRun | None = None
         self._pending_resume_question: ResumeQuestion | None = None
@@ -3119,6 +3120,7 @@ class Session:
         purge = clear or (enabled is None and not updated)
         should_revoke = purge or not memory_enabled
         if should_revoke:
+            self._memory_revocations += 1
             self.cancel_yield_resume()
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -3256,12 +3258,18 @@ class Session:
             if store_path != ":memory:" and data_dir:
                 eff_markdown_dir = str(Path(data_dir).expanduser() / "agent_os")
 
-        self.agent_os_store = AgentOSStore(
+        store = AgentOSStore(
             cold_store=cold_store,
             db_path=db_path or ":memory:",
             markdown_dir=eff_markdown_dir,
+            revision_generation=lambda: (
+                self._memory_revocations
+                if self.memory_on and not self._closed and self.agent_os_store is store
+                else None
+            ),
         )
-        self.coordinator = ConversationCoordinator(self.agent_os_store, conversation_id=self.id)
+        self.agent_os_store = store
+        self.coordinator = ConversationCoordinator(store, conversation_id=self.id)
         if prev_matter:
             self.coordinator.set_current_matter(prev_matter)
         self.context_views = ContextViewBuilder(self.coordinator)

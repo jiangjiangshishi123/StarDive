@@ -10,6 +10,7 @@ from __future__ import annotations
 import posixpath
 import re
 import zlib
+from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
@@ -234,9 +235,9 @@ def _decompress_pdf_objstms(raw: bytes) -> list[bytes]:
     return chunks
 
 
-def _pdf(path: Path) -> tuple[bool, str]:
-    """Lenient (`strict=False` equivalent), zero-dependency bounded PDF structural check."""
-    with path.open("rb") as stream:
+def validate_pdf(path: Path | BytesIO) -> tuple[bool, str]:
+    """Check a local PDF or the bounded contents of an identity-verified file."""
+    with path.open("rb") if isinstance(path, Path) else path as stream:
         size = stream.seek(0, 2)
         if size <= 0:
             return False, "empty_file"
@@ -304,7 +305,7 @@ def validate_document_structure(path: Path, *, blank_template: bool = False) -> 
         if suffix in _OFFICE:
             return _office(path, *_OFFICE[suffix], blank_template)
         if suffix == ".pdf":
-            return _pdf(path)
+            return validate_pdf(path)
     except (BadZipFile, ET.ParseError, KeyError, OSError, UnicodeDecodeError, ValueError):
         return False, f"office_structure_invalid:{suffix}" if suffix in _OFFICE else "pdf_structure_invalid"
     return True, "ok"

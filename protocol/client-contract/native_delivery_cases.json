@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "rule": "R-FILE-02",
+  "unverified_revision_sources": [
+    "renamed", "replaced", "symlink", "parent_symlink", "parent_replaced",
+    "extra_link", "missing_identity", "bad_marker", "changed_location"
+  ],
+  "cases": [
+    {
+      "goal": "请生成两份CSV，分别为东区.csv和西区.csv",
+      "files": ["东区.csv", "西区.csv"],
+      "deliver": ["东区.csv", "西区.csv"]
+    },
+    {
+      "goal": "请生成两份CSV，分别为东区.csv和西区.csv",
+      "files": ["分别为东区.csv", "西区.csv"],
+      "missing": "东区.csv"
+    },
+    {
+      "goal": "请生成一份库存表.csv",
+      "files": ["库存表.csv"],
+      "deliver": ["库存表.csv"]
+    },
+    {
+      "goal": "请生成一份 CSV 文件，命名为一份库存表.csv",
+      "files": ["库存表.csv"],
+      "missing": "一份库存表.csv"
+    },
+    {
+      "goal": "请生成两份独立的 CSV 文件，分别汇总甲店和乙店的销售数据，每店一个文件。",
+      "files": ["甲店.csv", "甲店修订.csv"],
+      "missing": "乙店"
+    },
+    {
+      "goal": "请生成销售 CSV 文件两份，甲店和乙店分开保存。",
+      "files": ["季度-甲店.csv", "季度-乙店.csv", "核对笔记.md"],
+      "deliver": ["季度-甲店.csv", "季度-乙店.csv"]
+    },
+    {
+      "goal": "请生成销售 CSV 文件两份，甲店和乙店分开保存。",
+      "files": ["甲店.csv"],
+      "missing": "乙店"
+    },
+    {
+      "goal": "请生成两份 CSV 文件，分别命名为“甲店.csv”和“乙店.csv”。",
+      "files": ["甲店.csv", "甲店.csv"],
+      "missing": "乙店.csv"
+    },
+    {
+      "goal": "请生成两份 CSV 文件，分别命名为“甲店.csv”和“乙店.csv”。",
+      "files": ["甲店.csv", "甲店.csv", "乙店.csv"],
+      "deliver": ["甲店.csv", "乙店.csv"]
+    },
+    {
+      "goal": "请只生成一份 CSV 文件“草稿.csv”，汇总甲店和乙店数据。",
+      "files": ["草稿.csv", "草稿-工作稿.csv", "原始清单.md"],
+      "deliver": ["草稿.csv"]
+    },
+    {
+      "goal": "请生成一份销售 CSV 文件“清单.csv”和一份 Markdown 文件“使用说明.md”。",
+      "files": ["清单.csv"],
+      "missing": "使用说明.md"
+    },
+    {
+      "goal": "请生成一份销售 CSV 文件“清单.csv”和一份 Markdown 文件“使用说明.md”。",
+      "files": ["清单.csv", "使用说明.md", "过程记录.md"],
+      "deliver": ["清单.csv", "使用说明.md"]
+    },
+    {
+      "goal": "生成一份季度 Excel 工作簿，要求可编辑的 .xlsx 格式。",
+      "files": ["季度.csv"],
+      "missing": "xlsx"
+    },
+    {
+      "goal": "请生成一份 Word 公告和一份 Excel 季报。",
+      "files": ["季度.csv", "公告.md"],
+      "missing": "docx"
+    },
+    {
+      "goal": "请制作关于季度销售的三页 PPT，网页演示也可以。",
+      "files": ["季度.html"],
+      "deliver": ["季度.html"]
+    },
+    {
+      "goal": "请制作关于季度销售的三页演示文稿，必须是可编辑的 .pptx 格式。",
+      "files": ["季度.html"],
+      "missing": "pptx"
+    },
+    {
+      "goal": "请生成一份季度销售 CSV 文件。",
+      "files": ["候选一.csv", "候选二.csv"],
+      "missing": "确认"
+    },
+    {
+      "goal": "请生成三份独立的 CSV 文件。",
+      "files": ["一.csv", "二.csv"],
+      "missing": "3"
+    },
+    {
+      "goal": "请生成一份 CSV 文件，命名为季度汇总.csv。",
+      "files": ["另存.csv"],
+      "missing": "季度汇总.csv"
+    },
+    {
+      "goal": "请根据“导入.csv”生成一份 Markdown 文件，命名为“说明.md”。",
+      "files": ["说明.md"],
+      "deliver": ["说明.md"]
+    },
+    {
+      "goal": "请生成一份季度销售 CSV 文件。",
+      "files": [],
+      "missing": "csv"
+    }
+  ]
+}

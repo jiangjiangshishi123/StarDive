@@ -16,7 +16,7 @@ import inspect
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,8 @@ from freefall.stardive.engines.native.context_budget import (
     compact_messages_if_needed,
     spill_large_output,
 )
+from freefall.stardive.engines.native.delivery import DeliveryRevoked, DeliveryTarget, verified_outputs
+from freefall.stardive.engines.native.outputs import IncompleteDelivery, output_targets
 from freefall.stardive.engines.native.protocol import NativeEngineConfig, ToolContext
 from freefall.stardive.engines.native.skills import SkillManager
 from freefall.stardive.engines.native.tools import (
@@ -287,6 +289,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         routing_hint: TaskRoutingHint | None = None,
         reasoning_effort: str | None = None,
         model_client_override: Any | None = None,
+        delivery_target: DeliveryTarget | None = None,
     ) -> EngineTaskResult:
         return await self._execute_turn(
             task=task,
@@ -305,6 +308,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             routing_hint=routing_hint,
             reasoning_effort=reasoning_effort,
             model_client_override=model_client_override,
+            delivery_target=delivery_target,
         )
 
     async def resume_task(
@@ -324,6 +328,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         routing_hint: TaskRoutingHint | None = None,
         reasoning_effort: str | None = None,
         model_client_override: Any | None = None,
+        delivery_target: DeliveryTarget | None = None,
     ) -> EngineTaskResult:
         candidate_tid = task.engine_thread_id
         authorized = bool(
@@ -351,6 +356,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             routing_hint=routing_hint,
             reasoning_effort=reasoning_effort,
             model_client_override=model_client_override,
+            delivery_target=delivery_target,
         )
 
     async def steer_task(self, task: TaskRecord, instruction: str) -> bool:
@@ -444,6 +450,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         routing_hint: TaskRoutingHint | None,
         reasoning_effort: str | None,
         model_client_override: Any | None,
+        delivery_target: DeliveryTarget | None,
     ) -> EngineTaskResult:
         client = self._resolve_client(model_client_override)
         if client is None:
@@ -456,6 +463,11 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                 error="model_client_unavailable",
             )
 
+        targets = output_targets(task.goal) if allow_tools else ()
+        if delivery_target:
+            delivery_target.requested = bool(targets)
+        initial_matter = self.coord.current_matter_id
+        revision_generation = self.store.revision_generation() if targets and allow_history else None
         workdir.mkdir(parents=True, exist_ok=True)
         pre_turn_files = _snapshot_workdir(workdir) if allow_tools else {}
         run_id = task.run_id or f"run-{uuid.uuid4().hex[:10]}"
@@ -533,11 +545,12 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             skill_manager=self.skill_manager,
             config=self.config,
             steer_notes=[followup_prompt.strip()] if (followup_prompt or "").strip() else [],
+            pending_outputs={} if targets else None,
         )
         handle.tool_ctx = tool_ctx
 
         # Persist running task state
-        self.store.upsert_task(
+        owner = self.store.upsert_task(
             TaskRecord(
                 task_id=task.task_id,
                 matter_id=task.matter_id,
@@ -614,6 +627,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                     )
 
                     text_chunks: list[str] = []
+                    finish_reason = "missing_terminal"
                     tool_calls: list[ToolCall] = []
                     last_emit_t = 0.0
                     last_emit_len = 0
@@ -630,6 +644,9 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                             if handle.cancel_event.is_set():
                                 turn_status = "interrupted"
                                 evidence_state = EvidenceState.NOT_EXECUTED
+                                break
+                            if targets and finish_reason != "missing_terminal":
+                                finish_reason = "incomplete"
                                 break
                             if isinstance(ev, TextDelta) and ev.text:
                                 text_chunks.append(ev.text)
@@ -656,6 +673,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                             elif isinstance(ev, ToolCallReady):
                                 tool_calls.append(ev.call)
                             elif isinstance(ev, TurnDone):
+                                finish_reason = ev.finish_reason
                                 if ev.finish_reason == "cancelled":
                                     turn_status = "interrupted"
                                     evidence_state = EvidenceState.NOT_EXECUTED
@@ -666,6 +684,14 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                         break
 
                     step_text = "".join(text_chunks).strip()
+                    if targets and (
+                        finish_reason != "tool_calls" if tool_calls else finish_reason not in ("stop", "length")
+                    ):
+                        turn_status = "incomplete"
+                        evidence_state = EvidenceState.UNKNOWN
+                        error_code = finish_reason
+                        final_text = "生成中断，尚未核实文件交付。"
+                        break
                     if not tool_calls:
                         final_text = step_text
                         messages.append(AgentMessage(role="assistant", content=step_text))
@@ -740,7 +766,16 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                             aborted_by_circuit = True
                             break
 
-                    self._save_checkpoint(run_id, task, thread_id, turn_status if asked_user else "running", messages, snapshot_epoch)
+                    if targets:
+                        # The final state (including ask_user) is written with its task below.
+                        if asked_user or aborted_by_circuit or turn_status == "interrupted":
+                            break
+                        if owner is None or not self.store.engine_task_current(owner):
+                            turn_status = "interrupted"
+                            break
+                    self._save_checkpoint(
+                        run_id, task, thread_id, turn_status if asked_user else "running", messages, snapshot_epoch
+                    )
                     if asked_user or aborted_by_circuit or turn_status == "interrupted":
                         break
                 else:
@@ -762,14 +797,15 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             await self.interrupt_task(task)
             raise
         finally:
-            self._active_runs.pop(task.task_id, None)
+            if self._active_runs.get(task.task_id) is handle:
+                self._active_runs.pop(task.task_id, None)
             for proc in list(handle.active_procs):
                 await terminate_process_tree(proc)
 
         # Auto-harvest newly created/modified real deliverables in workdir not explicitly registered.
         registered: list[ArtifactRecord] = list(tool_ctx.registered_artifacts)
         registered_paths = {Path(a.location).resolve() for a in registered if a.location}
-        if allow_tools and turn_status == "completed":
+        if allow_tools and not targets and turn_status == "completed":
             post_turn_files = _snapshot_workdir(workdir)
             for fpath, meta in sorted(post_turn_files.items()):
                 if fpath in registered_paths or pre_turn_files.get(fpath) == meta:
@@ -806,47 +842,127 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                         except Exception as exc:
                             _log.debug("revision_delta_auto_harvest_err err=%s", type(exc).__name__)
 
-        self._save_checkpoint(run_id, task, thread_id, turn_status, messages, snapshot_epoch)
-        self.store.upsert_task(
-            TaskRecord(
-                task_id=task.task_id,
-                matter_id=task.matter_id,
-                goal=task.goal,
-                status=turn_status,
-                evidence_state=evidence_state,
-                run_id=run_id,
-                revision=task.revision + 1,
-                engine_kind=self.engine_kind,
-                engine_thread_id=thread_id,
-                target_id=task.target_id,
-                target_generation=task.target_generation,
-                milestone=(final_text[:200] or turn_status),
-                needs_input=(turn_status == "awaiting_input"),
-                question=pending_question,
-                privacy_epoch=snapshot_epoch,
-            ),
-            expected_privacy_epoch=snapshot_epoch,
-        )
-        if final_text and turn_status in ("completed", "awaiting_input"):
-            self.coord.record_assistant_reply(
-                text=final_text,
-                path_kind="longform" if not allow_tools else "slow_brain:stardive_native",
-                matter_id=task.matter_id,
-                task_id=task.task_id,
-                referenced_artifact_ref=registered[-1].ref if registered else "",
+        committed: TaskRecord | None = None
+
+        def finish() -> EngineTaskResult:
+            nonlocal committed
+            checkpoint = self._save_checkpoint(run_id, task, thread_id, turn_status, messages, snapshot_epoch)
+            saved = self.store.upsert_task(
+                replace(
+                    task,
+                    run_id=run_id,
+                    engine_kind=self.engine_kind,
+                    engine_thread_id=thread_id,
+                    status=turn_status,
+                    evidence_state=evidence_state,
+                    revision=task.revision + 1,
+                    milestone=(final_text[:200] or turn_status),
+                    needs_input=(turn_status == "awaiting_input"),
+                    question=pending_question,
+                    privacy_epoch=snapshot_epoch,
+                ),
                 expected_privacy_epoch=snapshot_epoch,
             )
+            if targets and (not checkpoint or not saved or not self.store.engine_task_current(saved)):
+                raise RuntimeError("delivery_record_declined")
+            committed = saved
+            if final_text and turn_status in ("completed", "awaiting_input"):
+                event = self.coord.record_assistant_reply(
+                    text=final_text,
+                    path_kind="longform" if not allow_tools else "slow_brain:stardive_native",
+                    matter_id=task.matter_id,
+                    task_id=task.task_id,
+                    referenced_artifact_ref=registered[-1].ref if registered else "",
+                    expected_privacy_epoch=snapshot_epoch,
+                )
+                if targets and event is None:
+                    raise RuntimeError("delivery_reply_declined")
 
-        return EngineTaskResult(
-            task_id=task.task_id,
-            run_id=run_id,
-            thread_id=thread_id,
-            status=turn_status,
-            final_text=final_text,
-            artifacts=tuple(registered),
-            evidence_state=evidence_state,
-            error=error_code,
-        )
+            return EngineTaskResult(
+                task_id=task.task_id,
+                run_id=run_id,
+                thread_id=thread_id,
+                status=turn_status,
+                final_text=final_text,
+                artifacts=tuple(registered),
+                evidence_state=evidence_state,
+                error=error_code,
+            )
+
+        if not targets:
+            return finish()
+
+        def owns_run() -> bool:
+            return owner is not None and self.store.engine_task_current(owner)
+
+        def permitted() -> bool:
+            return (
+                not handle.cancel_event.is_set()
+                and not handle.revoked
+                and not self.tool_gate.is_run_revoked(run_id)
+                and self.coord.current_matter_id == initial_matter
+                and (not delivery_target or delivery_target.current())
+            )
+
+        def require_current() -> None:
+            if not permitted() or not owns_run():
+                raise DeliveryRevoked
+
+        def can_learn() -> bool:
+            return (
+                revision_generation is not None
+                and tool_ctx.allow_history
+                and self.store.revision_generation() == revision_generation
+                and permitted()
+                and committed is not None
+                and self.store.engine_task_current(committed)
+            )
+
+        try:
+            if turn_status == "completed":
+                require_current()
+                if tool_ctx.denied_in_turn:
+                    raise IncompleteDelivery("操作未获授权，文件尚未交付。")
+                changed = {
+                    path for path, meta in _snapshot_workdir(workdir).items() if pre_turn_files.get(path) != meta
+                }
+                with verified_outputs(
+                    tool_ctx, targets, changed, delivery_target, require_current, can_learn
+                ) as registered:
+                    if finish_reason == "length":
+                        turn_status = "incomplete"
+                        evidence_state = EvidenceState.UNKNOWN
+                        error_code = "length"
+                        final_text = ("文件已核验，附加说明中断。\n" + final_text).strip()
+                        messages[-1] = AgentMessage(role="assistant", content=final_text)
+                    result = finish()
+                    if not permitted() or committed is None or not self.store.engine_task_current(committed):
+                        raise DeliveryRevoked
+                    return result
+        except DeliveryRevoked:
+            turn_status = "interrupted"
+            evidence_state = EvidenceState.UNKNOWN
+            final_text = ""
+            error_code = "stale_run"
+        except Exception as exc:
+            turn_status = "incomplete"
+            evidence_state = EvidenceState.DENIED if tool_ctx.denied_in_turn else EvidenceState.UNKNOWN
+            error_code = "unverified_delivery"
+            final_text = str(exc) if isinstance(exc, IncompleteDelivery) else "未能核实整批文件，交付中断。"
+            messages[-1] = AgentMessage(role="assistant", content=final_text)
+            _log.debug("native_delivery_incomplete err=%s", type(exc).__name__)
+        registered = []
+        with self.coord.artifact_batch(task, ()):
+            if not owns_run():
+                return EngineTaskResult(
+                    task.task_id,
+                    run_id,
+                    thread_id,
+                    "interrupted",
+                    evidence_state=EvidenceState.UNKNOWN,
+                    error="stale_run",
+                )
+            return finish()
 
     def _save_checkpoint(
         self,
@@ -856,8 +972,8 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         status: str,
         messages: list[AgentMessage],
         privacy_epoch: int,
-    ) -> None:
-        self.store.save_engine_run(
+    ) -> EngineRunRecord | None:
+        return self.store.save_engine_run(
             EngineRunRecord(
                 run_id=run_id,
                 task_id=task.task_id,

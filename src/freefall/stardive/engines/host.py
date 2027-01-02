@@ -576,6 +576,9 @@ class SlowBrainHost:
             elif res.status == "completed":
                 run.status = "completed"
                 run.milestone = "已完成"
+            elif res.status == "incomplete" and self.engine.engine_kind == "stardive_native":
+                run.status = res.status
+                run.milestone = "文件已核验，说明未完成" if res.artifacts else "尚未完成文件交付"
             elif res.status in ("interrupted", "cancelled"):
                 run.status = "interrupted"
                 run.milestone = "已停止"

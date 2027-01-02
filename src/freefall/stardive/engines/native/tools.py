@@ -26,7 +26,7 @@ from typing import Any
 from freefall.commands import Command
 from freefall.providers.base import Frame, ToolSpec
 from freefall.providers.tool_stream import ToolCall
-from freefall.stardive.agent_os.models import EvidenceState
+from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState
 from freefall.stardive.dsl import parse_dsl_line
 from freefall.stardive.engines.base import EngineApprovalRequest, sha256_file
 from freefall.stardive.engines.desktop_mcp import translate_desktop_dsl_to_wire
@@ -494,6 +494,35 @@ async def _tool_shell_exec(args: dict[str, Any], ctx: ToolContext) -> ToolOutcom
             await terminate_process_tree(proc)
 
 
+def learn_registered_artifact(
+    ctx: ToolContext,
+    artifact: ArtifactRecord,
+    path: Path,
+    *,
+    current: Callable[[], bool] | None = None,
+    delivery_identity: str | None = None,
+) -> None:
+    """Optional revision memory never changes the result of a committed delivery."""
+    if not ctx.allow_history:
+        return
+    from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
+
+    try:
+        if current and not current():
+            return
+        RevisionDeltaEngine(ctx.coordinator.store, is_enabled=current).on_artifact_registered(
+            artifact=artifact,
+            path=path,
+            task=ctx.task,
+            loaded_skills=ctx.loaded_skills,
+            critiques=ctx.steer_notes,
+            expected_privacy_epoch=ctx.privacy_epoch,
+            delivery_identity=delivery_identity,
+        )
+    except Exception as exc:
+        _log.debug("revision_delta_register_err err=%s", type(exc).__name__)
+
+
 async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     raw = str(args.get("path") or "").strip()
     title = str(args.get("title") or "").strip()
@@ -506,6 +535,12 @@ async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> Too
     if target is None:
         return ToolOutcome(ok=False, output=f"产出物路径被拒绝：{err}", error=err, evidence_state=EvidenceState.DENIED)
 
+    if ctx.pending_outputs is not None:
+        ctx.pending_outputs[target] = None
+        root = ctx.workdir.resolve()
+        if not target.is_relative_to(root) or _IGNORED_DIRS.intersection(target.relative_to(root).parts):
+            return ToolOutcome(ok=False, output="请先将成品保存到本次工作区。", error="not_workspace_output")
+
     valid, v_err = validate_artifact_file(target)
     if not valid:
         hint = repair_hint_for_error(v_err)
@@ -516,7 +551,24 @@ async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> Too
         )
 
     digest = sha256_file(target)
-    eff_type = art_type or target.suffix.lstrip(".").lower() or "file"
+    actual_type = target.suffix.lstrip(".").lower() or "file"
+    if ctx.pending_outputs is not None:
+        ctx.pending_outputs[target] = ArtifactRecord(
+            artifact_id=artifact_id or "",
+            version=0,
+            matter_id=ctx.task.matter_id,
+            task_id=ctx.task.task_id,
+            artifact_type=actual_type,
+            title=title or target.stem,
+            location=str(target),
+            content_hash=digest,
+            derived_from=derived_from,
+            summary=summary,
+            verification_status="candidate",
+            privacy_epoch=ctx.privacy_epoch,
+        )
+        return ToolOutcome(ok=True, output=f"产出物已核验并登记为本轮候选：{target.name}（sha256={digest[:12]}）。")
+    eff_type = art_type or actual_type
     caps = ("pages",) if eff_type in ("pptx", "ppt", "pdf", "docx") else ()
     art = ctx.coordinator.register_artifact(
         artifact_id=artifact_id,
@@ -535,20 +587,7 @@ async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> Too
     if art is None:
         return ToolOutcome(ok=False, output="隐私代际已变更，产出物登记已作废。", error="privacy_epoch_stale")
     ctx.registered_artifacts.append(art)
-    if ctx.allow_history:
-        from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
-
-        try:
-            RevisionDeltaEngine(ctx.coordinator.store).on_artifact_registered(
-                artifact=art,
-                path=target,
-                task=ctx.task,
-                loaded_skills=ctx.loaded_skills,
-                critiques=ctx.steer_notes,
-                expected_privacy_epoch=ctx.privacy_epoch,
-            )
-        except Exception as exc:
-            _log.debug("revision_delta_register_err err=%s", type(exc).__name__)
+    learn_registered_artifact(ctx, art, target)
     return ToolOutcome(
         ok=True,
         output=f"产出物已核验并登记：{art.ref}（{art.title}，sha256={digest[:12]}）",

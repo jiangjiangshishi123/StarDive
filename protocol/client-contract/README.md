@@ -30,6 +30,7 @@ Run the three contract test suites directly from the repo root:
 | `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust (`client_contract.rs` wire decode + `session_host.rs` routing) |
 | `unsupported_ui_cases.json` | Recovering an answer after an unsupported component, shared attempt limits and truthful terminal feedback (CAP-UX-02) | Python Live tests for both clients |
 | `file_fallback_cases.json` | No-action file claim after the existing correction budget, standalone task error and non-final Live notice (`CAP-FILE-01`) | Python (`test_qwen_file_fallback.py`), Swift and Rust (wire decode), macOS and Windows (completion counters and next answer) |
+| `native_delivery_cases.json` | Native file sets, current revisions, missing items, ambiguous choices and identity checks before local edits (`CAP-FILE-02`) | Shared Python engine and both clients' existing completion notices (`test_native_delivery.py`) |
 | `no_change_completion_cases.json` | Evidence after cropped clicks or repeated unchanged inputs, one additional observation per turn and no unverified success (`CAP-AX-INSPECT-01`) | Shared Python brain (`test_qwen_no_change_recovery.py`), simulated macOS and Windows hosts |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
