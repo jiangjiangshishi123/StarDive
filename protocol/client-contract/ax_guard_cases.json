@@ -230,7 +230,63 @@
       "expect_risk": false
     },
     {
-      "id": "AXG-29/clarified-deletion-unavailable",
+      "id": "AXG-29/zh-gift-image-card-context-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXImage", "card_context": "亲吻 99钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-30/zh-gift-static-text-card-context-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXStaticText", "title": "亲吻", "card_context": "亲吻 99钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-31/zh-semi-group-card-context-gift-send-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXGroup", "identifier": "semi-btn-content", "card_context": "赠送" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-32/zh-cancel-button-isolated-from-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "取消", "card_context": "亲吻 99钻 赠送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-33/zh-text-field-isolated-from-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXTextField", "card_context": "亲吻 99钻 赠送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-34/zh-card-context-balance-and-disclaimer-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXGroup", "card_context": "余额 450 钻石 理性消费" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-35/zh-named-edit-button-without-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "编辑" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-36/clarified-deletion-unavailable",
       "rule": "R-G4-11",
       "kind": "outcome",
       "clarification": { "request": "帮我删掉旧草稿", "ask": "ask 哪个项目？ | 甲组 | 乙组", "choice": "甲组" },
@@ -239,7 +295,7 @@
       "expect_review": true
     },
     {
-      "id": "AXG-30/clarified-navigation-unavailable",
+      "id": "AXG-37/clarified-navigation-unavailable",
       "rule": "R-G4-11",
       "kind": "outcome",
       "clarification": { "request": "帮我查看草稿列表", "ask": "ask 哪个项目？ | 甲组 | 乙组", "choice": "甲组" },
@@ -248,7 +304,7 @@
       "expect_review": false
     },
     {
-      "id": "AXG-31/spoken-gift-target-still-needs-review",
+      "id": "AXG-38/spoken-gift-target-still-needs-review",
       "rule": "R-G4-11",
       "kind": "outcome",
       "clarification": { "request": "帮我打赏一份礼物", "ask": "ask 打赏给哪组？ | 甲组 | 乙组", "choice": "就甲组吧" },

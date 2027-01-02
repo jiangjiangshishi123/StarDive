@@ -74,7 +74,7 @@
     "ax_query_budget_ms": {
       "macos": {
         "normal": 50,
-        "sensitive": 50
+        "sensitive": 200
       },
       "windows": {
         "normal": 50,

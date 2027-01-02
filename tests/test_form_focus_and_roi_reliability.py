@@ -2830,8 +2830,9 @@ def test_invoice_audit_skipped_roi_mutated_exits_to_fullscreen_hires_and_guards_
         adapter = _ScriptedRealtimeAdapter(
             [
                 "click 300 400\n",  # step 0 (cruise) -> pre_click_roi (L1 crop)
-                "click 500 500\n",  # step 1 (roi=1) -> mocked skipped_roi_mutated -> MUST exit ROI to full-screen inspect!
-                "done 已核对金额为 120 元\n",  # step 2 (full-screen inspect) -> passes cleanly
+                "click 500 500\n",  # step 1 (roi=1) -> 1st skipped_roi_mutated stays in sticky_roi on updated frame
+                "done 已核对金额为 120 元\n",  # step 2 (sticky_roi after skipped_roi_mutated) -> done_needs_hires_verify exits to full-screen
+                "done 已核对金额为 120 元\n",  # step 3 (full-screen inspect) -> passes cleanly
             ]
         )
         agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=True, heartbeat_s=0.1)
@@ -2863,11 +2864,14 @@ def test_invoice_audit_skipped_roi_mutated_exits_to_fullscreen_hires_and_guards_
 
     frame_reqs, texts = asyncio.run(run())
     assert any("多附件单据/审批/票据核对要点" in t for t in texts)
-    # Req 0 was L1 ROI crop; Req 1 after `skipped_roi_mutated` MUST be full-screen high-res (no region)!
-    assert len(frame_reqs) >= 2
+    # Req 0 was L1 pre_click_roi; Req 1 stays in sticky_roi on 1st skipped_roi_mutated;
+    # Req 2 after immediate `done` exits cleanly to full-screen high-res (`region is None`)!
+    assert len(frame_reqs) >= 3
     assert frame_reqs[0].get("region") is not None
-    assert frame_reqs[1].get("region") is None
-    assert any("已切回全屏高清视图" in t for t in texts)
+    assert frame_reqs[1].get("region") is not None
+    assert frame_reqs[2].get("region") is None
+    assert any("保留当前局部聚焦" in t for t in texts)
+    assert any("已切回全屏高清画面" in t for t in texts)
 
 
 def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscreen(monkeypatch):
@@ -3886,3 +3890,531 @@ def test_0995_own_floating_window_hint_invisible_island_coords_and_combo_recover
     assert adapter.crop_regions[2] is None
     assert any("邮件已发送" in r for r in ws.replies)
     assert any(c == "press cmd+shift+d" for c in ws.cmds)
+
+
+def test_0996_animated_canvas_roi_reobserve_stays_sticky_and_passes_gate3_without_wait_loop(monkeypatch):
+    """0.99.6 Block 2 E2E (PvZ animated canvas):
+    1. Continuous animation (`PixelDiffTracker` overflow streak >= 3) forwards `continuous_animation=True`
+       and `high_risk=bool(sensitive_intent or confirm_token)` to `check_frame_roi_mutation`.
+    2. 1st `skipped_roi_mutated` in `pre_click_roi`/`sticky_roi` (`not sensitive_intent`, foreground unchanged)
+       stays in `sticky_roi` on the updated frame instead of kicking out to full-screen `other`.
+    3. `wait` does NOT clear `_roi_reobserved_target` or `consecutive_stale_click_vetoes`.
+    4. 2nd confirmation click on a strictly newer `frame_seq` passes Python ROI pre-check to Gate 3.
+    5. `sensitive_intent=True`, >6.0s TTL expiry, or foreground app/window change still strictly blocks."""
+    import time
+    from freefall.live import qwen_direct as qd_mod
+    from freefall.types import Frame
+
+    observed_kwargs: list[dict] = []
+    orig_roi_check = qd_mod.check_frame_roi_mutation
+
+    def _spy_roi_check(*args, **kwargs):
+        observed_kwargs.append(dict(kwargs))
+        return orig_roi_check(*args, **kwargs)
+
+    monkeypatch.setattr(qd_mod, "check_frame_roi_mutation", _spy_roi_check)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        frame_reqs: list[dict] = []
+        dispatched: list[str] = []
+
+        def _sprite_frame(sprite_rgb: tuple[int, int, int], size: tuple[int, int] = (1024, 640)) -> bytes:
+            img = Image.new("RGB", size, (35, 45, 55))
+            cx, cy = size[0] // 2, size[1] // 2
+            ImageDraw.Draw(img).rectangle([cx - 48, cy - 48, cx + 48, cy + 48], fill=sprite_rgb)
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            return buf.getvalue()
+
+        class _AnimCanvasWS:
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if s is None:
+                    return
+                loop = asyncio.get_running_loop()
+                mtype = msg.get("type")
+                if mtype == "frame.request":
+                    req = dict(msg.get("data") or {})
+                    frame_reqs.append(req)
+                    reg = req.get("region")
+                    # Push an updated full-screen anchor with localized animated sprite (< 35% of screen)
+                    base_seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    anchor_col = ((30 + base_seq * 40) % 220, 90, 120)
+                    s.media(HEADER.pack(1, ts, base_seq) + _sprite_frame(anchor_col))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{base_seq}",
+                                "session": s.id,
+                                "ts": ts,
+                                "data": {
+                                    "seq": base_seq,
+                                    "width": 1024,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "captured": ts,
+                                    "diff_tiles": [],
+                                    "diff_tile_overflow": True,
+                                },
+                            }
+                        )
+                    )
+                    roi_seq = base_seq + 1
+                    ts2 = ts + 0.01
+                    meta: dict = {
+                        "seq": roi_seq,
+                        "width": 992 if reg else 1376,
+                        "height": 640 if reg else 896,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts2,
+                    }
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    s.media(HEADER.pack(1, ts2, roi_seq) + _sprite_frame(anchor_col, size=(meta["width"], meta["height"])))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{roi_seq}",
+                                "session": s.id,
+                                "ts": ts2,
+                                "data": meta,
+                            }
+                        )
+                    )
+                elif mtype == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        dispatched.append(item["line"])
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                        }
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+        ws = _AnimCanvasWS()
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.owner = True
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "seed.direct"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        s.state = {"frontmost_app": "Chrome", "window_title": "植物大战僵尸"}
+
+        class _AnimMutatingAdapter(_ScriptedRealtimeAdapter):
+            async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+                if getattr(frame, "crop_region", None) is not None:
+                    # Push a live animation sprite frame while the model is thinking in ROI so pre-click ROI sees mutation.
+                    mut_seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts_m = s.clock.now() + 0.01
+                    s.media(HEADER.pack(1, ts_m, mut_seq) + _sprite_frame((250, 230, 10)))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{mut_seq}",
+                                "session": s.id,
+                                "ts": ts_m,
+                                "data": {
+                                    "seq": mut_seq,
+                                    "width": 1024,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "captured": ts_m,
+                                    "diff_tiles": [],
+                                    "diff_tile_overflow": True,
+                                },
+                            }
+                        )
+                    )
+                async for chunk in super().stream_turn(context, frame, user_text=user_text, **kwargs):
+                    yield chunk
+
+        adapter = _AnimMutatingAdapter(
+            [
+                "click 500 500\n",  # step 0 (cruise) -> pre_click_roi
+                "click 500 500\n",  # step 1 (pre_click_roi) -> 1st skipped_roi_mutated -> stays in sticky_roi!
+                "wait 10\n",        # step 2 (sticky_roi) -> wait MUST NOT clear _roi_reobserved_target!
+                "click 500 500\n",  # step 3 (sticky_roi, newer frame_seq) -> Python pre-check passes to Gate 3!
+                "done 已点击开始冒险\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=True, heartbeat_s=0.05)
+        s.live = agent
+        # Prime continuous animation state (3 overflow frames)
+        for k in range(1, 4):
+            f_ov = Frame(
+                seq=k,
+                t=0.05 * k,
+                jpeg=_solid_frame((30 * k, 40, 50)),
+                width=1024,
+                height=640,
+                meta={"display": 1, "scale": 2, "meta_received": True, "diff_tiles": [], "diff_tile_overflow": True},
+            )
+            agent.pixel_diff.record_ambient(f_ov, 0.05 * k)
+        assert agent.pixel_diff.is_continuous_animation_active(0.2) is True
+
+        await agent.start()
+        s.media(HEADER.pack(1, 0.2, 4) + _solid_frame((30, 40, 50)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_4",
+                    "session": s.id,
+                    "ts": 0.2,
+                    "data": {"seq": 4, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.2},
+                }
+            )
+        )
+        await agent._run_utterance(None, "点击开始冒险", text_input=True)
+
+        # Verify sensitive_intent=True NEVER bypasses Python ROI pre-check even on 2nd click with newer frame_seq
+        f_s1 = Frame(seq=100, t=5.0, jpeg=_solid_frame((10, 10, 10)), width=1024, height=640, meta={"display": 1, "scale": 2, "meta_received": True})
+        f_s2 = Frame(seq=101, t=5.1, jpeg=_solid_frame((240, 20, 20)), width=1024, height=640, meta={"display": 1, "scale": 2, "meta_received": True})
+        f_s3 = Frame(seq=102, t=5.2, jpeg=_solid_frame((10, 240, 10)), width=1024, height=640, meta={"display": 1, "scale": 2, "meta_received": True})
+        s.ring.push(f_s1)
+        s.ring.push(f_s2)
+        rc1, _ = await agent._dispatch_dsl(
+            ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+            f_s1,
+            time.monotonic(),
+            sensitive_intent=True,
+        )
+        assert rc1.startswith("skipped_roi_mutated(")
+        s.ring.push(f_s3)
+        rc2, _ = await agent._dispatch_dsl(
+            ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+            f_s2,
+            time.monotonic(),
+            sensitive_intent=True,
+        )
+        assert rc2.startswith("skipped_roi_mutated(")
+        assert observed_kwargs[-1].get("high_risk") is True
+
+        # Verify TTL expiry (> 6.0s) re-blocks non-sensitive click
+        agent._roi_reobserved_target = (500, 500, 100, time.monotonic() - 7.0)
+        rc_exp, _ = await agent._dispatch_dsl(
+            ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+            f_s2,
+            time.monotonic(),
+            sensitive_intent=False,
+        )
+        assert rc_exp.startswith("skipped_roi_mutated(")
+
+        # Verify foreground window change re-blocks non-sensitive click
+        agent._roi_reobserved_target = (500, 500, 100, time.monotonic())
+        agent._roi_reobserved_page_key = ("chrome", "植物大战僵尸")
+        s.state = {"frontmost_app": "Chrome", "window_title": "系统弹窗"}
+        rc_fg, _ = await agent._dispatch_dsl(
+            ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+            f_s2,
+            time.monotonic(),
+            sensitive_intent=False,
+        )
+        assert rc_fg.startswith("skipped_roi_mutated(")
+
+        await agent.close()
+        return frame_reqs, dispatched, adapter.texts
+
+    frame_reqs, dispatched, texts = asyncio.run(run())
+    # Req 0 = pre_click_roi, Req 1 = sticky_roi after 1st skipped_roi_mutated (NOT fullscreen `other`!)
+    assert len(frame_reqs) >= 2
+    assert frame_reqs[0].get("region") is not None
+    assert frame_reqs[1].get("region") is not None
+    assert any("保留当前局部聚焦" in t for t in texts)
+    # 2nd click after interleaved wait passed Python pre-check and reached client Gate 3!
+    assert len(dispatched) == 1
+    assert any(kw.get("continuous_animation") is True and kw.get("high_risk") is False for kw in observed_kwargs)
+
+
+def test_0996_minesweeper_weak_visual_stopwatch_stall_and_multistep_click_count_done_guard(monkeypatch):
+    """0.99.6 Block 3 E2E (Minesweeper):
+    1. Remote ticking stopwatch (`strong_evidence=False` from `PixelDiffTracker.classify_change`)
+       propagates `strong_visual_evidence=False` into `progress.observe_click` and `progress.evaluate_step`
+       so `click_zones` is NOT cleared and repeated same-cell clicking halts promptly instead of 18 loops.
+    2. Multi-step click-count early-`done` guard intercepts premature `done` once (`incomplete_multi_step_retry`)
+       when fewer than N clicks were dispatched, and lets genuine blocker/踩雷 `done` through immediately."""
+
+    async def run():
+        holder: list[Session | None] = [None]
+        dispatched_clicks: list[str] = []
+
+        class _StopwatchWS:
+            def __init__(self) -> None:
+                self.base_img = _solid_frame((60, 70, 80))
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if s is None:
+                    return
+                loop = asyncio.get_running_loop()
+                if msg.get("type") == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        dispatched_clicks.append(item["line"])
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                                }
+                            )
+                        )
+
+                    # Post-click frame arrives AFTER ack: ONLY distant stopwatch tile 35 ticks with 120px!
+                    async def _push_stopwatch_post() -> None:
+                        await asyncio.sleep(0.005)
+                        nseq = s.ring.seq + 1
+                        ts = s.clock.now() + 0.01
+                        tick_img = _solid_frame((60, 70, 80 + (nseq * 17) % 100))
+                        s.media(HEADER.pack(1, ts, nseq) + tick_img)
+                        meta = {
+                            "seq": nseq,
+                            "width": 1024,
+                            "height": 640,
+                            "display": 1,
+                            "scale": 2,
+                            "captured": ts,
+                            "diff_tiles": [[35, 120, 180, 14, 12]],
+                            "diff_tile_overflow": False,
+                        }
+                        await s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta}
+                            )
+                        )
+
+                    loop.create_task(_push_stopwatch_post())
+
+        ws = _StopwatchWS()
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        # Repeated clicks on the exact same dead cell (500, 500) while distant stopwatch ticks:
+        # Must stall-halt well before 18 clicks!
+        adapter = _ScriptedRealtimeAdapter(["click 500 500\n"] * 12)
+        agent = QwenDirectLiveAgent(
+            s, adapter=adapter, db_path=":memory:", max_steps=12, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + ws.base_img)
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        from freefall.stardive.progress import TaskProgress
+
+        seen_observe_strong: list[bool | None] = []
+        seen_eval_strong: list[bool | None] = []
+        orig_observe_click = TaskProgress.observe_click
+        orig_evaluate_step = TaskProgress.evaluate_step
+
+        def _spy_observe_click(self_p, *a, **kw):
+            seen_observe_strong.append(kw.get("strong_visual_evidence"))
+            return orig_observe_click(self_p, *a, **kw)
+
+        def _spy_evaluate_step(self_p, *a, **kw):
+            seen_eval_strong.append(kw.get("strong_visual_evidence"))
+            return orig_evaluate_step(self_p, *a, **kw)
+
+        monkeypatch.setattr(TaskProgress, "observe_click", _spy_observe_click)
+        monkeypatch.setattr(TaskProgress, "evaluate_step", _spy_evaluate_step)
+
+        await agent._run_utterance(None, "点开中间雷区格子", text_input=True)
+        assert False in seen_observe_strong, seen_observe_strong
+        assert False in seen_eval_strong, seen_eval_strong
+        assert agent.stats["stall_halts"] >= 1
+        assert len(dispatched_clicks) <= 10, f"Stopwatch bypassed stall guard: {len(dispatched_clicks)} clicks"
+        await agent.close()
+
+        # Part 2: Multi-step click-count early-`done` guard (`incomplete_multi_step_retry`)
+        dispatched_clicks.clear()
+        s2 = Session(Config(stt="none"), ws)
+        holder[0] = s2
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.capture_mode = "screen"
+        s2.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        adapter2 = _ScriptedRealtimeAdapter(
+            [
+                "click 300 400\n",
+                "click 400 400\n",
+                "done 已经点好了\n",  # Only 2/5 clicks -> intercepted once by incomplete_multi_step_retry!
+                "combo\nclick 500 400\nclick 600 400\nclick 700 400\nend\n",
+                "done 已完成全部 5 次点击\n",
+            ]
+        )
+        agent2 = QwenDirectLiveAgent(
+            s2, adapter=adapter2, db_path=":memory:", max_steps=10, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s2.live = agent2
+        await agent2.start()
+        s2.media(HEADER.pack(1, 0.1, 1) + ws.base_img)
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await agent2._run_utterance(None, "连续点击5次空白格子", text_input=True)
+        assert any("多步计数提醒" in t and "还差 3 次" in t for t in adapter2.texts)
+        assert len(dispatched_clicks) == 5
+        await agent2.close()
+
+        # Part 3: Genuine blocker/踩雷 `done` is NOT intercepted even when < 5 clicks
+        dispatched_clicks.clear()
+        s3 = Session(Config(stt="none"), ws)
+        holder[0] = s3
+        s3.mode = "drive"
+        s3.modes.add("drive")
+        s3.capture_mode = "screen"
+        s3.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        adapter3 = _ScriptedRealtimeAdapter(
+            [
+                "click 300 400\n",
+                "done 踩雷了，游戏结束\n",
+            ]
+        )
+        agent3 = QwenDirectLiveAgent(
+            s3, adapter=adapter3, db_path=":memory:", max_steps=6, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s3.live = agent3
+        await agent3.start()
+        s3.media(HEADER.pack(1, 0.1, 1) + ws.base_img)
+        await s3.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s3.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await agent3._run_utterance(None, "连续点击5次空白格子", text_input=True)
+        assert all("多步计数提醒" not in t for t in adapter3.texts)
+        assert len(dispatched_clicks) == 1
+        await agent3.close()
+
+    asyncio.run(run())
+
+
+def test_0996_overlay_draw_guard_blocks_draw_circle_in_flight_filter_and_allows_explicit_annotate():
+    """0.99.6 Block 5 E2E:
+    - '框选' no longer activates canvas-drawing prompt (`_CANVAS_DRAW_HINT_RE`).
+    - In drive mode for actionable filter/booking goals ('帮我订机票，框选上午出发'), `draw_circle`/`draw_box`
+      is intercepted (`overlay_draw_in_action_task`) and redirected to `click`.
+    - Explicit annotation goals ('把上午出发圈出来给我看') still allow `draw_circle`."""
+
+    async def run():
+        dispatched: list[str] = []
+        drawn_shapes: list[str] = []
+
+        class _OverlayGuardWS:
+            def __init__(self, holder: list[Session | None]) -> None:
+                self.holder = holder
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = self.holder[0]
+                if s is None:
+                    return
+                mtype = msg.get("type")
+                if mtype == "ink.draw":
+                    drawn_shapes.append(str((msg.get("data") or {}).get("shape", "")))
+                elif mtype == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        dispatched.append(item["line"])
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                                }
+                            )
+                        )
+
+        holder: list[Session | None] = [None]
+        ws = _OverlayGuardWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "draw_circle 240 360 30 上午出发\n",  # Intercepted!
+                "click 240 360\n",                    # Recovers with real click!
+                "done 已勾选上午出发\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(
+            s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s.live = agent
+        assert agent._needs_canvas_draw_prompt("帮我订机票，框选上午出发") is False
+
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((40, 50, 60)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "帮我订机票，框选上午出发", text_input=True)
+        assert any("不会勾选复选框" in t and "改用 click" in t for t in adapter.texts)
+        assert any(cmd.startswith("click ") for cmd in dispatched)
+        assert "circle" not in drawn_shapes
+
+        # Explicit annotate goal STILL allows draw_circle!
+        adapter_ann = _ScriptedRealtimeAdapter(
+            [
+                "draw_circle 240 360 30 上午出发\n",
+                "done 已圈出上午出发\n",
+            ]
+        )
+        agent2 = QwenDirectLiveAgent(
+            s, adapter=adapter_ann, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s.live = agent2
+        await agent2.start()
+        await agent2._run_utterance(None, "把上午出发那个选项圈出来给我看", text_input=True)
+        assert all("不会勾选复选框" not in t for t in adapter_ann.texts)
+        assert "circle" in drawn_shapes
+        await agent2.close()
+        await agent.close()
+
+    asyncio.run(run())

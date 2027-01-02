@@ -2111,7 +2111,7 @@ fn gate3_continuous_animation_reobservation_allows_identical_non_risky_click_and
     assert!(!w1.ok && w1.error.as_deref() == Some("stale_target"));
     assert!(!w2.ok && w2.error.as_deref() == Some("stale_target"));
 
-    // 7) Container role (`Document`) stays fail-closed.
+    // 7) Container role (`Document`) stays fail-closed when process/top-window identity cannot be verified.
     *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
         role: "Document".into(),
         title: "Canvas".into(),
@@ -2121,6 +2121,285 @@ fn gate3_continuous_animation_reobservation_allows_identical_non_risky_click_and
     let d2 = run_click(&mut c, "a11", "click 400 300", 2, false);
     assert!(!d1.ok && d1.error.as_deref() == Some("stale_target"));
     assert!(!d2.ok && d2.error.as_deref() == Some("stale_target"));
+}
+
+#[test]
+fn gate3_web_canvas_animated_surface_allows_reobserved_click_and_enforces_all_hard_guards() {
+    use crate::ax_guard::{AxReadOutcome, AxTargetSnapshot};
+    use crate::backend::{Accessibility, AxAction};
+    use crate::privacy::ProcessProbe;
+
+    fn make_review_stamp(front_hwnd: usize, hit_hwnd: usize, owner: TargetBinding, bounds: [i32; 4]) -> Vec<u8> {
+        let mut stamp = Vec::new();
+        for n in [front_hwnd, front_hwnd, hit_hwnd, owner.pid as usize, owner.pid as usize] {
+            stamp.extend(n.to_le_bytes());
+        }
+        stamp.extend(owner.start_time.to_le_bytes());
+        for n in bounds {
+            stamp.extend(n.to_le_bytes());
+        }
+        stamp
+    }
+
+    struct CanvasCap {
+        seq: u32,
+        mutated: Rc<Cell<bool>>,
+        stamp: Rc<RefCell<Option<Vec<u8>>>>,
+    }
+    impl crate::backend::Capture for CanvasCap {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some([0.0, 0.0, 1280.0, 800.0])
+        }
+        fn grab(&mut self, _: u32, _: &crate::privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+            self.seq += 1;
+            Ok(crate::backend::Frame {
+                jpeg: vec![0xff, 0xd8, self.seq as u8, 0xff, 0xd9],
+                width: 1280,
+                height: 800,
+            })
+        }
+        fn check_roi_mutated(&mut self, _: u32, _: i32, _: i32, _: u32) -> bool {
+            self.mutated.get()
+        }
+        fn review_stamp(&mut self, _: u32, _: Option<(i32, i32)>) -> Option<Vec<u8>> {
+            self.stamp.borrow().clone()
+        }
+    }
+
+    struct DynamicAx {
+        outcome: Rc<RefCell<AxReadOutcome>>,
+    }
+    impl Accessibility for DynamicAx {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            Ok("ax")
+        }
+        fn review_point_with_budget(&mut self, _: f64, _: f64, _: Option<TargetBinding>, _: u64) -> AxReadOutcome {
+            self.outcome.borrow().clone()
+        }
+    }
+
+    struct DynamicProbe {
+        owner: Rc<RefCell<Option<TargetBinding>>>,
+        frontmost: Rc<RefCell<Option<TargetBinding>>>,
+        bundle: Rc<RefCell<Option<String>>>,
+    }
+    impl ProcessProbe for DynamicProbe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            self.owner.borrow().filter(|b| b.pid == pid).map(|b| b.start_time)
+        }
+        fn frontmost(&self) -> Option<Option<TargetBinding>> {
+            Some(*self.frontmost.borrow())
+        }
+        fn process_at(&self, _: i32, _: i32) -> Option<Option<TargetBinding>> {
+            Some(*self.owner.borrow())
+        }
+        fn frontmost_bundle(&self, _: TargetBinding) -> Option<String> {
+            self.bundle.borrow().clone()
+        }
+    }
+
+    let browser = TargetBinding {
+        pid: 4242,
+        start_time: 99_001,
+    };
+    let other_proc = TargetBinding {
+        pid: 4343,
+        start_time: 99_002,
+    };
+    let base_bounds = [0, 0, 1280, 800];
+    let base_stamp = make_review_stamp(0x1001, 0x1001, browser, base_bounds);
+
+    let mutated = Rc::new(Cell::new(true));
+    let stamp = Rc::new(RefCell::new(Some(base_stamp.clone())));
+    let outcome = Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "植物大战僵尸".into(),
+        ..Default::default()
+    })));
+    let owner = Rc::new(RefCell::new(Some(browser)));
+    let frontmost = Rc::new(RefCell::new(Some(browser)));
+    let bundle = Rc::new(RefCell::new(Some("chrome.exe".into())));
+
+    let (tx, _peer) = mem_pair();
+    let (mut b, _h) = fakes::backends();
+    b.capture = Box::new(CanvasCap {
+        seq: 0,
+        mutated: Rc::clone(&mutated),
+        stamp: Rc::clone(&stamp),
+    });
+    b.ax = Box::new(DynamicAx {
+        outcome: Rc::clone(&outcome),
+    });
+    b.probe = Box::new(DynamicProbe {
+        owner: Rc::clone(&owner),
+        frontmost: Rc::clone(&frontmost),
+        bundle: Rc::clone(&bundle),
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.platform = Some("windows".into());
+    cfg.mode = Mode::Drive;
+    let mut c = Client::new(cfg, tx, b);
+    for _ in 0..4 {
+        assert!(c.capture_once().unwrap());
+    }
+
+    let run_cmd = |c: &mut Client<_>, id: &str, line: &str, seq: u32, sensitive: bool| {
+        let cmd = serde_json::from_value::<crate::protocol::WireCommand>(json!({
+            "cmd_id": id,
+            "line": line,
+            "mode": "drive",
+            "seq": seq,
+            "frame_seq": seq,
+            "epoch": 0,
+            "sensitive_intent": sensitive
+        }))
+        .unwrap();
+        c.execute(&cmd)
+    };
+
+    // 1) All 6 Windows web/canvas roles (`Document`, `Pane`, `Group`, `Image`, `Custom`, `Control`):
+    //    First click vetoes (R-G3-11), same seq replay vetoes, strictly newer seq <= 24px passes
+    //    and consumes the 1-shot memo (3rd click vetoes again).
+    for role in ["Document", "Pane", "Group", "Image", "Custom", "Control"] {
+        *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+            role: role.into(),
+            title: if role == "Document" {
+                "植物大战僵尸".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        });
+        let first = run_cmd(&mut c, &format!("wc_{role}_1"), "click 400 300", 1, false);
+        assert!(!first.ok && first.error.as_deref() == Some("stale_target"));
+
+        let same_seq = run_cmd(&mut c, &format!("wc_{role}_same"), "click 400 300", 1, false);
+        assert!(!same_seq.ok && same_seq.error.as_deref() == Some("stale_target"));
+
+        let second = run_cmd(&mut c, &format!("wc_{role}_2"), "click 412 300", 2, false);
+        assert!(
+            second.ok,
+            "expected re-observed click on animated {role} canvas to pass, got {second:?}"
+        );
+
+        let third = run_cmd(&mut c, &format!("wc_{role}_3"), "click 412 300", 3, false);
+        assert!(!third.ok && third.error.as_deref() == Some("stale_target"));
+    }
+
+    // 2) `double` works; `right_click` and `drag` ALWAYS stay fail-closed.
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "植物大战僵尸".into(),
+        ..Default::default()
+    });
+    let dbl1 = run_cmd(&mut c, "wc_dbl_1", "double 400 300", 1, false);
+    assert!(!dbl1.ok && dbl1.error.as_deref() == Some("stale_target"));
+    let dbl2 = run_cmd(&mut c, "wc_dbl_2", "double 400 300", 2, false);
+    assert!(dbl2.ok);
+
+    let rc1 = run_cmd(&mut c, "wc_rc_1", "click 400 300 right", 1, false);
+    let rc2 = run_cmd(&mut c, "wc_rc_2", "click 400 300 right", 2, false);
+    assert!(!rc1.ok && rc1.error.as_deref() == Some("stale_target"));
+    assert!(!rc2.ok && rc2.error.as_deref() == Some("stale_target"));
+
+    let dr1 = run_cmd(&mut c, "wc_dr_1", "drag 400 300 450 300", 1, false);
+    let dr2 = run_cmd(&mut c, "wc_dr_2", "drag 400 300 450 300", 2, false);
+    assert!(!dr1.ok && dr1.error.as_deref() == Some("stale_target"));
+    assert!(!dr2.ok && dr2.error.as_deref() == Some("stale_target"));
+
+    // 3) Guard 2 & 3: sensitive_intent, risk keyword, non-empty dialog, and AX timeout stay vetoed.
+    let _ = run_cmd(&mut c, "wc_sens_1", "click 400 300", 1, false);
+    let sens2 = run_cmd(&mut c, "wc_sens_2", "click 400 300", 2, true);
+    assert!(!sens2.ok && sens2.error.as_deref() == Some("stale_target"));
+
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "确认支付".into(),
+        ..Default::default()
+    });
+    let _ = run_cmd(&mut c, "wc_risk_1", "click 400 300", 1, false);
+    let risk2 = run_cmd(&mut c, "wc_risk_2", "click 400 300", 2, false);
+    assert!(!risk2.ok && risk2.error.as_deref() == Some("stale_target"));
+
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Control".into(),
+        dialog: "提示框".into(),
+        ..Default::default()
+    });
+    let _ = run_cmd(&mut c, "wc_dlg_1", "click 400 300", 1, false);
+    let dlg2 = run_cmd(&mut c, "wc_dlg_2", "click 400 300", 2, false);
+    assert!(!dlg2.ok && dlg2.error.as_deref() == Some("stale_target"));
+
+    *outcome.borrow_mut() = AxReadOutcome::TimedOut;
+    let _ = run_cmd(&mut c, "wc_to_1", "click 400 300", 1, false);
+    let to2 = run_cmd(&mut c, "wc_to_2", "click 400 300", 2, false);
+    assert!(!to2.ok && to2.error.as_deref() == Some("stale_target"));
+
+    // 4) Guard 4: HWND popup, geometry change, title change, process change, and surface_epoch bump veto!
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "植物大战僵尸".into(),
+        ..Default::default()
+    });
+    let _ = run_cmd(&mut c, "wc_hwnd_1", "click 400 300", 1, false);
+    *stamp.borrow_mut() = Some(make_review_stamp(0x1001, 0x2002, browser, base_bounds));
+    let hwnd2 = run_cmd(&mut c, "wc_hwnd_2", "click 400 300", 2, false);
+    assert!(!hwnd2.ok && hwnd2.error.as_deref() == Some("stale_target"));
+
+    *stamp.borrow_mut() = Some(base_stamp.clone());
+    let _ = run_cmd(&mut c, "wc_geo_1", "click 400 300", 1, false);
+    *stamp.borrow_mut() = Some(make_review_stamp(0x1001, 0x1001, browser, [100, 100, 600, 500]));
+    let geo2 = run_cmd(&mut c, "wc_geo_2", "click 400 300", 2, false);
+    assert!(!geo2.ok && geo2.error.as_deref() == Some("stale_target"));
+
+    *stamp.borrow_mut() = Some(base_stamp.clone());
+    let _ = run_cmd(&mut c, "wc_title_1", "click 400 300", 1, false);
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "新标签页".into(),
+        ..Default::default()
+    });
+    let title2 = run_cmd(&mut c, "wc_title_2", "click 400 300", 2, false);
+    assert!(!title2.ok && title2.error.as_deref() == Some("stale_target"));
+
+    // Process change vetoes.
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "植物大战僵尸".into(),
+        ..Default::default()
+    });
+    let _ = run_cmd(&mut c, "wc_proc_1", "click 400 300", 1, false);
+    *owner.borrow_mut() = Some(other_proc);
+    *frontmost.borrow_mut() = Some(other_proc);
+    *stamp.borrow_mut() = Some(make_review_stamp(0x1001, 0x1001, other_proc, base_bounds));
+    let proc2 = run_cmd(&mut c, "wc_proc_2", "click 400 300", 2, false);
+    assert!(!proc2.ok && proc2.error.as_deref() == Some("stale_target"));
+
+    // Distance > 24px vetoes.
+    *owner.borrow_mut() = Some(browser);
+    *frontmost.borrow_mut() = Some(browser);
+    *stamp.borrow_mut() = Some(base_stamp.clone());
+    let _ = run_cmd(&mut c, "wc_dist_1", "click 400 300", 1, false);
+    let dist2 = run_cmd(&mut c, "wc_dist_2", "click 430 300", 2, false);
+    assert!(!dist2.ok && dist2.error.as_deref() == Some("stale_target"));
+
+    // surface_epoch change vetoes.
+    let _ = run_cmd(&mut c, "wc_ep_1", "click 400 300", 1, false);
+    c.bump_surface_epoch_for_test();
+    let ep2 = run_cmd(&mut c, "wc_ep_2", "click 400 300", 2, false);
+    assert!(!ep2.ok && ep2.error.as_deref() == Some("stale_target"));
 }
 
 #[derive(Clone)]

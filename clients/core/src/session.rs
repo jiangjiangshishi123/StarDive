@@ -514,18 +514,38 @@ fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool 
             .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
-/// Symmetric Gate 3 continuous-animation re-observation window (`5 s`, `24 px`,
+/// Symmetric Gate 3 continuous-animation re-observation window (`6 s`, `24 px`,
 /// strictly newer `frame_seq`, identical non-risky non-generic native AX/UIA control
-/// and owning process; matches macOS `ClientSession.Gate3AnimatedTargetMemo`).
-const ANIMATED_GATE3_TTL: Duration = Duration::from_secs(5);
+/// or verified harmless browser/canvas surface with unchanged process & top-level
+/// window identity/title/geometry; matches macOS `ClientSession.Gate3AnimatedTargetMemo`).
+const ANIMATED_GATE3_TTL: Duration = Duration::from_secs(6);
 const ANIMATED_GATE3_MAX_DISTANCE_PX: f64 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate3AnimatedKind {
+    NamedControl,
+    WebCanvasSurface,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Gate3WindowStamp {
+    front_hwnd: u64,
+    hit_hwnd: u64,
+    owner: TargetBinding,
+    bundle: Option<String>,
+    title: String,
+    bounds: [i32; 4],
+}
 
 #[derive(Debug, Clone)]
 struct Gate3AnimatedTargetMemo {
+    kind: Gate3AnimatedKind,
     point: (f64, f64),
     frame_seq: u32,
+    surface_epoch: u64,
     recipient_supported: bool,
     recipient: Option<TargetBinding>,
+    window_stamp: Option<Gate3WindowStamp>,
     snapshot: ax_guard::AxTargetSnapshot,
     recorded_at: Instant,
 }
@@ -547,6 +567,66 @@ fn is_eligible_animated_gate3_target(snap: &ax_guard::AxTargetSnapshot) -> bool 
         return false;
     }
     true
+}
+
+fn is_web_canvas_gate3_role(role: &str) -> bool {
+    matches!(role, "Document" | "Pane" | "Group" | "Image" | "Custom" | "Control")
+}
+
+fn animated_gate3_kind(snap: &ax_guard::AxTargetSnapshot) -> Option<Gate3AnimatedKind> {
+    if ax_guard::match_risk_keyword(snap, false).is_some() {
+        return None;
+    }
+    if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+        return None;
+    }
+    if is_eligible_animated_gate3_target(snap) {
+        return Some(Gate3AnimatedKind::NamedControl);
+    }
+    if is_web_canvas_gate3_role(snap.role.as_str()) && snap.dialog.trim().is_empty() {
+        return Some(Gate3AnimatedKind::WebCanvasSurface);
+    }
+    None
+}
+
+/// Extract `(front_hwnd, hit_hwnd, front_window_bounds)` from the fixed binary prefix
+/// emitted by Windows `review::focus` (`review_stamp`), ignoring the animating element
+/// bounds and trailing 64x64 pixel patch. Verifies `front_pid`, `hit_pid`, and process
+/// `start_time` all match `expected`.
+fn parse_gate3_window_header(raw: &[u8], expected: TargetBinding) -> Option<(u64, u64, [i32; 4])> {
+    let w = std::mem::size_of::<usize>();
+    let header_len = 5 * w + 8 + 16;
+    if raw.len() < header_len {
+        return None;
+    }
+    let read_usize = |slot: usize| -> Option<usize> {
+        let start = slot * w;
+        let bytes: [u8; std::mem::size_of::<usize>()] = raw.get(start..start + w)?.try_into().ok()?;
+        Some(usize::from_le_bytes(bytes))
+    };
+    let front_hwnd = read_usize(0)? as u64;
+    let hit_hwnd = read_usize(2)? as u64;
+    let front_pid = read_usize(3)? as u32;
+    let hit_pid = read_usize(4)? as u32;
+    let start_off = 5 * w;
+    let start_time = u64::from_le_bytes(raw.get(start_off..start_off + 8)?.try_into().ok()?);
+    let rect_off = start_off + 8;
+    let read_i32 = |i: usize| -> Option<i32> {
+        let off = rect_off + i * 4;
+        Some(i32::from_le_bytes(raw.get(off..off + 4)?.try_into().ok()?))
+    };
+    let bounds = [read_i32(0)?, read_i32(1)?, read_i32(2)?, read_i32(3)?];
+    if front_hwnd == 0
+        || hit_hwnd == 0
+        || front_pid != expected.pid
+        || hit_pid != expected.pid
+        || start_time != expected.start_time
+        || bounds[2] <= bounds[0]
+        || bounds[3] <= bounds[1]
+    {
+        return None;
+    }
+    Some((front_hwnd, hit_hwnd, bounds))
 }
 
 pub struct Client<T: Transport> {
@@ -653,8 +733,12 @@ pub struct Client<T: Transport> {
     /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
     last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
     /// Last simple click vetoed by Gate 3 pixel mutation on an identified non-risky control
-    /// so a strictly newer re-observed click on continuous animation does not deadlock `replan_loop`.
+    /// or verified harmless web/canvas surface so a strictly newer re-observed click on
+    /// continuous animation does not deadlock `replan_loop`.
     gate3_animated_memo: Option<Gate3AnimatedTargetMemo>,
+    /// Monotonic surface epoch bumped whenever display geometry, capture scope, or
+    /// sleep/lock state resets (matches macOS `ClientSession.surfaceEpoch`).
+    surface_epoch: u64,
     /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
     /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
     display_asleep: bool,
@@ -729,6 +813,7 @@ impl<T: Transport> Client<T> {
             question_focus: None,
             last_high_risk_dialog: None,
             gate3_animated_memo: None,
+            surface_epoch: 0,
             display_asleep: false,
             screen_locked: false,
             session_inactive: false,
@@ -1520,9 +1605,7 @@ impl<T: Transport> Client<T> {
 
     /// Display sleep or lock halts active work with `reason = "sleep"` so the brain never auto-resumes.
     pub fn on_display_sleep(&mut self) -> Result<(), String> {
-        let has_active = !self.queue.is_empty()
-            || self.active_task_id.is_some()
-            || self.dialogue_confirm.is_some();
+        let has_active = !self.queue.is_empty() || self.active_task_id.is_some() || self.dialogue_confirm.is_some();
         if !has_active || self.stopped() {
             return Ok(());
         }
@@ -1547,6 +1630,7 @@ impl<T: Transport> Client<T> {
 
     fn clear_observations(&mut self) {
         self.clear_transient_observations();
+        self.surface_epoch = self.surface_epoch.wrapping_add(1);
         self.frames.clear();
         self.frame_times.clear();
         self.last_capture_plan = None;
@@ -1860,6 +1944,14 @@ impl<T: Transport> Client<T> {
         };
         self.send_frame_meta(&meta)?;
         self.b.capture.commit_sent_frame();
+        if self
+            .last_capture_plan
+            .as_ref()
+            .is_some_and(|(prev_d, prev_p)| *prev_d != display || prev_p.region != plan.region)
+        {
+            self.surface_epoch = self.surface_epoch.wrapping_add(1);
+            self.gate3_animated_memo = None;
+        }
         self.last_capture_plan = Some((display, plan.clone()));
         self.last_frame_captured_at = match reported {
             FrameCaptureTime::Known(at) if at <= post_grab => Some(at.min(grab_started)),
@@ -2757,6 +2849,38 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    fn resolve_gate3_window_stamp(
+        &mut self,
+        pt: (f64, f64),
+        recipient: TargetBinding,
+        snap: &ax_guard::AxTargetSnapshot,
+    ) -> Option<Gate3WindowStamp> {
+        if let Some(front) = self.b.probe.frontmost()
+            && front != Some(recipient)
+        {
+            return None;
+        }
+        let raw = self.b.capture.review_stamp(
+            self.cfg.scope.display(),
+            Some((pt.0.round() as i32, pt.1.round() as i32)),
+        )?;
+        let (front_hwnd, hit_hwnd, bounds) = parse_gate3_window_header(&raw, recipient)?;
+        let bundle = self.b.probe.frontmost_bundle(recipient);
+        Some(Gate3WindowStamp {
+            front_hwnd,
+            hit_hwnd,
+            owner: recipient,
+            bundle,
+            title: snap.title.clone(),
+            bounds,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_surface_epoch_for_test(&mut self) {
+        self.surface_epoch = self.surface_epoch.wrapping_add(1);
+    }
+
     fn resolve_review_recipient(&self, point: Option<(f64, f64)>) -> (bool, Option<TargetBinding>) {
         if let Some((x, y)) = point {
             match self.b.probe.process_at(x.round() as i32, y.round() as i32) {
@@ -3050,10 +3174,7 @@ impl<T: Transport> Client<T> {
                     .trim()
                     .to_ascii_lowercase()
                     .starts_with("microsoft.windowsterminal")
-                    || bundle
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("microsoft.powershell")
+                    || bundle.trim().to_ascii_lowercase().starts_with("microsoft.powershell")
                     || bundle
                         .trim()
                         .to_ascii_lowercase()
@@ -3191,7 +3312,13 @@ impl<T: Transport> Client<T> {
                 _ => {}
             }
             if let Some(seq) = seq_opt {
-                let is_simple_click = matches!(&line, Line::Click { .. } | Line::Double { .. });
+                let is_simple_click = matches!(
+                    &line,
+                    Line::Click {
+                        button: lines::Button::Left,
+                        ..
+                    } | Line::Double { .. }
+                );
                 let mut mutated = false;
                 for (fx, fy) in roi_points {
                     if self.b.capture.check_roi_mutated(
@@ -3228,30 +3355,63 @@ impl<T: Transport> Client<T> {
                                 self.b
                                     .ax
                                     .review_point_with_budget(pt.0, pt.1, None, ax_guard::QUERY_BUDGET_MS)
-                            && is_eligible_animated_gate3_target(&snap)
+                            && let Some(kind) = animated_gate3_kind(&snap)
                         {
-                            let matches_memo = self.gate3_animated_memo.as_ref().is_some_and(|memo| {
-                                seq > memo.frame_seq
-                                    && memo.recorded_at.elapsed() <= ANIMATED_GATE3_TTL
-                                    && points_within_px(Some(pt), Some(memo.point), ANIMATED_GATE3_MAX_DISTANCE_PX)
-                                    && memo.snapshot == snap
-                                    && (!memo.recipient_supported
-                                        || (rec_supported
-                                            && cur_recipient.is_some()
-                                            && cur_recipient == memo.recipient))
-                            });
-                            if matches_memo {
-                                self.gate3_animated_memo = None;
-                                animated_reobserved_ok = true;
-                            } else {
-                                self.gate3_animated_memo = Some(Gate3AnimatedTargetMemo {
-                                    point: pt,
-                                    frame_seq: seq,
-                                    recipient_supported: rec_supported,
-                                    recipient: cur_recipient,
-                                    snapshot: snap,
-                                    recorded_at: Instant::now(),
+                            let candidate_window_stamp = match kind {
+                                Gate3AnimatedKind::NamedControl => Some(None),
+                                Gate3AnimatedKind::WebCanvasSurface => {
+                                    if rec_supported
+                                        && let Some(binding) = cur_recipient
+                                        && let Some(win_stamp) = self.resolve_gate3_window_stamp(pt, binding, &snap)
+                                    {
+                                        Some(Some(win_stamp))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(window_stamp) = candidate_window_stamp {
+                                let matches_memo = self.gate3_animated_memo.as_ref().is_some_and(|memo| {
+                                    memo.kind == kind
+                                        && memo.surface_epoch == self.surface_epoch
+                                        && seq > memo.frame_seq
+                                        && memo.recorded_at.elapsed() <= ANIMATED_GATE3_TTL
+                                        && points_within_px(Some(pt), Some(memo.point), ANIMATED_GATE3_MAX_DISTANCE_PX)
+                                        && memo.snapshot == snap
+                                        && match kind {
+                                            Gate3AnimatedKind::NamedControl => {
+                                                !memo.recipient_supported
+                                                    || (rec_supported
+                                                        && cur_recipient.is_some()
+                                                        && cur_recipient == memo.recipient)
+                                            }
+                                            Gate3AnimatedKind::WebCanvasSurface => {
+                                                rec_supported
+                                                    && cur_recipient.is_some()
+                                                    && cur_recipient == memo.recipient
+                                                    && memo.window_stamp.is_some()
+                                                    && memo.window_stamp == window_stamp
+                                            }
+                                        }
                                 });
+                                if matches_memo {
+                                    self.gate3_animated_memo = None;
+                                    animated_reobserved_ok = true;
+                                } else {
+                                    self.gate3_animated_memo = Some(Gate3AnimatedTargetMemo {
+                                        kind,
+                                        point: pt,
+                                        frame_seq: seq,
+                                        surface_epoch: self.surface_epoch,
+                                        recipient_supported: rec_supported,
+                                        recipient: cur_recipient,
+                                        window_stamp,
+                                        snapshot: snap,
+                                        recorded_at: Instant::now(),
+                                    });
+                                }
+                            } else {
+                                self.gate3_animated_memo = None;
                             }
                         } else {
                             self.gate3_animated_memo = None;
@@ -3576,10 +3736,7 @@ impl<T: Transport> Client<T> {
         if matches!(&line, Line::TimedKeys { .. })
             && let Some(obj) = receipt.as_object_mut()
         {
-            let completed_instant = captured_post
-                .as_ref()
-                .and_then(|cp| cp.at)
-                .unwrap_or_else(Instant::now);
+            let completed_instant = captured_post.as_ref().and_then(|cp| cp.at).unwrap_or_else(Instant::now);
             let completed_s = completed_instant.saturating_duration_since(self.started).as_secs_f64();
             obj.insert("completed_at".into(), Value::String(format!("{completed_s:.6}")));
         }
@@ -3673,6 +3830,7 @@ impl<T: Transport> Client<T> {
     pub fn stop_capture(&mut self) {
         self.dialogue_confirm = None;
         self.gate3_animated_memo = None;
+        self.surface_epoch = self.surface_epoch.wrapping_add(1);
         self.last_frame_captured_at = None;
         self.frames_held = None;
         self.frames_held_pending_since = None;

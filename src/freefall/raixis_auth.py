@@ -55,6 +55,7 @@ import httpx
 from freefall import __version__
 from freefall.config import (
     RAIXIS_API,
+    RAIXIS_QWEN4_35B_A3B,
     RAIXIS_SEED,
     RAIXIS_STARDIVE,
     RAIXIS_TEST,
@@ -2099,6 +2100,14 @@ def is_raixis_grounder(spec: object) -> bool:
     return is_raixis_provider(spec) or vendor == "raixis-jev"
 
 
+def is_raixis_advisor_provider(spec: object) -> bool:
+    if not isinstance(spec, str):
+        return False
+    if not spec.strip():
+        return True
+    return is_raixis_provider(spec)
+
+
 def _is_raixis_allow_entry(kind: str, entry: object) -> bool:
     if not isinstance(entry, str) or not entry.strip():
         return False
@@ -2133,6 +2142,7 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
         cfg.decider = "local"
         cfg.stt = "off"
         cfg.live_provider = ""
+        cfg.advisor_provider = ""
         cfg.grounder = ""
         cfg.allowed_providers = []
         cfg.allowed_deciders = []
@@ -2152,6 +2162,18 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
         )
     if not is_raixis_live_provider(cfg.live_provider):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 live_provider={cfg.live_provider!r}；请使用 {RAIXIS_SEED}）")
+    advisor = getattr(cfg, "advisor_provider", "")
+    if isinstance(advisor, str) and advisor.strip():
+        if split_spec(advisor)[0] == "raixis" and not split_spec(advisor)[1]:
+            raise ConfigError(f"advisor_provider {advisor!r} needs a model (e.g. {RAIXIS_QWEN4_35B_A3B})")
+        if not is_raixis_provider(advisor):
+            raise ConfigError(
+                f"{RAIXIS_ONLY_ERROR}（不支持 advisor_provider={advisor!r}；请使用 {RAIXIS_QWEN4_35B_A3B} 或 {RAIXIS_SEED}）"
+            )
+    elif advisor is not None and not isinstance(advisor, str):
+        raise ConfigError(
+            f"{RAIXIS_ONLY_ERROR}（不支持 advisor_provider={advisor!r}；请使用 {RAIXIS_QWEN4_35B_A3B} 或 {RAIXIS_SEED}）"
+        )
     if not is_raixis_grounder(cfg.grounder):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 grounder={cfg.grounder!r}；请使用 {RAIXIS_SEED}）")
     bad_providers = [p for p in cfg.allowed_providers if not _is_raixis_allow_entry("provider", p)]
@@ -2161,3 +2183,8 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
     if bad_deciders:
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 allowed_deciders={bad_deciders!r}）")
     return cfg
+
+
+def validate_official_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
+    """Alias for `enforce_raixis_config` validating official Raixis-only configuration."""
+    return enforce_raixis_config(cfg, allow_self_test_demo=allow_self_test_demo)

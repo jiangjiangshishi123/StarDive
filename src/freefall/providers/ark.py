@@ -9,11 +9,25 @@ from typing import Any
 
 import httpx
 
-from ..commands import NORM1000
-from ..config import Config
-from ._http import PLANNER_TIMEOUT, sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .openai_responses import inputs
+from freefall.commands import NORM1000
+from freefall.config import Config
+from freefall.providers._http import PLANNER_TIMEOUT, sse_json
+from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from freefall.providers.openai_responses import inputs
+
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("none", "xlow", "minimal", "low", "medium", "high")
+_ARK_DIRECT_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+_ARK_FOLD_TO_MINIMAL = frozenset({"none", "xlow"})
+
+
+def normalize_ark_reasoning_effort(reasoning_effort: str | None) -> str:
+    """Normalize reasoning effort for Ark/Doubao endpoints, folding `none`/`xlow` to `minimal`."""
+    raw = (reasoning_effort or "").strip().lower()
+    if raw in _ARK_DIRECT_EFFORTS:
+        return raw
+    if raw in _ARK_FOLD_TO_MINIMAL:
+        return "minimal"
+    return "minimal"
 
 
 class _TextPart:
@@ -122,9 +136,19 @@ class ArkProvider:
         return self.responses(inputs(messages, images), max_tokens, reasoning_effort=reasoning_effort)
 
     def stream_json(
-        self, messages: list[Message], *, images: Sequence[Frame] = (), max_tokens: int = 800
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        max_tokens: int = 800,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
-        return self.responses(inputs(messages, images), max_tokens, json_object=True)
+        return self.responses(
+            inputs(messages, images),
+            max_tokens,
+            json_object=True,
+            reasoning_effort=reasoning_effort,
+        )
 
     async def _stream_responses_once(
         self,
@@ -309,7 +333,7 @@ class ArkProvider:
         # Only the planner streams early. A missing delta can leave a valid
         # last command, so check any final text before the brain flushes it.
         buffered: list[str] | None = [] if transcript or json_object else None
-        effort = reasoning_effort if reasoning_effort in ("minimal", "low", "medium", "high") else "minimal"
+        effort = normalize_ark_reasoning_effort(reasoning_effort)
         payload: dict[str, Any] = {
             "model": self.model,
             "input": items,

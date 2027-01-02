@@ -815,6 +815,7 @@ struct AxGuardSnapshotFixture {
     identifier: Option<String>,
     dialog: Option<String>,
     default_button: Option<String>,
+    card_context: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1043,6 +1044,7 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
                 identifier: s.identifier.clone().unwrap_or_default(),
                 dialog: s.dialog.clone().unwrap_or_default(),
                 default_button: s.default_button.clone().unwrap_or_default(),
+                card_context: s.card_context.clone().unwrap_or_default(),
             };
             let matched = ax_guard::match_risk_keyword(&snap, c.for_return_submit.unwrap_or(false));
             let actual = matched.is_some();

@@ -22,11 +22,11 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from freefall import raixis_auth
 from freefall.audio.utterance import clean_transcript
-from freefall.config import split_spec
+from freefall.config import Config, split_spec
 from freefall.providers import ProviderError, get_provider
 from freefall.providers.base import Message
 from freefall.stardive.completion_evidence import COMPLETION_EVIDENCE
@@ -43,8 +43,23 @@ from freefall.types import Frame
 _log = logging.getLogger(__name__)
 
 DEFAULT_SLOW_BRAIN_EFFORT = "low"
-_VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+_VALID_EFFORTS = frozenset({"none", "xlow", "minimal", "low", "medium", "high"})
 DEFAULT_SLOW_BRAIN_MAX_TOKENS = 2400
+
+_LOW_EFFORT_STRATEGY_RE = re.compile(
+    r"(?:扫雷|斗地主|麻将|五子棋|象棋|"
+    r"禁止按提示|不要按提示|别按提示|不要点提示|别点提示|"
+    r"\b(?:minesweeper|mahjong|gomoku|chess)\b)",
+    re.I,
+)
+_XLOW_EFFORT_COUNT_RE = re.compile(
+    r"(?:连续.{0,12}\d+|(?:点击|点|按)\s*\d+\s*次)",
+    re.I,
+)
+_XLOW_EFFORT_FILTER_RE = re.compile(
+    r"(?:上午出发|筛选|勾选|对比|比较|并且|并标出)",
+    re.I,
+)
 SLOW_BRAIN_TIMEOUT_S = 60.0
 _STREAM_EMIT_INTERVAL_S = 0.08
 _STREAM_EMIT_MIN_CHARS = 12
@@ -288,6 +303,28 @@ def needs_hires_screen_for_qa(text: str | None) -> bool:
     return bool(cleaned and _SCREEN_OR_SUMMARY_REF_RE.search(cleaned))
 
 
+def _build_multimodal_provider(spec: str, cfg: Any) -> Any | None:
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+    normalized = spec.strip()
+    vendor, _ = split_spec(normalized)
+    if vendor in ("", "fake", "demo", "stub"):
+        return None
+    if raixis_auth.is_official_build() and not raixis_auth.is_raixis_provider(normalized):
+        return None
+    effective_cfg = cfg if cfg is not None else Config()
+    try:
+        provider = get_provider(normalized, effective_cfg)
+    except Exception as exc:
+        _log.debug("slow_brain_provider_init_skipped spec=%s err=%s", normalized, type(exc).__name__)
+        return None
+    if getattr(provider, "key_missing", False):
+        return None
+    if not callable(getattr(provider, "stream", None)):
+        return None
+    return provider
+
+
 def resolve_slow_brain_provider(session: Any, *, explicit_provider: Any | None = None) -> Any | None:
     """Resolve an eligible stronger multimodal provider for narrow long-form turns.
 
@@ -300,23 +337,67 @@ def resolve_slow_brain_provider(session: Any, *, explicit_provider: Any | None =
         return explicit_provider
     cfg = getattr(session, "cfg", None)
     spec = getattr(cfg, "provider", "") if cfg is not None else ""
-    if not isinstance(spec, str) or not spec.strip():
-        return None
-    vendor, _ = split_spec(spec)
-    if vendor in ("", "fake", "demo", "stub"):
-        return None
-    if raixis_auth.is_official_build() and not raixis_auth.is_raixis_provider(spec):
-        return None
-    try:
-        provider = get_provider(spec, cfg)
-    except Exception as exc:
-        _log.debug("slow_brain_provider_init_skipped spec=%s err=%s", spec, type(exc).__name__)
-        return None
-    if getattr(provider, "key_missing", False):
-        return None
-    if not callable(getattr(provider, "stream", None)):
-        return None
-    return provider
+    return _build_multimodal_provider(spec, cfg)
+
+
+def resolve_visual_advisor_provider(session: Any, *, explicit_provider: Any | None = None) -> Any | None:
+    """Resolve the visual advisor provider (e.g. `raixis:qwen4-35b-a3b`), falling back to slow-brain.
+
+    Priority:
+    1. `explicit_provider` if injected directly;
+    2. `STARDIVE_ADVISOR_MODEL` environment variable;
+    3. `session.cfg.advisor_provider`;
+    4. Transparent fallback to `resolve_slow_brain_provider(session)`.
+    """
+    if explicit_provider is not None:
+        return explicit_provider
+    cfg = getattr(session, "cfg", None)
+    env_spec = (os.environ.get("STARDIVE_ADVISOR_MODEL") or "").strip()
+    raw_cfg_spec = getattr(cfg, "advisor_provider", "") if cfg is not None else ""
+    cfg_spec = raw_cfg_spec.strip() if isinstance(raw_cfg_spec, str) else ""
+
+    tried: set[str] = set()
+    for spec in (env_spec, cfg_spec):
+        if not spec or spec in tried:
+            continue
+        tried.add(spec)
+        provider = _build_multimodal_provider(spec, cfg)
+        if provider is not None:
+            return provider
+    return resolve_slow_brain_provider(session)
+
+
+def select_reasoning_effort(
+    goal_text: str,
+    *,
+    stall_streak: int = 0,
+    watchdog_triggered: bool = False,
+    no_change_streak: int = 0,
+    has_negative_constraint: bool = False,
+    is_model_inspect: bool = False,
+) -> Literal["none", "xlow", "low"]:
+    """Deterministic dynamic reasoning-effort classifier (`none` | `xlow` | `low`).
+
+    - `low`: strategy/board games, no-hint constraints, watchdog intervention, or repeated stall/no-change.
+    - `xlow`: explicit multi-step counting, multi-condition filter/checkbox/comparison, active negative
+      constraint, or model-initiated inspect.
+    - `none`: ordinary desktop single-step actions (zero thinking overhead).
+    """
+    text = str(goal_text or "").strip()
+    if (
+        bool(watchdog_triggered)
+        or int(no_change_streak or 0) >= 2
+        or int(stall_streak or 0) >= 2
+        or (text and bool(_LOW_EFFORT_STRATEGY_RE.search(text)))
+    ):
+        return "low"
+    if (
+        bool(has_negative_constraint)
+        or bool(is_model_inspect)
+        or (text and bool(_XLOW_EFFORT_COUNT_RE.search(text) or _XLOW_EFFORT_FILTER_RE.search(text)))
+    ):
+        return "xlow"
+    return "none"
 
 
 def build_slow_brain_messages(

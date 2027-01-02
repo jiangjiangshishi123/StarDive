@@ -32,14 +32,41 @@ ARK_SEED = "ark:coze-2-2-turbo-261215"
 RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
 RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
+RAIXIS_QWEN4_35B_A3B = "raixis:qwen4-35b-a3b"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
 RAIXIS_STARDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
+_RAIXIS_GUI_MODEL_PREFIXES = (
+    "qwen4-",
+    "qwen4_",
+    "agent-venus",
+    "agent_venus",
+    "youtu-vl-gui",
+    "youtu_vl_gui",
+)
+
 
 def _default_data_dir() -> str:
     return str(Path.home() / ".stardive")
+
+
+def is_raixis_gui_model(spec: str) -> bool:
+    """True for Raixis-hosted GUI vision/advisor models (Qwen4-35B-A3B, Agent-Venus, Youtu-VL-GUI)."""
+    if not isinstance(spec, str) or not spec.strip():
+        return False
+    vendor, model = split_spec(spec)
+    if vendor != "raixis" or not model:
+        return False
+    low = model.strip().lower()
+    return (
+        spec.strip().lower() == RAIXIS_QWEN4_35B_A3B
+        or low.startswith(_RAIXIS_GUI_MODEL_PREFIXES)
+        or "qwen4-35b-a3b" in low
+        or "agent-venus" in low
+        or "youtu-vl-gui" in low
+    )
 
 
 def is_ark_live_spec(spec: str) -> bool:
@@ -146,8 +173,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "stt",
         "stt_early",
         # Live can send voice clips or continuous audio and screen frames
-        # to live_provider, and screen crops to the grounder.
+        # to live_provider, and screen crops to the grounder/advisor_provider.
         "live_provider",
+        "advisor_provider",
         "bailian_workspace",
         "bailian_platform",
         "grounder",
@@ -344,6 +372,7 @@ class Config:
 
     # live mode (README: Live mode)
     live_provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")
+    advisor_provider: str = ""
     grounder: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
     # Progress-driven autonomy guardrails for fast-brain live runs.
@@ -738,6 +767,12 @@ def load_config(
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
             named.add(name)
+    advisor_env = (os.environ.get("STARDIVE_ADVISOR_MODEL") or "").strip()
+    if advisor_env:
+        cfg.advisor_provider = advisor_env
+        named.add("advisor_provider")
+    if isinstance(cfg.advisor_provider, str):
+        cfg.advisor_provider = cfg.advisor_provider.strip()
     if overrides:
         named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     if app_provider and not (overrides or {}).get("provider"):

@@ -1028,3 +1028,609 @@ def test_prompt_slimmed_by_default_and_mounts_specialized_rules_on_demand(tmp_pa
     s.state = {"frontmost_app": "Notes"}
     prompt_notes = agent._effective_base_prompt(user_hint="检查当前画面")
     assert prompt_mail == prompt_notes
+
+
+def test_0996_think_primitive_board_l2_protection_and_visual_strategy_advisor(monkeypatch, tmp_path):
+    """0.99.6 Block 4 E2E:
+    1. `think` is silently consumed (`think_in_session`), never sent to OS, never emitted to user,
+       and does not trigger `plain_reply` early stop; pairs seamlessly with `combo ... end`.
+    2. Board/card panel goals ('帮我玩斗地主出牌') exit to full-screen `frame.inspect` on `click_loop`
+       instead of drilling into L2 and cropping off the hand/board.
+    3. On-demand Visual Strategy Advisor:
+       - 0 calls (0ms overhead) on ordinary tasks ('打开设置');
+       - triggers on logic/board game full-screen high-res observation AND on >= 2 no-visual-change rescue,
+         passing `images=(frame,)`, `max_tokens=256`, `reasoning_effort='low'` and injecting `[策略顾问建议]`;
+       - respects cooldown & per-turn cap and degrades silently on provider error/no-image provider."""
+    import json
+    from io import BytesIO
+    from PIL import Image
+    from freefall.live import qwen_direct as qd_mod
+    from freefall.server.session import HEADER
+
+    def _jpg(color: tuple[int, int, int], size: tuple[int, int] = (1024, 640)) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    class _AdvisorMockProvider:
+        supports_images = True
+
+        def __init__(self, reply: str = "1) 局面：左上安全。\n2) 推荐：click 320 420\n3) 避开：提示按钮", *, fail: bool = False) -> None:
+            self.reply = reply
+            self.fail = fail
+            self.calls: list[dict] = []
+
+        async def stream(self, messages, *, images=(), max_tokens=800, reasoning_effort=None, **kwargs):
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "images": tuple(images),
+                    "max_tokens": max_tokens,
+                    "reasoning_effort": reasoning_effort,
+                }
+            )
+            if self.fail:
+                raise RuntimeError("offline_simulated")
+            yield self.reply
+
+    class _BoardAndAdvisorWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.frame_reqs: list[dict] = []
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            if mtype == "say":
+                self.replies.append(str((msg.get("data") or {}).get("text", "")))
+            elif mtype == "live.transcript" and (msg.get("data") or {}).get("final"):
+                self.replies.append(str((msg.get("data") or {}).get("text", "")))
+            elif mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.frame_reqs.append(req)
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                s.media(HEADER.pack(1, ts, nseq) + _jpg((60, 80, 100), (w, h)))
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                await s.receive(
+                    json.dumps({"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta})
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                            }
+                        )
+                    )
+
+    async def run():
+        # 1. Ordinary task -> 0 advisor calls; `think` silently consumed + `combo` executes cleanly
+        holder1: list[Session | None] = [None]
+        ws1 = _BoardAndAdvisorWS(holder1)
+        s1 = Session(Config(data_dir=str(tmp_path / "t1"), stt="none", provider="fake:scripted"), ws1)
+        holder1[0] = s1
+        s1.mode = "drive"
+        s1.modes.add("drive")
+        s1.capture_mode = "screen"
+        s1.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        advisor1 = _AdvisorMockProvider()
+        fast1 = _ScriptedFastAdapter(
+            [
+                ("think 内部秘密推理：先连点两个按钮\ncombo\nclick 300 400\nclick 400 400\nend\n", ""),
+                ("done 已点击完成\n", ""),
+            ]
+        )
+        ag1 = QwenDirectLiveAgent(
+            s1, adapter=fast1, slow_provider=advisor1, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s1.live = ag1
+        await ag1.start()
+        s1.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s1.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s1.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await ag1.run_text_once("打开设置并点击两个选项")
+        await ag1.close()
+        assert len(advisor1.calls) == 0  # 0ms overhead on ordinary tasks!
+        assert len(ws1.cmds) == 2
+        assert all("内部秘密推理" not in r for r in ws1.replies)
+        assert any("已点击完成" in r for r in ws1.replies)
+
+        # 2. Board/card game L2 drill protection + Visual Strategy Advisor on full-screen high-res inspect
+        holder2: list[Session | None] = [None]
+        ws2 = _BoardAndAdvisorWS(holder2)
+        s2 = Session(Config(data_dir=str(tmp_path / "t2"), stt="none", provider="fake:scripted"), ws2)
+        holder2[0] = s2
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.capture_mode = "screen"
+        s2.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s2.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        advisor2 = _AdvisorMockProvider()
+
+        from freefall.stardive.adapters.qwen_realtime import _WsTurn
+
+        class _RecordingBoardRealtimeAdapter(QwenRealtimeAdapter):
+            def __init__(self, replies: list[str]) -> None:
+                super().__init__(api_key="test")
+                self._ws = object()
+                self._replies = list(replies)
+                self.texts: list[str] = []
+
+            async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+                self.texts.append(user_text)
+                self._ws_turn_items.append(_WsTurn(item_ids=[f"item_{len(self._ws_turn_items)}"]))
+                reply = self._replies.pop(0) if self._replies else "done 结束\n"
+                for ln in reply.splitlines(keepends=True):
+                    yield ln
+
+        fast2 = _RecordingBoardRealtimeAdapter(
+            [
+                "click 450 500\n",  # step 0 (cruise) -> pre_click_roi (L1 crop)
+                "click 500 500\n",  # step 1 (L1 crop) -> no visual change -> MUST exit to fullscreen inspect, NOT L2!
+                "done 已按策略顾问出牌\n",  # step 2 (fullscreen inspect) -> triggers Visual Strategy Advisor!
+            ]
+        )
+        ag2 = QwenDirectLiveAgent(
+            s2, adapter=fast2, slow_provider=advisor2, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s2.live = ag2
+        await ag2.start()
+        s2.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag2.run_text_once("帮我玩斗地主出牌，禁止按提示")
+        await ag2.close()
+        # Req 0 was L1 pre_click_roi; Req 1 MUST be full-screen (region is None), never L2 drill!
+        assert len(ws2.frame_reqs) >= 2
+        assert ws2.frame_reqs[0].get("region") is not None
+        assert ws2.frame_reqs[1].get("region") is None
+        assert len(advisor2.calls) == 1
+        assert advisor2.calls[0]["max_tokens"] == 256
+        assert advisor2.calls[0]["reasoning_effort"] == "low"
+        assert len(advisor2.calls[0]["images"]) == 1
+        assert any("[策略顾问建议]" in t and "click 320 420" in t for t in fast2.texts)
+
+        # 3. Stuck rescue (>= 2 consecutive dispatched_no_visual_change) + silent degradation on failing provider
+        monkeypatch.setattr(qd_mod, "_STRATEGY_ADVISOR_COOLDOWN_S", 0.0)
+        holder3: list[Session | None] = [None]
+        ws3 = _BoardAndAdvisorWS(holder3)
+        s3 = Session(Config(data_dir=str(tmp_path / "t3"), stt="none", provider="fake:scripted"), ws3)
+        holder3[0] = s3
+        s3.mode = "drive"
+        s3.modes.add("drive")
+        s3.capture_mode = "screen"
+        s3.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        advisor_rescue = _AdvisorMockProvider(reply="1) 卡死救场。\n2) 推荐：key enter\n3) 避开：重复点击")
+        fast3 = _ScriptedFastAdapter(
+            [
+                ("click 200 200\n", ""),
+                ("click 200 200\n", ""),
+                ("done 已恢复\n", ""),
+            ]
+        )
+        ag3 = QwenDirectLiveAgent(
+            s3, adapter=fast3, slow_provider=advisor_rescue, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s3.live = ag3
+        await ag3.start()
+        s3.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s3.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s3.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await ag3.run_text_once("点击确认按钮")
+        assert len(advisor_rescue.calls) == 1
+        assert any("[策略顾问建议]" in c["user_text"] and "key enter" in c["user_text"] for c in fast3.calls)
+
+        # Failing or non-image provider degrades silently without raising
+        ag3._slow_provider = _AdvisorMockProvider(fail=True)
+        degraded = await ag3._consult_visual_strategy_advisor(
+            goal_text="玩扫雷", frame=s3.ring.newest(), reason="watchdog"
+        )
+        assert degraded == ""
+
+        class _NoImgProvider:
+            supports_images = False
+
+        ag3._slow_provider = _NoImgProvider()
+        assert await ag3._consult_visual_strategy_advisor(
+            goal_text="玩扫雷", frame=s3.ring.newest(), reason="watchdog"
+        ) == ""
+        await ag3.close()
+
+    asyncio.run(run())
+
+
+def test_timeline_silent_resume_reasoning_effort_and_raixis_qwen4_advisor_e2e(monkeypatch, tmp_path):
+    """E2E verification:
+    1. Explicit step timeline injection (`_format_step_timeline_line` + live multi-step turn).
+    2. Full-duplex silent resume (`[全双工续跑]`) on non-stop `stale_context` / `voice_barge_in` steering
+       with held-key release & preserved `session_constraints`, strictly respecting explicit-stop finality.
+    3. Dynamic reasoning effort `none / xlow / low` routing without swapping the main GUI model,
+       plus `STARDIVE_ADVISOR_MODEL=raixis:qwen4-35b-a3b` advisor routing receiving both frame and
+       `[局部AX控件摘要]` (and transparent fallback to `raixis:doubao-seed-2-2-turbo`)."""
+    import json
+    from io import BytesIO
+    import httpx
+    from PIL import Image
+    from freefall import raixis_auth
+    from freefall.live import qwen_direct as qd_mod
+    from freefall.live.qwen_direct import (
+        _SILENT_DUPLEX_RESUME_HINT,
+        _XLOW_REASONING_HINT,
+        _format_step_timeline_line,
+    )
+    from freefall.providers import _http as providers_http
+    from freefall.server.session import HEADER
+
+    # 1. Pure helper checks for `_format_step_timeline_line`
+    assert _format_step_timeline_line(10.0, 10.0, None, None, 20.0) == ""
+    assert _format_step_timeline_line(10.0, 10.0, None, None, 260.0) == "[时间线 t=+0.0s | 帧龄 +260ms]"
+    assert (
+        _format_step_timeline_line(12.4, 10.0, 11.58, 11.76, 40.0)
+        == "[时间线 t=+2.4s | 帧间隔 +820ms | 距上次动作 +640ms]"
+    )
+    assert (
+        _format_step_timeline_line(12.4, 10.0, 11.58, 11.76, 260.0)
+        == "[时间线 t=+2.4s | 帧间隔 +820ms | 距上次动作 +640ms | 帧龄 +260ms]"
+    )
+
+    def _jpg(color: tuple[int, int, int], size: tuple[int, int] = (1024, 640)) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    def _sse_reply(text: str) -> httpx.Response:
+        events = [
+            {"type": "response.output_text.delta", "delta": text},
+            {"type": "response.output_text.done", "text": text},
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 40, "output_tokens": 12},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                },
+            },
+        ]
+        body = "".join(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n" for ev in events).encode("utf-8")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    class _MockWS:
+        def __init__(
+            self,
+            holder: list[Session | None],
+            *,
+            first_click_stale_context: bool = False,
+            ax_elements: list[dict] | None = None,
+        ) -> None:
+            self.holder = holder
+            self.first_click_stale_context = first_click_stale_context
+            self.ax_elements = list(ax_elements or [])
+            self.cmds: list[str] = []
+            self.ax_queries: list[dict] = []
+            self.stale_sent = False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                s.media(HEADER.pack(1, ts, nseq) + _jpg((70, 90, 110), (w, h)))
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                await s.receive(
+                    json.dumps({"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta})
+                )
+            elif mtype == "ax.query":
+                self.ax_queries.append(dict(msg.get("data") or {}))
+                qid = (msg.get("data") or {}).get("query_id", "")
+                await s.receive(
+                    json.dumps(
+                        {
+                            "type": "ax.result",
+                            "data": {
+                                "query_id": qid,
+                                "app": "Minesweeper",
+                                "frame": [1000, 1000],
+                                "elements": self.ax_elements,
+                            },
+                        }
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    if self.first_click_stale_context and not self.stale_sent and item["line"].startswith("click "):
+                        self.stale_sent = True
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "computer.command.results",
+                                    "data": {
+                                        "results": [
+                                            {
+                                                "cmd_id": item["cmd_id"],
+                                                "ok": False,
+                                                "error": "stale_context",
+                                                "observed": {"via": "none", "posted": "0"},
+                                            }
+                                        ]
+                                    },
+                                }
+                            )
+                        )
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now() + 0.02
+                        s.media(HEADER.pack(1, ts, nseq) + _jpg((90, 90, 90)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {
+                                        "seq": nseq,
+                                        "width": 1024,
+                                        "height": 640,
+                                        "display": 1,
+                                        "scale": 1,
+                                        "captured": ts,
+                                    },
+                                }
+                            )
+                        )
+                        continue
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [
+                                        {"cmd_id": item["cmd_id"], "ok": True, "observed": {"via": "hid-events", "posted": "2"}}
+                                    ]
+                                },
+                            }
+                        )
+                    )
+
+    async def _push_frame(s: Session, seq: int = 1, *, age_s: float = 0.0) -> None:
+        if age_s > 0.0:
+            s.clock.t0_mono -= age_s + 0.2
+        ts = max(0.0, s.clock.now() - age_s)
+        s.media(HEADER.pack(1, ts, seq) + _jpg((30, 30, 30)))
+        if age_s > 0.0 and s.ring.newest() is not None:
+            s.ring.newest().t = ts
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": f"m_{seq}",
+                    "session": s.id,
+                    "ts": ts,
+                    "data": {"seq": seq, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": ts},
+                }
+            )
+        )
+
+    async def run():
+        monkeypatch.setattr(qd_mod, "_STRATEGY_ADVISOR_COOLDOWN_S", 0.0)
+        monkeypatch.delenv("STARDIVE_ADVISOR_MODEL", raising=False)
+        monkeypatch.delenv("FREEFALL_ADVISOR_PROVIDER", raising=False)
+        monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "raixis-e2e-token-1234")
+        monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+        monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+        # A. `none` tier + Timeline injection across Step 0 -> Step 1
+        holder_a: list[Session | None] = [None]
+        ws_a = _MockWS(holder_a)
+        s_a = Session(Config(data_dir=str(tmp_path / "a"), stt="none", provider="fake:scripted"), ws_a)
+        holder_a[0] = s_a
+        s_a.mode = "drive"
+        s_a.modes.add("drive")
+        s_a.capture_mode = "screen"
+        s_a.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_a = _ScriptedFastAdapter([("click 300 400\n", ""), ("done 已点击\n", "")])
+        ag_a = QwenDirectLiveAgent(s_a, adapter=fast_a, enable_roi_guard=False, heartbeat_s=0.05)
+        s_a.live = ag_a
+        await ag_a.start()
+        await _push_frame(s_a, 1)
+        await ag_a.run_text_once("打开飞书")
+        await ag_a.close()
+        assert len(fast_a.calls) == 2
+        assert "[思考档位:xlow]" not in fast_a.calls[0]["user_text"]
+        assert "[策略顾问建议]" not in fast_a.calls[0]["user_text"]
+        assert "[时间线 " not in fast_a.calls[0]["user_text"]
+        assert "[时间线 t=+" in fast_a.calls[1]["user_text"]
+        assert "帧间隔 +" in fast_a.calls[1]["user_text"]
+        assert "距上次动作 +" in fast_a.calls[1]["user_text"]
+
+        # B. `xlow` tier (filter/checkbox goal) + Stale Step 0 frame_age_ms >= 150
+        holder_b: list[Session | None] = [None]
+        ws_b = _MockWS(holder_b)
+        s_b = Session(Config(data_dir=str(tmp_path / "b"), stt="none", provider="fake:scripted"), ws_b)
+        holder_b[0] = s_b
+        s_b.mode = "drive"
+        s_b.modes.add("drive")
+        s_b.capture_mode = "screen"
+        s_b.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_b = _ScriptedFastAdapter([("done 已完成筛选\n", "")])
+        ag_b = QwenDirectLiveAgent(s_b, adapter=fast_b, enable_roi_guard=False, heartbeat_s=0.05)
+        s_b.live = ag_b
+        await ag_b.start()
+        await _push_frame(s_b, 1, age_s=0.35)
+        await ag_b.run_text_once("筛选上午出发并勾选直飞")
+        await ag_b.close()
+        assert _XLOW_REASONING_HINT in fast_b.calls[0]["user_text"]
+        assert "[时间线 t=+" in fast_b.calls[0]["user_text"]
+        assert "帧龄 +" in fast_b.calls[0]["user_text"]
+
+        # C. Full-duplex silent resume on `stale_context` (releases held keys, preserves constraints, one-shot)
+        #    AND explicit stop finality strictly clears `_pending_silent_resume`.
+        holder_c: list[Session | None] = [None]
+        ws_c = _MockWS(holder_c, first_click_stale_context=True)
+        s_c = Session(Config(data_dir=str(tmp_path / "c"), stt="none", provider="fake:scripted"), ws_c)
+        holder_c[0] = s_c
+        s_c.mode = "drive"
+        s_c.modes.add("drive")
+        s_c.capture_mode = "screen"
+        s_c.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_c = _ScriptedFastAdapter([("click 300 400\n", ""), ("click 300 400\n", ""), ("done 已完成\n", "")])
+        ag_c = QwenDirectLiveAgent(s_c, adapter=fast_c, enable_roi_guard=False, heartbeat_s=0.05)
+        s_c.live = ag_c
+        await ag_c.start()
+        await _push_frame(s_c, 1)
+        ag_c._held_keys.append("shift")
+        ag_c._record_session_constraint("禁止按提示")
+        await ag_c.run_text_once("点击提交按钮")
+        assert ag_c._held_keys == []
+        assert any("禁止按提示" in item for item in ag_c._active_session_constraints())
+        assert _SILENT_DUPLEX_RESUME_HINT not in fast_c.calls[0]["user_text"]
+        assert _SILENT_DUPLEX_RESUME_HINT in fast_c.calls[1]["user_text"]
+        assert _SILENT_DUPLEX_RESUME_HINT not in fast_c.calls[2]["user_text"]  # one-shot consumed
+
+        # Explicit stop MUST clear pending silent resume (CAP-STOP-01 / explicit stop finality)
+        ag_c._pending_silent_resume = True
+        ag_c._interrupt_for_voice(stop=True)
+        assert ag_c._pending_silent_resume is False
+        ag_c._pending_silent_resume = True
+        ag_c._last_takeover_scope = ""
+        ag_c.cancel_tools()
+        assert ag_c._pending_silent_resume is False
+        await ag_c.close()
+
+        # D. `low` tier + `STARDIVE_ADVISOR_MODEL=raixis:qwen4-35b-a3b` + concurrent `[局部AX控件摘要]` fed to advisor
+        seen_http: list[httpx.Request] = []
+
+        def _http_handler(request: httpx.Request) -> httpx.Response:
+            seen_http.append(request)
+            return _sse_reply("1) 局面：左上安全。\n2) 推荐：click 240 310\n3) 避开：提示按钮")
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_http_handler))
+        monkeypatch.setattr(providers_http, "client", lambda *_args, **_kwargs: mock_client)
+        monkeypatch.setenv("STARDIVE_ADVISOR_MODEL", "raixis:qwen4-35b-a3b")
+
+        holder_d: list[Session | None] = [None]
+        ws_d = _MockWS(
+            holder_d,
+            ax_elements=[
+                {"role": "AXButton", "title": "提示", "x": 800, "y": 100, "w": 80, "h": 40},
+                {"role": "AXCheckBox", "title": "插旗模式", "value": "0", "x": 200, "y": 290, "w": 80, "h": 40},
+            ],
+        )
+        s_d = Session(
+            Config(data_dir=str(tmp_path / "d"), stt="none", provider="raixis:doubao-seed-2-2-turbo"),
+            ws_d,
+        )
+        holder_d[0] = s_d
+        s_d.mode = "drive"
+        s_d.modes.add("drive")
+        s_d.capture_mode = "screen"
+        s_d.capabilities.update({"frame.inspect", "ax.query"})
+        s_d.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 2, "origin": [0, 0]}}
+        fast_d = _ScriptedFastAdapter([("inspect\n", ""), ("done 按建议点击完成\n", "")])
+        ag_d = QwenDirectLiveAgent(s_d, adapter=fast_d, enable_roi_guard=False, heartbeat_s=0.05)
+        s_d.live = ag_d
+        await ag_d.start()
+        await _push_frame(s_d, 1)
+        try:
+            await ag_d.run_text_once("帮我玩扫雷，禁止按提示")
+        finally:
+            await ag_d.close()
+            await mock_client.aclose()
+
+        assert len(seen_http) == 1
+        req_body = json.loads(seen_http[0].content)
+        assert req_body["model"] == "qwen4-35b-a3b"
+        assert req_body["reasoning"]["effort"] == "low"
+        user_content_parts = req_body["input"][1]["content"]
+        advisor_user_text = "\n".join(
+            part.get("text", "") for part in user_content_parts if isinstance(part, dict) and part.get("type") == "input_text"
+        )
+        assert "[局部AX控件摘要（坐标与当前画面0-1000一致）]" in advisor_user_text
+        assert 'CheckBox "插旗模式"' in advisor_user_text
+        assert "[未勾选]" in advisor_user_text
+        assert any(isinstance(part, dict) and part.get("type") == "input_image" for part in user_content_parts)
+        assert ag_d.stats["ax_inspect_hits"] == 1
+        assert "[局部AX控件摘要（坐标与当前画面0-1000一致）]" in fast_d.calls[1]["user_text"]
+        assert "[策略顾问建议]" in fast_d.calls[1]["user_text"]
+
+        # E. Voice barge-in steering (`interrupted=True, stop=False`) releases held keys, preserves
+        #    constraints, injects `[全双工续跑]` once; explicit stop (`stop=True`) NEVER injects it.
+        holder_e: list[Session | None] = [None]
+        ws_e = _MockWS(holder_e)
+        s_e = Session(Config(data_dir=str(tmp_path / "e"), stt="none", provider="fake:scripted"), ws_e)
+        holder_e[0] = s_e
+        s_e.mode = "drive"
+        s_e.modes.add("drive")
+        s_e.capture_mode = "screen"
+        s_e.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        fast_e = _ScriptedFastAdapter([("done 已调整\n", "")])
+        ag_e = QwenDirectLiveAgent(s_e, adapter=fast_e, enable_roi_guard=False, heartbeat_s=0.05)
+        s_e.live = ag_e
+        await ag_e.start()
+        await _push_frame(s_e, 1)
+        ag_e.context.queue_goal("整理航班列表", "active", source="voice")
+        ag_e._held_keys.append("ctrl")
+        ag_e._record_session_constraint("只选上午出发")
+        ag_e.context.steering = True
+        await ag_e._run_utterance(
+            b"\x01\x00" * 1600,
+            interrupted=True,
+            stop=False,
+            local_transcript="点上面那个",
+        )
+        assert ag_e._held_keys == []
+        assert any("只选上午出发" in item for item in ag_e._active_session_constraints())
+        assert _SILENT_DUPLEX_RESUME_HINT in fast_e.calls[0]["user_text"]
+        assert ag_e._pending_silent_resume is False
+        await ag_e.close()
+
+    asyncio.run(run())

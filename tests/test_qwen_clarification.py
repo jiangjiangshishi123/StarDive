@@ -214,14 +214,62 @@ def test_no_dispatch_for_invalid_clarification(monkeypatch, change):
     asyncio.run(run())
 
 
-def test_new_request_mentioning_option_is_not_a_choice(monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_new_request_mentioning_option_is_not_a_choice(monkeypatch, tmp_path, expired):
+    async def run():
+        search = "帮我搜索甲组的资料"
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"], db=tmp_path / "search.sqlite") as (a, ws, adapter):
+            start = time.monotonic()
+            await _turn(a, _DELETE)
+            assert a._pending_ask_options and not ws.commands
+            assert start + 120 <= a._recent_sensitive_until <= time.monotonic() + 120
+            if expired:
+                assert a._active_recent_sensitive_kind(now=a._recent_sensitive_until + 1) is None
+            await _turn(a, search)
+            assert len(ws.commands) == 1 and "confirm_token" not in ws.commands[0]
+            assert search in adapter.seen_texts[1] and "用户已选择目标" not in adapter.seen_texts[1]
+            assert not a._pending_ask_options and a._pending_confirm is None
+            await a.context.writes.join()
+            tasks = a.context.store.list_tasks(prefix=a.context._prefix)
+            if expired:
+                assert "sensitive_intent" not in ws.commands[0]
+                assert a.context.primary_goal.text == search
+            else:
+                assert ws.commands[0].get("sensitive_intent") is True
+                assert a._active_recent_sensitive_kind() == "delete"
+                assert a.context.primary_goal is None and not tasks
+                assert search not in a.context.checkpoint_payload()
+            assert _DELETE not in "\n".join(adapter.seen_texts[1:])
+            assert _DELETE not in a.context.checkpoint_payload() and _DELETE not in str(tasks)
+            assert _DELETE not in str(a.context.store.list_history(prefix=a.context._prefix))
+
+    asyncio.run(run())
+
+
+def test_choice_still_needs_review_after_recent_marker_expires(monkeypatch):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK], review=True) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            # Expire only the recent marker. The displayed question has its own lifetime.
+            assert a._active_recent_sensitive_kind(now=a._recent_sensitive_until + 1) is None
+            await _turn(a, "甲组")
+            assert "用户已选择目标" in adapter.seen_texts[1]
+            assert len(ws.commands) == 1 and ws.commands[0].get("sensitive_intent") is True
+            assert "confirm_token" not in ws.commands[0] and a._pending_confirm is not None
+
+    asyncio.run(run())
+
+
+def test_explicit_task_switch_clears_recent_delete_marker(monkeypatch):
     async def run():
         async with _session(monkeypatch, [_ASK, _CLICK, "done ok"]) as (a, ws, adapter):
             await _turn(a, _DELETE)
-            await _turn(a, "帮我搜索甲组的资料")
+            assert a._pending_ask_options and a._active_recent_sensitive_kind() == "delete"
+            task = "换个任务，打开日历"
+            await _turn(a, task)
             assert len(ws.commands) == 1 and "sensitive_intent" not in ws.commands[0]
             assert "用户已选择目标" not in adapter.seen_texts[1]
-            assert a.context.primary_goal.text == "帮我搜索甲组的资料"
+            assert a.context.primary_goal.text == task and a._active_recent_sensitive_kind() is None
 
     asyncio.run(run())
 

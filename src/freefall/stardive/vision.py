@@ -124,6 +124,9 @@ class PixelDiffTracker:
         ambient_candidate_window_s: float = 10.0,
         min_ambient_hits: int = 2,
         ambient_cooldown_s: float = 0.8,
+        remote_ambient_hits: int = 3,
+        remote_ambient_max_px: int = 400,
+        continuous_animation_hits: int = 3,
         min_px: int = PIXEL_DIFF_DEFAULT_MIN_PX,
         min_delta: int = PIXEL_DIFF_DEFAULT_MIN_DELTA,
     ) -> None:
@@ -131,20 +134,46 @@ class PixelDiffTracker:
         self.ambient_candidate_window_s = ambient_candidate_window_s
         self.min_ambient_hits = max(1, min_ambient_hits)
         self.ambient_cooldown_s = max(0.0, ambient_cooldown_s)
+        self.remote_ambient_hits = max(1, remote_ambient_hits)
+        self.remote_ambient_max_px = max(1, remote_ambient_max_px)
+        self.continuous_animation_hits = max(1, continuous_animation_hits)
         self.min_px = min_px
         self.min_delta = min_delta
         # Confirmed ambient tiles: tile_idx -> (last_seen_ts, max_ambient_px)
         self._ambient: dict[int, tuple[float, int]] = {}
         # Single-hit / pre-promotion candidates: tile_idx -> (last_seen_ts, hits, max_px)
         self._ambient_candidates: dict[int, tuple[float, int, int]] = {}
+        # Remote periodic small-tile candidates observed during active action loops
+        # (bypassing ambient_cooldown_s): tile_idx -> (last_seen_ts, streak, max_px, last_frame_seq)
+        self._remote_candidates: dict[int, tuple[float, int, int, int | None]] = {}
         self._ambient_muted_until: float = 0.0
+        self._overflow_streak: int = 0
+        self._continuous_animation_active: bool = False
+        self._continuous_animation_ts: float = 0.0
+        self._last_overflow_seq: int | None = None
         self._lock = threading.Lock()
 
     def reset(self) -> None:
         with self._lock:
             self._ambient.clear()
             self._ambient_candidates.clear()
+            self._remote_candidates.clear()
             self._ambient_muted_until = 0.0
+            self._overflow_streak = 0
+            self._continuous_animation_active = False
+            self._continuous_animation_ts = 0.0
+            self._last_overflow_seq = None
+
+    @property
+    def continuous_animation_active(self) -> bool:
+        with self._lock:
+            return self._continuous_animation_active
+
+    def is_continuous_animation_active(self, now: float | None = None) -> bool:
+        with self._lock:
+            if now is not None:
+                self._prune(now)
+            return self._continuous_animation_active
 
     def note_action_finished(self, now: float) -> None:
         """Pause ambient learning briefly so trailing post-action settle frames
@@ -159,6 +188,24 @@ class PixelDiffTracker:
         cand_cutoff = now - self.ambient_candidate_window_s
         for idx in [k for k, (ts, _, _) in self._ambient_candidates.items() if ts < cand_cutoff]:
             self._ambient_candidates.pop(idx, None)
+        for idx in [k for k, (ts, _, _, _) in self._remote_candidates.items() if ts < cand_cutoff]:
+            self._remote_candidates.pop(idx, None)
+        if self._continuous_animation_active and self._continuous_animation_ts < cutoff:
+            self._continuous_animation_active = False
+            self._overflow_streak = 0
+
+    def _record_overflow_observation(self, *, overflow: bool, now: float, frame_seq: int | None = None) -> None:
+        if frame_seq is not None and frame_seq == self._last_overflow_seq:
+            return
+        self._last_overflow_seq = frame_seq
+        if overflow:
+            self._overflow_streak += 1
+            self._continuous_animation_ts = now
+            if self._overflow_streak >= self.continuous_animation_hits:
+                self._continuous_animation_active = True
+        else:
+            self._overflow_streak = 0
+            self._continuous_animation_active = False
 
     def record_ambient(self, frame: Any, now: float) -> None:
         """Record tiles changing spontaneously outside an action window.
@@ -168,12 +215,15 @@ class PixelDiffTracker:
         one-off settle frame or tooltip never poisons future detections.
         """
         tiles, overflow = frame_diff_tiles(frame)
-        if tiles is None or overflow:
+        if tiles is None:
             return
+        fseq = getattr(frame, "seq", None)
+        seq_int = fseq if type(fseq) is int else None
         with self._lock:
-            if now < self._ambient_muted_until:
-                return
             self._prune(now)
+            self._record_overflow_observation(overflow=overflow, now=now, frame_seq=seq_int)
+            if overflow or now < self._ambient_muted_until:
+                return
             for idx, px, delta, _sw, _sh in tiles:
                 if px < 1 or delta < 1:
                     continue
@@ -236,6 +286,19 @@ class PixelDiffTracker:
         return {r * TILE_GRID_COLS + c for r in rows for c in cols}
 
     @staticmethod
+    def _click_neighborhood_3x3(x_norm: float, y_norm: float) -> set[int]:
+        """Full 3x3 tile neighborhood around `(x_norm, y_norm)` excluded from remote ambient learning."""
+        fx = max(0.0, min(999.999, float(x_norm))) * TILE_GRID_COLS / 1000.0
+        fy = max(0.0, min(999.999, float(y_norm))) * TILE_GRID_ROWS / 1000.0
+        col = min(TILE_GRID_COLS - 1, int(fx))
+        row = min(TILE_GRID_ROWS - 1, int(fy))
+        return {
+            r * TILE_GRID_COLS + c
+            for r in range(max(0, row - 1), min(TILE_GRID_ROWS, row + 2))
+            for c in range(max(0, col - 1), min(TILE_GRID_COLS, col + 2))
+        }
+
+    @staticmethod
     def _pointer_tiles(x_norm: float, y_norm: float) -> set[int]:
         xc = max(0.0, min(1000.0, float(x_norm)))
         yc = max(0.0, min(1000.0, float(y_norm)))
@@ -281,17 +344,76 @@ class PixelDiffTracker:
         if not parsed:
             return None
 
-        with self._lock:
-            self._prune(now)
-            ambient_snapshot = dict(self._ambient)
         eff_px = self.min_px if min_px is None else min_px
         eff_delta = self.min_delta if min_delta is None else min_delta
         click_tiles = self._click_tiles(click_norm[0], click_norm[1]) if click_norm else set()
+        click_3x3 = self._click_neighborhood_3x3(click_norm[0], click_norm[1]) if click_norm else set()
         old_ptr_tiles = (
             self._pointer_tiles(pointer_before_norm[0], pointer_before_norm[1]) - click_tiles
             if pointer_before_norm is not None
             else set()
         )
+
+        with self._lock:
+            self._prune(now)
+            for frame_obj, _tiles, overflow in parsed:
+                fseq = getattr(frame_obj, "seq", None)
+                self._record_overflow_observation(
+                    overflow=overflow,
+                    now=now,
+                    frame_seq=fseq if type(fseq) is int else None,
+                )
+            if click_norm is not None:
+                for local_idx in click_3x3:
+                    self._remote_candidates.pop(local_idx, None)
+                has_overflow = any(overflow for _f, _t, overflow in parsed)
+                sig_tiles: set[int] = set()
+                has_large_tile = False
+                remote_hits: dict[int, tuple[int, int | None]] = {}
+                for frame_obj, tiles, _overflow in parsed:
+                    fseq = getattr(frame_obj, "seq", None)
+                    seq_int = fseq if type(fseq) is int else None
+                    for idx, px, delta, sw, sh in tiles:
+                        if px < eff_px or delta < eff_delta:
+                            continue
+                        sig_tiles.add(idx)
+                        if px >= self.remote_ambient_max_px:
+                            has_large_tile = True
+                            continue
+                        if idx in click_3x3:
+                            continue
+                        if idx in old_ptr_tiles and px < 160 and sw <= 32 and sh <= 32:
+                            continue
+                        if sw <= 4 and sh <= 48 and px < 160:
+                            continue
+                        prev_hit = remote_hits.get(idx)
+                        if prev_hit is None or px > prev_hit[0]:
+                            remote_hits[idx] = (px, seq_int)
+                        elif seq_int is not None:
+                            remote_hits[idx] = (prev_hit[0], seq_int)
+                has_large_page_change = has_overflow or has_large_tile or len(sig_tiles) >= 8
+                if has_large_page_change:
+                    self._remote_candidates.clear()
+                else:
+                    # Remote periodic small-tile learning (e.g. mid-page stopwatch):
+                    # independent of ambient_cooldown_s so rapid click loops still learn
+                    # and suppress ticking timers after `remote_ambient_hits` (>= 3) steps.
+                    for idx, (px, seq_int) in remote_hits.items():
+                        existing = self._ambient.get(idx)
+                        if existing is not None:
+                            self._ambient[idx] = (now, max(existing[1], px))
+                            continue
+                        cand = self._remote_candidates.get(idx)
+                        if cand is not None and seq_int is not None and cand[3] == seq_int:
+                            continue
+                        streak = (cand[1] + 1) if cand is not None else 1
+                        max_px = max(cand[2], px) if cand is not None else px
+                        if streak >= self.remote_ambient_hits:
+                            self._ambient[idx] = (now, max_px)
+                            self._remote_candidates.pop(idx, None)
+                        else:
+                            self._remote_candidates[idx] = (now, streak, max_px, seq_int)
+            ambient_snapshot = dict(self._ambient)
 
         # Count how many frames each tile appeared in; >1 across multiple frames
         # can indicate a flash-then-revert pair on that tile.

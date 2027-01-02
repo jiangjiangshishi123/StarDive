@@ -112,3 +112,18 @@ private func reportState(logDir: URL) -> (AppState, CapturePasteboard) {
     #expect(!text.contains(prodB64))
     #expect(!text.contains(testB64))
 }
+
+@MainActor @Test func copyAReportReflectsConfirmRiskyToggleState() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-confirm-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (s, board) = reportState(logDir: dir)
+
+    s.confirmRisky = true
+    s.copyReport()
+    #expect(try #require(board.text).contains("Confirmations: on"))
+
+    s.confirmRisky = false
+    s.copyReport()
+    #expect(try #require(board.text).contains("Confirmations: off"))
+}

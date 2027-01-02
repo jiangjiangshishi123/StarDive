@@ -25,10 +25,14 @@ public struct AXTargetSnapshot: Equatable, Sendable {
     /// Title/label of the enclosing dialog/sheet/window default button (`AXDefaultButton`),
     /// activated when the user or agent presses Return/Enter.
     public let defaultButton: String
+    /// Bounded semantic text collected from the target's own subtree or small enclosing
+    /// card container (<= 320x240 pt, <= 55,000 pt^2) for unlabeled web/Electron tiles.
+    public let cardContext: String
 
     public init(role: String = "", title: String = "", label: String = "", value: String = "",
                 help: String = "", identifier: String = "",
-                dialog: String = "", defaultButton: String = "") {
+                dialog: String = "", defaultButton: String = "",
+                cardContext: String = "") {
         self.role = role
         self.title = title
         self.label = label
@@ -37,6 +41,7 @@ public struct AXTargetSnapshot: Equatable, Sendable {
         self.identifier = identifier
         self.dialog = dialog
         self.defaultButton = defaultButton
+        self.cardContext = cardContext
     }
 
     public var metadataText: String {
@@ -285,14 +290,14 @@ public final class LocalAXGuard {
     public let riskKeywords: [String]
     public let safePhrases: [String]
     public let countdownSeconds: Double
-    private let outcomeReader: (CGPoint) -> AXReadOutcome
+    private let outcomeReader: ((CGPoint) -> AXReadOutcome)?
     private let prompt: (ClickPacingRequest) -> ClickPacingDecision
 
     public init(
         riskKeywords: [String] = LocalAXGuard.defaultRiskKeywords,
         safePhrases: [String] = LocalAXGuard.defaultSafePhrases,
         countdownSeconds: Double = LocalAXGuard.defaultCountdown,
-        outcomeReader: @escaping (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome,
+        outcomeReader: ((CGPoint) -> AXReadOutcome)? = nil,
         prompt: @escaping (ClickPacingRequest) -> ClickPacingDecision
     ) {
         self.riskKeywords = riskKeywords
@@ -319,13 +324,22 @@ public final class LocalAXGuard {
     }
 
     /// Inspect the target point via structured `AXReadOutcome` and evaluate via `reviewOutcome`.
-    /// Fails closed on AX timeout/unavailable when `sensitiveIntent` or `hasHighRiskDialog` is active,
-    /// while preserving ADR 0001 `.proceed` for ordinary non-sensitive clicks.
+    /// Uses the extended 200 ms budget when `sensitiveIntent` or `reVerify` is active, while
+    /// ordinary clicks stay within the 50 ms budget. Fails closed on AX timeout/unavailable
+    /// when `sensitiveIntent` or `hasHighRiskDialog` is active.
     public func review(point: CGPoint, verb: String,
                        sensitiveIntent: Bool = false,
-                       hasHighRiskDialog: Bool = false) -> ClickPacingDecision {
-        reviewOutcome(
-            outcomeReader(point),
+                       hasHighRiskDialog: Bool = false,
+                       reVerify: Bool = false) -> ClickPacingDecision {
+        let outcome: AXReadOutcome
+        if let outcomeReader {
+            outcome = outcomeReader(point)
+        } else {
+            let budget = Self.queryBudgetNanos(sensitiveIntent: sensitiveIntent, reVerify: reVerify)
+            outcome = Self.systemAXReadOutcome(at: point, budgetNanos: budget)
+        }
+        return reviewOutcome(
+            outcome,
             point: point,
             verb: verb,
             sensitiveIntent: sensitiveIntent,
@@ -384,11 +398,12 @@ public final class LocalAXGuard {
                 safePhrases: safePhrases,
                 forReturnSubmit: forReturnSubmit
             ) else { return .proceed }
+            let targetText = [snap.combinedText, snap.cardContext, snap.defaultButton].first { !$0.isEmpty } ?? ""
             let req = ClickPacingRequest(
                 point: point,
                 verb: verb,
                 matchedKeyword: matched,
-                targetText: snap.combinedText.isEmpty ? snap.defaultButton : snap.combinedText,
+                targetText: targetText,
                 countdownSeconds: countdownSeconds
             )
             return prompt(req)
@@ -536,6 +551,18 @@ public final class LocalAXGuard {
         if !riskKeywords.isEmpty, !isPassiveSendNav,
            let matched = matchVirtualCurrencyPrice(in: snap.combinedText) {
             return matched
+        }
+        if !snap.cardContext.isEmpty {
+            let cardKeywords = (isPassiveSendNav || isSafeSendNavigationLabel(snap.cardContext))
+                ? nonSendKeywords : riskKeywords
+            if let cardMatch = matchKeyword(in: snap.cardContext, title: snap.cardContext, label: "",
+                                            riskKeywords: cardKeywords) {
+                return cardMatch
+            }
+            if !riskKeywords.isEmpty, !isPassiveSendNav,
+               let cardMatch = matchVirtualCurrencyPrice(in: snap.cardContext) {
+                return cardMatch
+            }
         }
         if !snap.dialog.isEmpty {
             if let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
@@ -790,9 +817,28 @@ public final class LocalAXGuard {
     }
 
     private static let totalBudgetNanos: UInt64 = 50_000_000
+    /// Extended 200 ms AX query budget for sensitive-intent prompts and post-approval
+    /// re-verification (1:1 with Windows `APPROVED_QUERY_BUDGET_MS`).
+    public static let approvedBudgetNanos: UInt64 = 200_000_000
     /// Minimum elapsed wall-clock time before `.cannotComplete` (-25204) is treated
     /// as a genuine 50 ms IPC timeout rather than an instantaneous non-AX / unfocused error.
     static let timeoutThresholdNanos: UInt64 = 35_000_000
+
+    public static func queryBudgetNanos(sensitiveIntent: Bool = false, reVerify: Bool = false) -> UInt64 {
+        (sensitiveIntent || reVerify) ? approvedBudgetNanos : totalBudgetNanos
+    }
+
+    private static func clampedBudgetNanos(_ budgetNanos: UInt64) -> UInt64 {
+        min(max(budgetNanos, totalBudgetNanos), approvedBudgetNanos)
+    }
+
+    private static func setAppMessagingTimeout(_ app: AXNode, budgetNanos: UInt64) {
+        if budgetNanos <= totalBudgetNanos {
+            AXUIElementSetMessagingTimeout(app.element, 0.05)
+        } else {
+            AXUIElementSetMessagingTimeout(app.element, Float(budgetNanos) / 1e9)
+        }
+    }
 
     private static func remainingTimeout(until deadline: UInt64) -> Float? {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -880,10 +926,37 @@ public final class LocalAXGuard {
             guard depth < 6, inspected < limit, timeLeft() else { return nil }
             let remaining = limit - inspected
             let next = children(node, info.role, remaining + 1)
-            guard next.count <= remaining else { return nil }
+            guard next.count <= remaining else { return best?.node ?? (depth == 0 ? raw : nil) }
             stack.append(contentsOf: next.reversed().map { ($0, depth + 1) })
         }
         return best?.node
+    }
+
+    private static func refineNode(_ raw: AXNode, expectedPID: pid_t?, at point: CGPoint, deadline: UInt64) -> AXNode? {
+        refineHit(raw, at: point, timeLeft: { remainingTimeout(until: deadline) != nil },
+            inspect: { node in
+                if let expectedPID, expectedPID > 0, node.pid != expectedPID { return nil }
+                let attrs = node.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                                            beforeRead: { prepare(node, until: deadline) })
+                return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
+            }, children: { node, role, count in
+                guard prepare(node, until: deadline) else { return [] }
+                var children: CFArray?
+                let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
+                guard AXUIElementCopyAttributeValues(node.element, key as CFString, 0, count, &children) == .success,
+                      let elements = children as? [AXUIElement] else { return [] }
+                return elements.map(AXNode.init)
+            })
+    }
+
+    /// Reads at most `maxCount` direct children via paginated `AXUIElementCopyAttributeValues`
+    /// so large web/Electron containers never stall AX IPC by copying an entire child list.
+    private static func boundedChildren(of node: AXNode, maxCount: Int = 8, deadline: UInt64) -> [AXNode] {
+        guard maxCount > 0, prepare(node, until: deadline) else { return [] }
+        var arr: CFArray?
+        guard AXUIElementCopyAttributeValues(node.element, kAXChildrenAttribute as CFString, 0, maxCount, &arr) == .success,
+              let elements = arr as? [AXUIElement] else { return [] }
+        return elements.map(AXNode.init)
     }
 
     /// Default macOS system-wide AX hit-test with a strict 50 ms total wall-clock budget.
@@ -892,11 +965,20 @@ public final class LocalAXGuard {
     }
 
     /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
-    /// Resolves the visible window owner at `point` and sets the 50 ms timeout on that
-    /// application-level element (`AXNode.application(pid:)`) rather than `AXUIElementCreateSystemWide()`,
+    /// Resolves the visible window owner at `point` and sets the timeout on that application-level
+    /// element (`AXNode.application(pid:)`) rather than `AXUIElementCreateSystemWide()`,
     /// avoiding process-wide AX timeout poisoning.
     public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        systemAXReadOutcome(at: point, budgetNanos: totalBudgetNanos)
+    }
+
+    public static func systemAXReadOutcome(at point: CGPoint, sensitiveIntent: Bool, reVerify: Bool = false) -> AXReadOutcome {
+        systemAXReadOutcome(at: point, budgetNanos: queryBudgetNanos(sensitiveIntent: sensitiveIntent, reVerify: reVerify))
+    }
+
+    public static func systemAXReadOutcome(at point: CGPoint, budgetNanos: UInt64) -> AXReadOutcome {
+        let clamped = clampedBudgetNanos(budgetNanos)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ clamped
         return systemAXReadOutcome(
             at: point,
             deadline: deadline,
@@ -905,8 +987,8 @@ public final class LocalAXGuard {
                 Apps.pidAt(p, excluding: [ProcessInfo.processInfo.processIdentifier])
                     ?? Apps.pidAt(p)
             },
-            appRead: appAXReadOutcome,
-            fallbackSystemRead: boundedSystemWideHitTest
+            appRead: { pid, pt in appAXReadOutcome(pid: pid, at: pt, budgetNanos: clamped) },
+            fallbackSystemRead: { pt, dl in boundedSystemWideHitTest(at: pt, deadline: dl, budgetNanos: clamped) }
         )
     }
 
@@ -925,7 +1007,8 @@ public final class LocalAXGuard {
         return fallbackSystemRead(point, deadline)
     }
 
-    private static func boundedSystemWideHitTest(at point: CGPoint, deadline: UInt64) -> AXReadOutcome {
+    private static func boundedSystemWideHitTest(at point: CGPoint, deadline: UInt64,
+                                                 budgetNanos: UInt64 = totalBudgetNanos) -> AXReadOutcome {
         systemWideProbe.run(deadlineNanos: deadline) {
             let started = DispatchTime.now().uptimeNanoseconds
             let sys = AXUIElementCreateSystemWide()
@@ -933,9 +1016,14 @@ public final class LocalAXGuard {
             let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
             let elapsed = DispatchTime.now().uptimeNanoseconds &- started
             if err == .success, let el = raw {
-                return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
+                let rawNode = AXNode(el)
+                let rawPID = rawNode.pid
+                guard let node = refineNode(rawNode, expectedPID: rawPID > 0 ? rawPID : nil, at: point, deadline: deadline) else {
+                    return remainingTimeout(until: deadline) == nil ? .timedOut : .unavailable(AXError.noValue.rawValue)
+                }
+                return snapshotOutcome(node, at: point, includeDefaultButton: false, deadline: deadline)
             }
-            return classifyAXError(err, elapsedNanos: elapsed)
+            return classifyAXError(err, elapsedNanos: elapsed, budgetNanos: budgetNanos)
         }
     }
 
@@ -944,34 +1032,25 @@ public final class LocalAXGuard {
     }
 
     static func appAXReadOutcome(pid: pid_t, at point: CGPoint) -> AXReadOutcome {
+        appAXReadOutcome(pid: pid, at: point, budgetNanos: totalBudgetNanos)
+    }
+
+    static func appAXReadOutcome(pid: pid_t, at point: CGPoint, budgetNanos: UInt64) -> AXReadOutcome {
+        let clamped = clampedBudgetNanos(budgetNanos)
         let started = DispatchTime.now().uptimeNanoseconds
-        let deadline = started &+ totalBudgetNanos
+        let deadline = started &+ clamped
         let app = AXNode.application(pid: pid)
-        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        setAppMessagingTimeout(app, budgetNanos: clamped)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let el = raw {
-            let node = refineHit(AXNode(el), at: point, timeLeft: { remainingTimeout(until: deadline) != nil },
-                inspect: { node in
-                    guard node.pid == pid else { return nil }
-                    let attrs = node.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
-                                                beforeRead: { prepare(node, until: deadline) })
-                    return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
-                }, children: { node, role, count in
-                    guard prepare(node, until: deadline) else { return [] }
-                    var children: CFArray?
-                    let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
-                    guard AXUIElementCopyAttributeValues(node.element, key as CFString, 0, count, &children) == .success,
-                          let elements = children as? [AXUIElement] else { return [] }
-                    return elements.map(AXNode.init)
-                })
-            guard let node else {
+            guard let node = refineNode(AXNode(el), expectedPID: pid, at: point, deadline: deadline) else {
                 return remainingTimeout(until: deadline) == nil ? .timedOut : .unavailable(AXError.noValue.rawValue)
             }
-            return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
+            return snapshotOutcome(node, at: point, includeDefaultButton: false, deadline: deadline)
         }
-        return classifyAXError(err, elapsedNanos: elapsed)
+        return classifyAXError(err, elapsedNanos: elapsed, budgetNanos: clamped)
     }
 
     /// Read the currently focused system-wide AX element with a 50 ms total budget.
@@ -981,11 +1060,20 @@ public final class LocalAXGuard {
 
     /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
     /// Reads focus through the frontmost application's element (`AXNode.application(pid:)`) with a
-    /// per-app 50 ms timeout so `AXUIElementCreateSystemWide()`'s global timeout is never mutated.
+    /// per-app timeout so `AXUIElementCreateSystemWide()`'s global timeout is never mutated.
     public static func systemFocusedOutcome() -> AXReadOutcome {
-        systemFocusedOutcome(
+        systemFocusedOutcome(budgetNanos: totalBudgetNanos)
+    }
+
+    public static func systemFocusedOutcome(sensitiveIntent: Bool, reVerify: Bool = false) -> AXReadOutcome {
+        systemFocusedOutcome(budgetNanos: queryBudgetNanos(sensitiveIntent: sensitiveIntent, reVerify: reVerify))
+    }
+
+    public static func systemFocusedOutcome(budgetNanos: UInt64) -> AXReadOutcome {
+        let clamped = clampedBudgetNanos(budgetNanos)
+        return systemFocusedOutcome(
             frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-            appFocused: appFocusedOutcome,
+            appFocused: { pid in appFocusedOutcome(pid: pid, budgetNanos: clamped) },
             isTrusted: { AXIsProcessTrusted() }
         )
     }
@@ -1006,36 +1094,45 @@ public final class LocalAXGuard {
     }
 
     static func appFocusedOutcome(pid: pid_t) -> AXReadOutcome {
+        appFocusedOutcome(pid: pid, budgetNanos: totalBudgetNanos)
+    }
+
+    static func appFocusedOutcome(pid: pid_t, budgetNanos: UInt64) -> AXReadOutcome {
+        let clamped = clampedBudgetNanos(budgetNanos)
         let started = DispatchTime.now().uptimeNanoseconds
-        let deadline = started &+ totalBudgetNanos
+        let deadline = started &+ clamped
         let app = AXNode.application(pid: pid)
-        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        setAppMessagingTimeout(app, budgetNanos: clamped)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(app.element, kAXFocusedUIElementAttribute as CFString, &raw)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
             let node = AXNode(value as! AXUIElement)
             guard node.pid == pid else { return .empty }
-            return snapshotOutcome(node, includeDefaultButton: true, deadline: deadline)
+            return snapshotOutcome(node, at: nil, includeDefaultButton: true, deadline: deadline)
         }
-        return classifyAXError(err, elapsedNanos: elapsed)
+        return classifyAXError(err, elapsedNanos: elapsed, budgetNanos: clamped)
     }
 
     /// Classify an `AXError` using elapsed IPC time so instantaneous `< 35 ms`
     /// `.cannotComplete` / `.failure` responses (unfocused background windows,
     /// non-AX canvases, newly launched processes) are treated as `.empty`, while
-    /// genuine near-50 ms stalls return `.timedOut` and `.apiDisabled` returns `.unavailable`.
-    static func classifyAXError(_ err: AXError, elapsedNanos: UInt64 = timeoutThresholdNanos) -> AXReadOutcome {
+    /// genuine near-budget stalls return `.timedOut` and `.apiDisabled` returns `.unavailable`.
+    static func classifyAXError(_ err: AXError, elapsedNanos: UInt64 = timeoutThresholdNanos,
+                                budgetNanos: UInt64 = totalBudgetNanos) -> AXReadOutcome {
+        let threshold = budgetNanos <= totalBudgetNanos
+            ? timeoutThresholdNanos
+            : max(timeoutThresholdNanos, (budgetNanos * 7) / 10)
         switch err {
         case .cannotComplete:
-            return elapsedNanos >= timeoutThresholdNanos ? .timedOut : .empty
+            return elapsedNanos >= threshold ? .timedOut : .empty
         case .apiDisabled:
             return .unavailable(err.rawValue)
         case .noValue, .attributeUnsupported, .invalidUIElement, .notImplemented,
              .parameterizedAttributeUnsupported, .failure:
             return .empty
         default:
-            return elapsedNanos >= timeoutThresholdNanos ? .timedOut : .empty
+            return elapsedNanos >= threshold ? .timedOut : .empty
         }
     }
 
@@ -1059,9 +1156,8 @@ public final class LocalAXGuard {
     /// actionable control (e.g. Electron/web/SwiftUI icon buttons whose label lives
     /// in a child `AXStaticText` or `AXImage` node) within the remaining AX budget.
     private static func childActionLabel(for node: AXNode, deadline: UInt64) -> String {
-        guard prepare(node, until: deadline) else { return "" }
         var parts: [String] = []
-        for child in node.children.prefix(4) {
+        for child in boundedChildren(of: node, maxCount: 4, deadline: deadline) {
             guard prepare(child, until: deadline) else { break }
             let childAttrs = child.attributes(
                 [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute],
@@ -1082,6 +1178,279 @@ public final class LocalAXGuard {
             }
         }
         return String(parts.joined(separator: " ").prefix(80))
+    }
+
+    // MARK: - Bounded Card Context Collector (1:1 symmetric with Windows Rust ax_guard)
+
+    static let cardMaxDepth = 3
+    static let cardMaxVisited = 16
+    static let cardMaxChildrenPerLevel = 8
+    static let cardMaxAncestorHops = 2
+    static let cardContainerMaxWidth: CGFloat = 320
+    static let cardContainerMaxHeight: CGFloat = 240
+    static let cardContainerMaxArea: CGFloat = 55_000
+    static let cardButtonMaxHeight: CGFloat = 120
+    static let cardButtonMaxArea: CGFloat = 80_000
+    static let cardMaxChars = 120
+
+    private static let cardDisplayLeafRoles: Set<String> = [
+        kAXStaticTextRole, kAXImageRole,
+    ]
+    private static let cardExplicitButtonRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+    ]
+    private static let cardStandaloneSemanticRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+        "AXCheckBox", "AXRadioButton", "AXTab",
+    ]
+    private static let cardContainerRoles: Set<String> = [
+        "AXGroup", "AXGenericElement", "AXListItem", "AXRow", "AXCell",
+    ]
+
+    struct CardNodeInfo {
+        let role: String
+        let subrole: String
+        let title: String
+        let label: String
+        let value: String
+        let help: String
+        let frame: CGRect?
+
+        init(role: String, subrole: String = "", title: String = "", label: String = "",
+             value: String = "", help: String = "", frame: CGRect? = nil) {
+            self.role = role
+            self.subrole = subrole
+            self.title = title
+            self.label = label
+            self.value = value
+            self.help = help
+            self.frame = frame
+        }
+
+        var isSecure: Bool {
+            AXSearch.isSecure(role: role, subrole: subrole)
+        }
+
+        var isTextInput: Bool {
+            isSecure || AXNode.textRoles.contains(role)
+                || role == "AXSearchField" || role == "AXComboBox" || role == "AXSecureTextField"
+        }
+
+        var isDisplayLeaf: Bool {
+            LocalAXGuard.cardDisplayLeafRoles.contains(role)
+        }
+
+        var isExplicitButtonOrLink: Bool {
+            LocalAXGuard.cardExplicitButtonRoles.contains(role)
+        }
+
+        var isStandaloneSemanticControl: Bool {
+            LocalAXGuard.cardStandaloneSemanticRoles.contains(role)
+        }
+
+        var isCardContainer: Bool {
+            LocalAXGuard.cardContainerRoles.contains(role)
+        }
+
+        var hasOwnName: Bool {
+            ![title, label, help].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+
+        var leafTexts: [String] {
+            let raw: [String] = role == kAXStaticTextRole
+                ? [title, value, label, help]
+                : [title, label, help]
+            return raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+
+        var containerLabels: [String] {
+            [title, label, help].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+    }
+
+    private static func rectContainsPoint(_ rect: CGRect, _ point: CGPoint?) -> Bool {
+        guard let point else { return true }
+        return point.x >= rect.minX && point.x <= rect.maxX
+            && point.y >= rect.minY && point.y <= rect.maxY
+    }
+
+    private static func fitsNormalCardContainer(_ rect: CGRect?, point: CGPoint?) -> Bool {
+        guard let rect, rect.width > 0, rect.height > 0 else { return false }
+        let area = rect.width * rect.height
+        return rect.width <= cardContainerMaxWidth
+            && rect.height <= cardContainerMaxHeight
+            && area <= cardContainerMaxArea
+            && rectContainsPoint(rect, point)
+    }
+
+    private static func fitsExplicitButtonContainer(_ rect: CGRect?, point: CGPoint?) -> Bool {
+        guard let rect, rect.width > 0, rect.height > 0 else { return false }
+        let area = rect.width * rect.height
+        return rect.height <= cardButtonMaxHeight
+            && area <= cardButtonMaxArea
+            && rectContainsPoint(rect, point)
+    }
+
+    /// Collects bounded semantic context from a hit control's own subtree or small enclosing
+    /// card container while enforcing all 5 anti-false-positive invariants:
+    /// 1) Immediate bailout for text inputs (`isTextInput`) or cancel/close buttons (`isBacksOut`);
+    /// 2) Named standalone semantic controls (`AXButton("编辑")`) scan own subtree only, never climbing;
+    /// 3) Display leaves (`AXImage`/`AXStaticText`) and small containers (`AXGroup`/etc.) scan own
+    ///    bounded subtree and up to 2 geometrically bounded ancestors (`<= 320x240`, `<= 55,000 pt^2`;
+    ///    explicit button/link `height <= 120`, `area <= 80,000`, stopping once scanned);
+    /// 4) Skips password fields, text inputs, and sibling standalone buttons not containing the click point;
+    /// 5) Deduplicates and truncates joined text to `<= 120` characters.
+    static func collectCardContext<Node>(
+        root: Node,
+        rootInfo: CardNodeInfo,
+        rootSnapshot: AXTargetSnapshot,
+        at point: CGPoint?,
+        timeLeft: () -> Bool,
+        inspect: (Node) -> CardNodeInfo?,
+        parent: (Node) -> Node?,
+        children: (Node, Int) -> [Node],
+        sameNode: (Node, Node) -> Bool
+    ) -> String {
+        if rootInfo.isTextInput || isBacksOut(rootSnapshot) {
+            return ""
+        }
+
+        var parts: [String] = []
+        var visited = 0
+
+        func appendText(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !parts.contains(trimmed) else { return }
+            parts.append(trimmed)
+        }
+
+        func scanSubtree(of container: Node, allowSkipSiblingButtons: Bool, skipContainer: Node?) {
+            guard visited < cardMaxVisited, timeLeft() else { return }
+            var queue: [(Node, Int)] = []
+            for child in children(container, cardMaxChildrenPerLevel).prefix(cardMaxChildrenPerLevel) {
+                if let skip = skipContainer, sameNode(child, skip) { continue }
+                queue.append((child, 1))
+            }
+            var head = 0
+            while head < queue.count, visited < cardMaxVisited, timeLeft() {
+                let (node, depth) = queue[head]
+                head += 1
+                visited += 1
+                guard let info = inspect(node) else { continue }
+                if info.isTextInput { continue }
+                if allowSkipSiblingButtons, info.isStandaloneSemanticControl {
+                    let isHit = sameNode(node, root)
+                    let hitsPoint: Bool
+                    if let point {
+                        hitsPoint = info.frame.map { rectContainsPoint($0, point) } ?? false
+                    } else {
+                        hitsPoint = isHit
+                    }
+                    if !isHit && !hitsPoint { continue }
+                }
+                if info.isDisplayLeaf {
+                    for text in info.leafTexts { appendText(text) }
+                } else if info.isStandaloneSemanticControl {
+                    for text in info.containerLabels { appendText(text) }
+                }
+                if depth < cardMaxDepth, visited < cardMaxVisited, timeLeft(), !info.isDisplayLeaf {
+                    let next = children(node, cardMaxChildrenPerLevel).prefix(cardMaxChildrenPerLevel)
+                    for child in next {
+                        if let skip = skipContainer, sameNode(child, skip) { continue }
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+
+        func climbAncestors(initialScanned: Node?) {
+            var cursor = root
+            var prevScanned = initialScanned
+            for _ in 0..<cardMaxAncestorHops {
+                guard visited < cardMaxVisited, timeLeft(), let anc = parent(cursor) else { break }
+                guard let ancInfo = inspect(anc) else { break }
+                if ancInfo.isTextInput { break }
+                if ancInfo.isExplicitButtonOrLink {
+                    guard fitsExplicitButtonContainer(ancInfo.frame, point: point) else { break }
+                    for text in ancInfo.containerLabels { appendText(text) }
+                    scanSubtree(of: anc, allowSkipSiblingButtons: true, skipContainer: prevScanned)
+                    break
+                }
+                if ancInfo.isCardContainer {
+                    guard fitsNormalCardContainer(ancInfo.frame, point: point) else { break }
+                    for text in ancInfo.containerLabels { appendText(text) }
+                    scanSubtree(of: anc, allowSkipSiblingButtons: true, skipContainer: prevScanned)
+                    prevScanned = anc
+                    cursor = anc
+                    continue
+                }
+                break
+            }
+        }
+
+        if rootInfo.isStandaloneSemanticControl {
+            let canScanSelf = rootInfo.frame == nil || fitsExplicitButtonContainer(rootInfo.frame, point: point)
+            if canScanSelf {
+                scanSubtree(of: root, allowSkipSiblingButtons: false, skipContainer: nil)
+            }
+            if !rootInfo.hasOwnName && parts.isEmpty {
+                climbAncestors(initialScanned: canScanSelf ? root : nil)
+            }
+        } else if rootInfo.isDisplayLeaf {
+            climbAncestors(initialScanned: nil)
+        } else if rootInfo.isCardContainer {
+            guard fitsNormalCardContainer(rootInfo.frame, point: point) else { return "" }
+            scanSubtree(of: root, allowSkipSiblingButtons: true, skipContainer: nil)
+            climbAncestors(initialScanned: root)
+        }
+
+        let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(joined.prefix(cardMaxChars))
+    }
+
+    private static func inspectAXCardNode(_ node: AXNode, expectedPID: pid_t, deadline: UInt64) -> CardNodeInfo? {
+        guard remainingTimeout(until: deadline) != nil else { return nil }
+        guard node.pid == expectedPID else { return nil }
+        let attrs = node.attributes([
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXHelpAttribute, kAXPositionAttribute, kAXSizeAttribute,
+        ], beforeRead: { prepare(node, until: deadline) })
+        let role = attrs.string(kAXRoleAttribute) ?? ""
+        guard !role.isEmpty else { return nil }
+        let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+        let value = role == kAXStaticTextRole
+            ? reviewValue(role: role, subrole: subrole) { prepare(node, until: deadline) ? node.value : nil }
+            : ""
+        return CardNodeInfo(
+            role: role,
+            subrole: subrole,
+            title: attrs.string(kAXTitleAttribute) ?? "",
+            label: attrs.string(kAXDescriptionAttribute) ?? "",
+            value: value,
+            help: attrs.string(kAXHelpAttribute) ?? "",
+            frame: attrs.frame
+        )
+    }
+
+    private static func collectAXCardContext(for node: AXNode, pid: pid_t, rootInfo: CardNodeInfo,
+                                             rootSnapshot: AXTargetSnapshot, at point: CGPoint?,
+                                             deadline: UInt64) -> String {
+        collectCardContext(
+            root: node,
+            rootInfo: rootInfo,
+            rootSnapshot: rootSnapshot,
+            at: point,
+            timeLeft: { remainingTimeout(until: deadline) != nil },
+            inspect: { inspectAXCardNode($0, expectedPID: pid, deadline: deadline) },
+            parent: { cur in
+                guard prepare(cur, until: deadline), let p = cur.parent, p.pid == pid else { return nil }
+                return p
+            },
+            children: { cur, limit in
+                boundedChildren(of: cur, maxCount: limit, deadline: deadline)
+            },
+            sameNode: { CFEqual($0.element, $1.element) }
+        )
     }
 
     /// Promotes a top-level window title into dialog context only for generic or
@@ -1121,12 +1490,12 @@ public final class LocalAXGuard {
                     var parts: [String] = []
                     if let title = attrs.string(kAXTitleAttribute), !title.isEmpty { parts.append(title) }
                     if let label = attrs.string(kAXDescriptionAttribute), !label.isEmpty { parts.append(label) }
-                    if parts.isEmpty, prepare(parent, until: deadline) {
-                        for child in parent.children.prefix(8) {
+                    if parts.isEmpty {
+                        for child in boundedChildren(of: parent, maxCount: 8, deadline: deadline) {
                             guard prepare(child, until: deadline) else { break }
-                            guard child.role == kAXStaticTextRole else { continue }
-                            let childAttrs = child.attributes([kAXValueAttribute, kAXTitleAttribute],
+                            let childAttrs = child.attributes([kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute],
                                                               beforeRead: { prepare(child, until: deadline) })
+                            guard childAttrs.string(kAXRoleAttribute) == kAXStaticTextRole else { continue }
                             let raw = childAttrs.string(kAXValueAttribute) ?? childAttrs.string(kAXTitleAttribute) ?? ""
                             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !text.isEmpty {
@@ -1158,7 +1527,8 @@ public final class LocalAXGuard {
         return read() ?? ""
     }
 
-    private static func snapshotOutcome(_ node: AXNode, includeDefaultButton: Bool, deadline: UInt64) -> AXReadOutcome {
+    private static func snapshotOutcome(_ node: AXNode, at point: CGPoint? = nil,
+                                        includeDefaultButton: Bool, deadline: UInt64) -> AXReadOutcome {
         guard remainingTimeout(until: deadline) != nil else { return .timedOut }
         let el = node.element
         let pid = node.pid
@@ -1166,6 +1536,7 @@ public final class LocalAXGuard {
         let attrs = node.attributes([
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
             "AXPlaceholderValue", kAXHelpAttribute, kAXIdentifierAttribute,
+            kAXPositionAttribute, kAXSizeAttribute,
         ], beforeRead: { prepare(node, until: deadline) })
         let role = attrs.string(kAXRoleAttribute) ?? ""
         let title = attrs.string(kAXTitleAttribute) ?? ""
@@ -1178,7 +1549,7 @@ public final class LocalAXGuard {
             help = help.isEmpty ? placeholder : "\(help) \(placeholder)"
         }
         let identifier = attrs.string(kAXIdentifierAttribute) ?? ""
-        // Fail closed when the 50 ms budget expires mid-read and yields an empty snapshot.
+        // Fail closed when the AX budget expires mid-read and yields an empty snapshot.
         if DispatchTime.now().uptimeNanoseconds >= deadline,
            role.isEmpty, title.isEmpty, label.isEmpty, help.isEmpty, identifier.isEmpty {
             return .timedOut
@@ -1207,6 +1578,23 @@ public final class LocalAXGuard {
         let resolvedDialog = enclosing.dialog.isEmpty
             ? highRiskWindowContext(for: provisional, windowTitle: enclosing.windowTitle)
             : enclosing.dialog
+        let rootInfo = CardNodeInfo(
+            role: role,
+            subrole: subrole,
+            title: title,
+            label: label,
+            value: value,
+            help: help,
+            frame: attrs.frame
+        )
+        let cardContext = collectAXCardContext(
+            for: node,
+            pid: pid,
+            rootInfo: rootInfo,
+            rootSnapshot: provisional,
+            at: point,
+            deadline: deadline
+        )
         var snapshot = AXTargetSnapshot(
             role: role,
             title: title,
@@ -1215,13 +1603,14 @@ public final class LocalAXGuard {
             help: help,
             identifier: identifier,
             dialog: resolvedDialog,
-            defaultButton: enclosing.defaultButton
+            defaultButton: enclosing.defaultButton,
+            cardContext: cardContext
         )
-        // If the 50 ms budget expired before enclosing dialog context could be read,
+        // If the AX budget expired before enclosing dialog or card context could be read,
         // fail closed on empty or generic ("OK" / "确定") controls so a hung destructive
         // dialog cannot silently slip through.
         if DispatchTime.now().uptimeNanoseconds >= deadline,
-           resolvedDialog.isEmpty, enclosing.defaultButton.isEmpty,
+           resolvedDialog.isEmpty, enclosing.defaultButton.isEmpty, cardContext.isEmpty,
            Self.isGenericOrEmpty(snapshot) {
             return .timedOut
         }

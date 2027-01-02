@@ -337,7 +337,13 @@ final class AppState: ObservableObject {
     }
     var pickingFirstModel = false
     /// Ask before spending money or deleting in local Mac user tasks.
-    @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
+    @Published var confirmRisky: Bool {
+        didSet {
+            defaults.set(confirmRisky, forKey: "confirmRisky")
+            DiagnosticReport.defaultConfirmations = confirmRisky
+            captureChanged(oldValue != confirmRisky)
+        }
+    }
     /// Opt-in local MCP / CLI external control channel for the app-managed brain (off by default).
     @Published var externalControlEnabled: Bool {
         didSet {
@@ -1367,6 +1373,10 @@ final class AppState: ObservableObject {
         if case .unreachable = status { return true }
         return status == .off || arkCaptureIssue != nil || screenFailureNotice
     }
+    var isSharingStopped: Bool {
+        arkCaptureIssue == ScreenCapturer.sharingStopped
+            || (answerIsProblem && answer == Self.screenStoppedMessage)
+    }
 
     func retryArkAccess() {
         if needsScreenPermissionHelp {
@@ -2040,7 +2050,9 @@ final class AppState: ObservableObject {
             d.set(true, forKey: "providerPickedForMe")
         }
         storedProviderName = initialProvider
-        confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
+        let initialConfirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
+        confirmRisky = initialConfirmRisky
+        DiagnosticReport.defaultConfirmations = initialConfirmRisky
         externalControlEnabled = d.bool(forKey: "externalControlEnabled")
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
