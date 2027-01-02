@@ -15,6 +15,7 @@ from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.models import ArtifactRecord, MatterRecord
 from freefall.stardive.engines.codex import is_incomplete_codex_deliverable_request
 from freefall.stardive.engines.native.protocol import PreFlightDecision, PreFlightOption
+from freefall.stardive.intent import references_history
 
 _BROAD_DELIVERABLE_RE = re.compile(
     r"(?:做|写|生成|制作|整理|准备).{0,10}?"
@@ -84,6 +85,7 @@ class PreFlightAlignment:
         current_matter_id: str | None = None,
         is_pure_longform: bool = False,
         allow_history: bool = True,
+        require_current_target: bool = False,
     ) -> PreFlightDecision:
         cleaned = (utterance or "").strip()
         if not cleaned:
@@ -98,6 +100,12 @@ class PreFlightAlignment:
                     resolved_matter_id=None,
                     style_hint="",
                     reason="session_only_pure_longform",
+                )
+            if require_current_target and references_history(cleaned):
+                return PreFlightDecision(
+                    action="clarify_required",
+                    question="记忆已关闭。请提供这次要用的文件或内容，我会按本次要求处理。",
+                    reason="current_target_missing",
                 )
             if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=False):
                 return PreFlightDecision(

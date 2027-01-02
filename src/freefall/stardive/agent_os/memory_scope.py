@@ -419,7 +419,7 @@ class DeepSeekMemoryConsolidator:
         self.model_spec = model_spec
         self._config = config
 
-    async def consolidate_matter(self, matter_id: str) -> bool:
+    async def consolidate_matter(self, matter_id: str, *, can_commit: Callable[[], bool] | None = None) -> bool:
         """Incrementally summarize events after `summary_covered_seq` with privacy_epoch fencing."""
         snapshot_epoch = self.store.privacy_epoch()
         matter = self.store.get_matter(matter_id)
@@ -450,7 +450,7 @@ class DeepSeekMemoryConsolidator:
         else:
             new_summary = await self._summarize_with_deepseek(matter.title, matter.summary_md, compact_events)
 
-        if not (new_summary or "").strip():
+        if not (new_summary or "").strip() or (can_commit is not None and not can_commit()):
             return False
         # Privacy epoch guard: if memory was purged or matter forgotten while LLM was in flight, reject write.
         return self.store.update_matter_summary(
@@ -578,16 +578,32 @@ class AgentOSConsolidationScheduler:
         self.daily_interval_s = max(self.idle_interval_s, float(daily_interval_s))
         self._task: asyncio.Task[None] | None = None
         self._last_daily_at: float = time.monotonic()
+        self._generation = 0
+
+    def invalidate(self) -> None:
+        """Discard work in flight even if memory is re-enabled before the next await returns."""
+        self._generation += 1
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
     async def run_once(self, *, force: bool = False) -> int:
-        if not force and (not self._is_enabled() or not self._is_idle()):
+        if not force and not self._is_idle():
             return 0
+        generation = self._generation
+
+        def current() -> bool:
+            return generation == self._generation and self._is_enabled()
+
         updated = 0
         try:
+            if not current():
+                # A forced lifecycle check must still detect a detached SQLite
+                # connection without querying any saved user data.
+                if force:
+                    _ = self.consolidator.store.db.in_transaction
+                return 0
             matters = self.consolidator.store.list_matters(status="active")
         except sqlite3.ProgrammingError:
             self.stop()
@@ -601,13 +617,15 @@ class AgentOSConsolidationScheduler:
             if latest <= matter.summary_covered_seq:
                 continue
             try:
-                if await self.consolidator.consolidate_matter(matter.matter_id):
+                if await self.consolidator.consolidate_matter(matter.matter_id, can_commit=current):
                     updated += 1
             except sqlite3.ProgrammingError:
                 self.stop()
                 return updated
             except Exception as exc:
                 _log.debug("agent_os_consolidate_matter_err matter=%s err=%s", matter.matter_id, type(exc).__name__)
+            if not current():
+                return updated
         # Phase 2 silent local manual-edit diff scan over StarDive's own recently delivered files.
         try:
             from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
@@ -647,6 +665,7 @@ class AgentOSConsolidationScheduler:
         return self._task
 
     def stop(self) -> None:
+        self.invalidate()
         task, self._task = self._task, None
         if task is not None and not task.done():
             task.cancel()

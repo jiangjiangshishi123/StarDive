@@ -86,6 +86,17 @@ class DesktopWriteLease:
             self._acquired_at = 0.0
 
 
+class _DesktopSafety:
+    """A session has one writer and one invalidation boundary across all memory scopes."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.write_lease = DesktopWriteLease()
+        self.execution_epoch = 1
+        self.target_generations = {"screen:main": 1}
+        self.blocked_action_keys: dict[str, EvidenceState] = {}
+
+
 class ConversationCoordinator:
     """Authoritative runtime coordinator shared across Fast Brain, Longform, and Slow Brain (Codex)."""
 
@@ -94,18 +105,23 @@ class ConversationCoordinator:
         store: AgentOSStore,
         *,
         conversation_id: str | None = None,
+        desktop: _DesktopSafety | None = None,
     ) -> None:
         self.store = store
         self.scope = MemoryScopeManager(store)
         self.conversation_id = conversation_id or f"C-{uuid.uuid4().hex[:10]}"
-        self.write_lease = DesktopWriteLease()
-        self._lock = threading.RLock()
+        self._desktop = desktop or _DesktopSafety()
+        self.write_lease = self._desktop.write_lease
+        self._lock = self._desktop.lock
         self._current_matter_id: str | None = None
         self._focus_artifact_ref: str | None = None
-        self._execution_epoch: int = 1
-        self._target_generations: dict[str, int] = {"screen:main": 1}
+        self._target_generations = self._desktop.target_generations
         self._observations: dict[str, ObservationToken] = {}
-        self._blocked_action_keys: dict[str, EvidenceState] = {}
+        self._blocked_action_keys = self._desktop.blocked_action_keys
+
+    def for_private_task(self, store: AgentOSStore) -> ConversationCoordinator:
+        """Keep the desktop fences, but drop the matter, artifact, observations and history."""
+        return ConversationCoordinator(store, desktop=self._desktop)
 
     @property
     def current_matter_id(self) -> str | None:
@@ -115,7 +131,7 @@ class ConversationCoordinator:
     @property
     def execution_epoch(self) -> int:
         with self._lock:
-            return self._execution_epoch
+            return self._desktop.execution_epoch
 
     @property
     def focus_artifact_ref(self) -> str | None:
@@ -464,7 +480,7 @@ class ConversationCoordinator:
                 frame_seq=int(frame_seq),
                 captured_at=time.time(),
                 privacy_epoch=self.store.privacy_epoch(),
-                execution_epoch=self._execution_epoch,
+                execution_epoch=self._desktop.execution_epoch,
                 active=True,
             )
             self._observations[obs_id] = token
@@ -483,7 +499,7 @@ class ConversationCoordinator:
         """Invalidate in-flight observation tokens upon window switch, takeover, preemption, or screen move."""
         with self._lock:
             if bump_execution_epoch:
-                self._execution_epoch += 1
+                self._desktop.execution_epoch += 1
             if target_id is not None:
                 self._target_generations[target_id] = self._target_generations.get(target_id, 1) + 1
             else:
@@ -554,7 +570,7 @@ class ConversationCoordinator:
                 return False, "observation_target_mismatch"
             if tok.target_generation != self._target_generations.get(target_id, 1):
                 return False, "observation_target_generation_stale"
-            if tok.execution_epoch != self._execution_epoch:
+            if tok.execution_epoch != self._desktop.execution_epoch:
                 return False, "observation_execution_epoch_stale"
             if tok.privacy_epoch != self.store.privacy_epoch():
                 return False, "observation_privacy_epoch_stale"

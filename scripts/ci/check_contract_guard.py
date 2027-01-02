@@ -80,6 +80,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/native_transcript.py",  # CAP-AUDIO-02: local observation and restricted input checks
         "src/freefall/stardive/no_change.py",
         "src/freefall/stardive/context.py",
+        "src/freefall/stardive/memory_policy.py",  # CAP-UX-05 explicit storage pause and resume
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
         "src/freefall/stardive/agent_os/memory_scope.py",
@@ -95,6 +96,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/engines/desktop_mcp.py",
         "src/freefall/stardive/engines/document_evidence.py",
         "src/freefall/stardive/engines/host.py",
+        "src/freefall/stardive/engines/native/private_task.py",  # CAP-UX-05 memory-off execution
         "src/freefall/providers/tool_stream.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",
@@ -506,6 +508,12 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
         brain_entry = cap.get("brain")
         if isinstance(brain_entry, dict):
             _validate_relative_paths(brain_entry, f"{label}.brain", repo_root, resolved_root, errors)
+        if cap_id == "CAP-UX-05":
+            tests = brain_entry.get("tests") if isinstance(brain_entry, dict) else None
+            for fixture in ("native_private_task_cases.json", "explicit_memory_pause_cases.json"):
+                required = f"protocol/client-contract/{fixture}"
+                if not isinstance(tests, list) or required not in tests:
+                    errors.append(f"{PARITY_MATRIX_REL}: {label}.brain.tests must include {required}")
         if cap_id == "CAP-AX-INSPECT-01":
             # Both clients share the brain's feedback policy. Keep its executable traces in the ledger.
             cases = "protocol/client-contract/toggle_progress_cases.json"

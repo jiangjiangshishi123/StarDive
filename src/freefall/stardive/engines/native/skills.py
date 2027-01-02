@@ -114,16 +114,20 @@ class SkillManager:
         builtin_dir: Path | None = None,
         user_dir: Path | None = None,
         matter_dir: Path | None = None,
+        builtin_only: bool = False,
     ) -> None:
         self.builtin_dir = _DEFAULT_BUILTIN_SKILLS_DIR if builtin_dir is None else builtin_dir
         self.user_dir = _DEFAULT_USER_SKILLS_DIR if user_dir is None else user_dir
         self.matter_dir = matter_dir
+        self.builtin_only = builtin_only
 
     def discover(self, *, matter_dir: Path | None = None) -> dict[str, SkillMeta]:
         """Return deduplicated skills keyed by `skill_id` with precedence matter > user > builtin."""
         eff_matter_dir = matter_dir if matter_dir is not None else self.matter_dir
         catalog: dict[str, SkillMeta] = {}
         catalog.update(_scan_dir(self.builtin_dir, "builtin"))
+        if self.builtin_only:
+            return catalog
         catalog.update(_scan_dir(self.user_dir, "user"))
         if eff_matter_dir is not None:
             catalog.update(_scan_dir(eff_matter_dir / "skills", "matter"))

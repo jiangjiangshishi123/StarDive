@@ -31,11 +31,15 @@ def spill_large_output(
     threshold_chars: int = DEFAULT_SPILL_THRESHOLD_CHARS,
     head_chars: int = DEFAULT_HEAD_CHARS,
     tail_chars: int = DEFAULT_TAIL_CHARS,
+    allow_spill: bool = True,
 ) -> tuple[str, Path | None]:
     """Spill tool output exceeding `threshold_chars` into a 0600 file under `workdir/.stardive_scratch/`."""
     raw = text or ""
     if len(raw) <= threshold_chars:
         return raw, None
+    if not allow_spill:
+        tail = raw[-tail_chars:] if tail_chars > 0 else ""
+        return f"{raw[:head_chars]}\n…[输出过长，已省略中间部分]…\n{tail}", None
 
     scratch_dir = workdir / SCRATCH_DIR_NAME
     scratch_dir.mkdir(parents=True, exist_ok=True)

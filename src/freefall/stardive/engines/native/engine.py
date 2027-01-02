@@ -244,6 +244,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         self.tool_registry = tool_registry or build_default_tool_registry()
         self.skill_manager = skill_manager or SkillManager()
         self.engine_cfg = engine_config or NativeEngineConfig()
+        self.allow_history = True
         self._active_runs: dict[str, _ActiveRunHandle] = {}
 
     def _resolve_client(self, override_client: Any | None = None) -> ToolModelClient | None:
@@ -445,6 +446,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         reasoning_effort: str | None,
         model_client_override: Any | None,
     ) -> EngineTaskResult:
+        allow_history = allow_history and self.allow_history
         client = self._resolve_client(model_client_override)
         if client is None:
             return EngineTaskResult(
@@ -713,6 +715,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                             call_id=tc.call_id,
                             tool_name=tc.name,
                             threshold_chars=self.engine_cfg.spill_threshold_chars,
+                            allow_spill=allow_history,
                         )
                         messages.append(
                             AgentMessage(

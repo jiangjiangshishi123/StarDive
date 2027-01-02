@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-08",
+  "platforms": ["macos", "windows"],
+  "sources": ["db_path", "STARDIVE_MEMORY_DB"],
+  "paused": {"text": "", "enabled": false, "clear": false},
+  "resumed": {"text": "", "enabled": true, "clear": false},
+  "cases": [
+    {"id": "held", "new_agent": false, "resume_opens": 0},
+    {"id": "recreated", "new_agent": true, "resume_opens": 1}
+  ]
+}

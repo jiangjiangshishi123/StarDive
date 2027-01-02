@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-08",
+  "platforms": ["macos", "windows"],
+  "restrictions": [
+    {"id": "session", "session_enabled": false, "allow_history": true},
+    {"id": "request", "session_enabled": true, "allow_history": false},
+    {"id": "both", "session_enabled": false, "allow_history": false}
+  ],
+  "cases": [
+    {"id": "wire", "entry": "input.text.append", "managed": true},
+    {"id": "muted", "entry": "run_text_once", "managed": true},
+    {"id": "wire_ram", "entry": "input.text.append", "managed": false}
+  ],
+  "request": "请用 Codex 帮我整理关于秋日花展的一段练习周报，只写两句话",
+  "question": "选择哪种花？",
+  "answer": "金盏菊",
+  "result": "花展报告写好了。",
+  "next_request": "请用 Codex 帮我整理关于新年音乐会的一段练习周报",
+  "available_tools": ["matter_memory_read", "shell_exec", "workspace_read", "ask_user"]
+}

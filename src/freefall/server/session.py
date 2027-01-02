@@ -1046,6 +1046,8 @@ class Session:
         self._client_memory_enabled: bool | None = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
+        self._last_explicit_memory = None
+        self._pending_explicit_purges: dict[str, bool] = {}  # True while clearing, False on failure
         self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
@@ -3118,7 +3120,14 @@ class Session:
         # Legacy clients send only an empty text for clear. A switch always carries enabled.
         purge = clear or (enabled is None and not updated)
         should_revoke = purge or not memory_enabled
+        if enabled_changed and memory_enabled and not purge and self.slow_brain_host is not None:
+            # A pending private question must never be answered in the restored history.
+            run = getattr(self.slow_brain_host, "active_run", None)
+            if getattr(run, "private_task", None) is not None:
+                self.slow_brain_host.revoke_active_sync()
         if should_revoke:
+            if self.consolidator_scheduler is not None:
+                self.consolidator_scheduler.invalidate()
             self.cancel_yield_resume()
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -3136,6 +3145,8 @@ class Session:
                 if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
                 agent.revoke_memory()
+                if purge and hasattr(agent, "clear_explicit_memory"):
+                    agent.clear_explicit_memory()
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
             if self.slow_brain_host is not None and hasattr(self.slow_brain_host, "revoke_active_sync"):
@@ -3281,6 +3292,7 @@ class Session:
             self.context_views,
             self.slow_brain_engine,
             config=self.cfg,
+            allow_history=lambda: self._client_memory_enabled is not False,
         )
         self.slow_brain_host.recover_interrupted_on_startup()
         from freefall.providers.chatgpt import find_codex

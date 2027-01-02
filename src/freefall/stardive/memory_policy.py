@@ -8,11 +8,12 @@ async write thread isolation.
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import sqlite3
+import stat
 from typing import Any
 
 from freefall.raixis_auth import _while_shared
@@ -60,6 +61,45 @@ def open_managed_cold_store(
 
 
 @dataclass(frozen=True)
+class ExplicitMemoryBinding:
+    """A successful explicit binding, retained only for this session's clear operation."""
+
+    path: Path
+    prefix: str
+    markdown_dir: Path | None
+    device: int
+    inode: int
+
+    @classmethod
+    def capture(cls, path: Path, prefix: str, data_dir: str) -> ExplicitMemoryBinding | None:
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+                return None
+            markdown = (Path(data_dir).expanduser() / "agent_os").absolute() if data_dir else None
+            return cls(path, prefix, markdown, info.st_dev, info.st_ino)
+        except OSError:
+            return None
+
+    def clear(self) -> None:
+        """Use the original per-scope purge and Agent OS clear without hydrating or attaching the file."""
+        from freefall.stardive.agent_os.store import AgentOSStore
+
+        with closing(ColdMemoryStore(self.path, encrypt=True, existing_file=(self.device, self.inode))) as store:
+            store.purge_scope(self.prefix)
+            AgentOSStore(cold_store=store, markdown_dir=self.markdown_dir).purge_all(purge_cold_store=False)
+
+
+def explicit_memory_blocked(session: Any, path: Path) -> bool:
+    """An unfinished clear cannot authorize reopening or importing temporary work."""
+    return bool(
+        str(path) in getattr(session, "_pending_explicit_purges", {})
+        or getattr(session, "_pending_fastbrain_purge", False)
+        or getattr(session, "_fastbrain_purge_active", False)
+    )
+
+
+@dataclass(frozen=True)
 class ManagedMemoryPolicy:
     """Single source of truth for whether a fast-brain session persists to disk."""
 
@@ -82,6 +122,13 @@ def resolve_managed_memory_policy(
     `session.cfg.data_dir` are set (and no explicit override DB is supplied).
     """
     if explicit_db is not None:
+        # Missing consent state is the legacy explicit-DB mode. Only a real
+        # switch-off suspends it. Never initialize a key or file for this RAM store.
+        enabled = getattr(session, "_client_memory_enabled", None)
+        if str(explicit_db) != ":memory:" and (
+            enabled is False or (enabled is True and explicit_memory_blocked(session, Path(explicit_db).absolute()))
+        ):
+            return ManagedMemoryPolicy(use_disk=False, managed_disk=False, db_path=":memory:", encrypt=False)
         return ManagedMemoryPolicy(
             use_disk=str(explicit_db) != ":memory:",
             managed_disk=False,

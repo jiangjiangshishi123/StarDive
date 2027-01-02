@@ -304,6 +304,8 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "ax_guard_cases.json",
         "client_state_cases.json",
         "voice_steering_cases.json",
+        "native_private_task_cases.json",
+        "explicit_memory_pause_cases.json",
         "platform_forks_allowlist.json",
         "pending_python.json",
         "pending_swift.json",
@@ -1719,6 +1721,20 @@ def test_live_temporary_ink_uses_only_existing_overlay_events():
     assert label["data"]["coord_space"] == "norm_1000"
     assert label["data"]["ttl_ms"] > 0
     assert clear["data"] == {"shape": "clear", "params": {}}
+
+
+def test_cap_ux_05_memory_restrictions_on_both_clients():
+    private = _load_json("native_private_task_cases.json")
+    explicit = _load_json("explicit_memory_pause_cases.json")
+    for fixture in (private, explicit):
+        assert fixture["rule"] == "R-PROD-08"
+        assert set(fixture["platforms"]) == {"macos", "windows"}
+    assert {(r["session_enabled"], r["allow_history"]) for r in private["restrictions"]} == {
+        (False, True),
+        (True, False),
+        (False, False),
+    }
+    assert set(explicit["sources"]) == {"db_path", "STARDIVE_MEMORY_DB"}
 
 
 def test_cap_ux_06_no_unilateral_pointer_vfx_contract():

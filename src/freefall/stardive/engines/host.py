@@ -40,10 +40,12 @@ from freefall.stardive.engines.base import (
     SlowBrainEngine,
 )
 from freefall.stardive.engines.desktop_mcp import DesktopBridgeHooks
+from freefall.stardive.engines.native.engine import NativeSlowBrainEngine
 from freefall.stardive.engines.native.preflight import (
     PreFlightAlignment,
     resolve_preflight_reply,
 )
+from freefall.stardive.engines.native.private_task import PrivateNativeTask
 from freefall.stardive.engines.native.protocol import PreFlightDecision
 
 _log = logging.getLogger(__name__)
@@ -117,6 +119,8 @@ class ActiveSlowBrainRun:
     model_client_override: Any | None = None
     asyncio_task: asyncio.Task[EngineTaskResult] | None = None
     last_result: EngineTaskResult | None = None
+    private_task: PrivateNativeTask | None = None
+    allow_history: bool = True
 
     @property
     def is_live(self) -> bool:
@@ -210,6 +214,7 @@ class SlowBrainHost:
         preflight: PreFlightAlignment | None = None,
         on_progress: ProgressCallback | None = None,
         on_complete: CompletionCallback | None = None,
+        allow_history: Callable[[], bool] | None = None,
     ) -> None:
         self.coord = coordinator
         self.views = context_views
@@ -218,6 +223,7 @@ class SlowBrainHost:
         self.preflight = preflight or PreFlightAlignment()
         self._default_on_progress = on_progress
         self._default_on_complete = on_complete
+        self._allow_history = allow_history or (lambda: True)
         self._active_run: ActiveSlowBrainRun | None = None
 
     @property
@@ -251,6 +257,8 @@ class SlowBrainHost:
     def recover_interrupted_on_startup(self) -> list[TaskRecord]:
         """Mark any leftover `running` tasks from a previous crashed process as `interrupted`."""
         recovered: list[TaskRecord] = []
+        if isinstance(self.engine, NativeSlowBrainEngine) and not self._allow_history():
+            return recovered
         store = self.coord.store
         epoch = store.privacy_epoch()
         for t in store.list_tasks(statuses=("running",), limit=50):
@@ -342,20 +350,30 @@ class SlowBrainHost:
     ) -> SubmitOutcome:
         """Evaluate Step 0 pre-flight alignment and launch a slow-brain run (background or awaited)."""
         cleaned = (utterance or "").strip()
+        private_task = None
+        if isinstance(self.engine, NativeSlowBrainEngine) and (not allow_history or not self._allow_history()):
+            allow_history = False
+            data_dir = str(getattr(self.config, "data_dir", "") or "")
+            private_task = PrivateNativeTask(self.engine, data_dir=data_dir, supplied_workspace=workdir)
+            workdir = private_task.workdir
+            target_artifact_ref = None
+            use_unbound_matter = True
+        coord = private_task.coord if private_task else self.coord
         eff_matter: str | None = (
             None
             if (use_unbound_matter or not allow_history)
-            else (matter_id_override if matter_id_override is not None else self.coord.current_matter_id)
+            else (matter_id_override if matter_id_override is not None else coord.current_matter_id)
         )
 
         # Step 0: Personal Agent pre-flight alignment before launching heavy tool loops.
         if not skip_preflight and allow_tools and not is_pure_longform:
             decision = self.preflight.evaluate(
                 cleaned,
-                coordinator=self.coord,
+                coordinator=coord,
                 current_matter_id=eff_matter,
                 is_pure_longform=False,
                 allow_history=allow_history,
+                require_current_target=private_task is not None and initial_frame is None,
             )
             if decision.action in ("confirm_scope", "clarify_required"):
                 ws = workdir or self._default_workdir(eff_matter)
@@ -369,13 +387,15 @@ class SlowBrainHost:
                     engine_kind=self.engine.engine_kind,
                     needs_input=True,
                     milestone="等待你的确认…",
-                    privacy_epoch=self.coord.store.privacy_epoch(),
+                    privacy_epoch=coord.store.privacy_epoch(),
                 )
                 run = ActiveSlowBrainRun(
                     task=placeholder_task,
                     raw_utterance=cleaned,
                     workdir=ws,
                     status="awaiting_preflight",
+                    private_task=private_task,
+                    allow_history=allow_history,
                     milestone="等待你确认背景与范围…",
                     preflight_decision=decision,
                     pending_question=decision.question,
@@ -407,6 +427,7 @@ class SlowBrainHost:
             workdir=workdir or self._default_workdir(eff_matter),
             background=background,
             resume_task_record=None,
+            private_task=private_task,
             followup_prompt="",
             approval_callback=approval_callback,
             progress_callback=progress_callback,
@@ -430,6 +451,7 @@ class SlowBrainHost:
         workdir: Path,
         background: bool,
         resume_task_record: TaskRecord | None,
+        private_task: PrivateNativeTask | None,
         followup_prompt: str,
         approval_callback: ApprovalCallback | None,
         progress_callback: ProgressCallback | None,
@@ -437,13 +459,15 @@ class SlowBrainHost:
         desktop_hooks: DesktopBridgeHooks | None,
         allow_tools: bool,
         allow_desktop: bool,
-        allow_history: bool = True,
+        allow_history: bool,
         initial_frame: Frame | None,
         routing_hint: TaskRoutingHint | None,
         reasoning_effort: str | None,
         model_client_override: Any | None,
     ) -> SubmitOutcome:
-        store = self.coord.store
+        engine = private_task.engine if private_task else self.engine
+        views = private_task.views if private_task else self.views
+        store = private_task.coord.store if private_task else self.coord.store
         resumable = resume_task_record
         if resumable is None and matter_id and allow_tools:
             prior_tasks = store.list_tasks(matter_id=matter_id, limit=5)
@@ -466,7 +490,7 @@ class SlowBrainHost:
             privacy_epoch=store.privacy_epoch(),
         )
         store.upsert_task(task)
-        view = self.views.build_slow_brain_view(
+        view = views.build_slow_brain_view(
             task=task,
             raw_utterance=utterance,
             intent_hint=utterance,
@@ -480,6 +504,8 @@ class SlowBrainHost:
             workdir=workdir,
             status="running",
             milestone="正在整理内容与规划…",
+            private_task=private_task,
+            allow_history=allow_history,
             desktop_hooks=desktop_hooks,
             allow_desktop=allow_desktop,
             target_artifact_ref=target_artifact_ref,
@@ -495,7 +521,7 @@ class SlowBrainHost:
             await self._emit_progress_event(run, ev, progress_callback)
 
         is_resume = bool(resumable is not None and resumable.engine_thread_id)
-        call_fn = self.engine.resume_task if is_resume else self.engine.start_task
+        call_fn = engine.resume_task if is_resume else engine.start_task
         call_kwargs: dict[str, Any] = {"workdir": workdir}
         if is_resume:
             call_kwargs["followup_prompt"] = followup_prompt or utterance
@@ -582,7 +608,13 @@ class SlowBrainHost:
             else:
                 run.status = "failed"
                 run.milestone = "未能完成"
-            await self._notify_complete(run, res, complete_callback)
+            try:
+                await self._notify_complete(run, res, complete_callback)
+            finally:
+                if private_task is not None and not run.is_live:
+                    run.private_task = None
+                    if self._active_run is run:
+                        self._active_run = None
             return res
 
         if background:
@@ -714,8 +746,11 @@ class SlowBrainHost:
             )
 
         if action == ConcurrentInputAction.ANSWER_ASK:
+            if run.allow_history and isinstance(self.engine, NativeSlowBrainEngine) and not self._allow_history():
+                self.revoke_active_sync()
+                return ConcurrentDispatchResult(action=ConcurrentInputAction.NONE, handled=False)
             cleaned = (text or "").strip()
-            if run.status == "awaiting_preflight":
+            if run.status == "awaiting_preflight" and run.private_task is None:
                 decision = run.preflight_decision
                 picked, extra = (
                     resolve_preflight_reply(cleaned, decision) if decision is not None else (None, cleaned)
@@ -765,6 +800,7 @@ class SlowBrainHost:
                     desktop_hooks=run.desktop_hooks,
                     allow_tools=run.allow_tools,
                     allow_desktop=run.allow_desktop,
+                    allow_history=run.allow_history,
                     initial_frame=run.initial_frame,
                     routing_hint=run.routing_hint,
                     reasoning_effort=run.reasoning_effort,
@@ -777,21 +813,25 @@ class SlowBrainHost:
                     submit_outcome=outcome,
                 )
 
-            # Resuming an `ask_user`-paused engine thread.
+            # Private preflight asks only for the current topic or object. Keep
+            # its workspace, including any isolation chosen for a supplied path.
+            preflight = run.status == "awaiting_preflight"
             outcome = await self._launch_engine_run(
-                utterance=run.raw_utterance,
+                utterance=f"{run.raw_utterance}，{cleaned}" if preflight else run.raw_utterance,
                 matter_id=run.task.matter_id,
                 target_artifact_ref=run.target_artifact_ref,
                 workdir=run.workdir,
                 background=background,
-                resume_task_record=run.task,
-                followup_prompt=cleaned,
+                resume_task_record=None if preflight else run.task,
+                private_task=run.private_task,
+                followup_prompt="" if preflight else cleaned,
                 approval_callback=approval_callback,
                 progress_callback=progress_callback,
                 complete_callback=complete_callback,
                 desktop_hooks=run.desktop_hooks,
                 allow_tools=run.allow_tools,
-                allow_desktop=run.allow_desktop,
+                allow_desktop=run.allow_desktop and run.desktop_hooks is not None,
+                allow_history=run.allow_history,
                 initial_frame=run.initial_frame,
                 routing_hint=run.routing_hint,
                 reasoning_effort=run.reasoning_effort,

@@ -148,7 +148,9 @@ from ..stardive.completion_evidence import needs_completion_evidence
 from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
 from ..stardive.memory_policy import (
+    ExplicitMemoryBinding,
     clear_legacy_store,
+    explicit_memory_blocked,
     open_managed_cold_store,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
@@ -258,6 +260,7 @@ from .seed_context import shared_frame_bounds
 
 if TYPE_CHECKING:
     from freefall.server.dispatch import LiveStep
+    from freefall.stardive.engines.native.private_task import PrivateNativeTask
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -2545,6 +2548,12 @@ class QwenDirectLiveAgent:
         self._explicit_db = (
             db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_MEMORY_DB"))
         )
+        self._explicit_db_from_env = db_path is None and self._explicit_db is not None
+        self._explicit_disk_path = (
+            Path(self._explicit_db).absolute()
+            if self._explicit_db is not None and str(self._explicit_db) != ":memory:"
+            else None
+        )
         self._explicit_scope_key = scope_key
         self._encrypt_memory_flag = encrypt_memory
         mem_policy = resolve_managed_memory_policy(
@@ -2574,7 +2583,10 @@ class QwenDirectLiveAgent:
                 store.purge_scope("", vacuum=False)
                 session._pending_fastbrain_purge = False
         resolved_scope: str | None = scope_key
-        if resolved_scope is None and str(resolved_db) != ":memory:":
+        if resolved_scope is None and self._explicit_disk_path is not None:
+            # Freeze the original scope even when the configured file is deferred.
+            resolved_scope = self._compute_scope_key(self._explicit_disk_path)
+        elif resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
@@ -2582,7 +2594,9 @@ class QwenDirectLiveAgent:
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
-        self._memory_suspended = getattr(session, "_client_memory_enabled", None) is False
+        self._memory_suspended = getattr(session, "_client_memory_enabled", None) is False or (
+            self._explicit_disk_path is not None and not mem_policy.use_disk
+        )
         self.context = _LiveContext(
             system_prompt="",
             policy=policy,
@@ -2599,6 +2613,8 @@ class QwenDirectLiveAgent:
         self._dispatch_pending_count: int = 0
         self._unconfirmed_dispatch_seq: int = 0
         self._attach_agent_os()
+        self._explicit_binding = getattr(self.s, "_last_explicit_memory", None)
+        self._remember_explicit_binding()
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -2701,6 +2717,7 @@ class QwenDirectLiveAgent:
         self._pending_codex_ask_query: str = ""
         self._pending_preflight_decision: Any | None = None
         self._pending_awaiting_task_id: str = ""
+        self._pending_private_task: PrivateNativeTask | None = None
         self._codex_visible_output_dir: Path | None = None
         self._last_dispatch_pre_press_veto: bool = False
         self._last_own_floating_window_point: tuple[int, int] | None = None
@@ -3358,7 +3375,7 @@ class QwenDirectLiveAgent:
         self._sync_agent_os_store()
         state_for_ltm = getattr(self.s, "state", None)
         fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
-        coord = getattr(self.s, "coordinator", None)
+        coord = getattr(self.s, "coordinator", None) if self._can_use_agent_history() else None
         live_context = (
             self.s.live_context(matter_scoped=bool(coord is not None and coord.current_matter_id))
             if getattr(self.s, "memory_on", False)
@@ -3477,7 +3494,7 @@ class QwenDirectLiveAgent:
         self._sync_agent_os_store()
         state_for_ltm = getattr(self.s, "state", None)
         fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
-        coord = getattr(self.s, "coordinator", None)
+        coord = getattr(self.s, "coordinator", None) if self._can_use_agent_history() else None
         views = getattr(self.s, "context_views", None)
         want_auto_insert = should_auto_insert_slow_reply(
             query,
@@ -4161,7 +4178,128 @@ class QwenDirectLiveAgent:
         self._managed_disk_db = True
         self._attach_agent_os()
 
-    def _attach_agent_os(self) -> None:
+    def _remember_explicit_binding(self) -> None:
+        if (
+            self._explicit_disk_path is not None
+            and self.context.store.path != ":memory:"
+            and not self.context._hydration_error
+            and hasattr(self.s, "_last_explicit_memory")
+            and getattr(self.s.agent_os_store, "cold_store", None) is self.context.store
+        ):
+            self._explicit_binding = self.s._last_explicit_memory = ExplicitMemoryBinding.capture(
+                self._explicit_disk_path, self.context._prefix, getattr(self.s.cfg, "data_dir", "")
+            )
+
+    def _finish_memory_clear(self, success: bool, *, refresh: bool = True) -> None:
+        """A custom clear must never consume the managed store's pending flag."""
+        if self._explicit_disk_path is None:
+            self.s._pending_fastbrain_purge = not success
+            return
+        key = str(self._explicit_disk_path)
+        if not success:
+            self.s._pending_explicit_purges[key] = False
+            return
+        self.s._pending_explicit_purges.pop(key, None)
+        if refresh and self.s.memory_on and not self.s._closed:
+            self.s._refresh_memory_agents()
+
+    def clear_explicit_memory(self) -> None:
+        """Called only for Session's explicit clear, never on suspend or resume."""
+        path = self._explicit_disk_path
+        if path is None or self._closed or self._writer_closing_store:
+            return
+        key = str(path)
+        pending = self.s._pending_explicit_purges
+        self._memory_suspended = True
+        if self.context.store.path != ":memory:":
+            # revoke_memory already sent this bound scope to the regular writer.
+            self.context._persistence_enabled = False
+            if self.context._purge_on_exit_prefix is not None:
+                pending[key] = True
+            else:
+                self._finish_memory_clear(True, refresh=False)
+            return
+        if pending.get(key):
+            return
+        binding = self._explicit_binding
+        if binding is None and not path.exists():
+            return
+        current = ExplicitMemoryBinding.capture(path, self.context._prefix, getattr(self.s.cfg, "data_dir", ""))
+        changed = self._explicit_db_from_env and os.environ.get("STARDIVE_MEMORY_DB") != self._explicit_db
+        if binding is None or binding != current or changed:
+            pending[key] = False
+            _log.warning("fastbrain_explicit_memory_clear_failed reason=unconfirmed_binding")
+            return
+
+        def clear() -> bool:
+            try:
+                binding.clear()
+                return True
+            except Exception as exc:
+                _log.warning("fastbrain_explicit_memory_clear_failed reason=%s", type(exc).__name__)
+                return False
+
+        async def clear_in_background() -> None:
+            self._finish_memory_clear(await asyncio.to_thread(clear))
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._finish_memory_clear(clear(), refresh=False)
+            return
+        pending[key] = True
+        task = loop.create_task(clear_in_background(), name="fastbrain-explicit-clear")
+        self.s._live_writes.add(task)
+        task.add_done_callback(self.s._live_writes.discard)
+
+    def _resume_explicit_memory(self) -> bool:
+        """Restore only the configured scope, without the managed RAM migration."""
+        ctx = self.context
+        path = self._explicit_disk_path
+        if (
+            path is None
+            or self._closed
+            or self._writer_closing_store
+            or not getattr(self.s, "memory_on", False)
+            or ctx._purge_on_exit_prefix is not None
+            or explicit_memory_blocked(self.s, path)
+        ):
+            return False
+
+        self.suspend_memory()  # fences old callbacks and drains queued RAM work
+        old = ctx.store
+        ctx._persistence_enabled = False
+        ctx._step_counter = 0
+        ctx._hydration_error = ""
+        try:
+            if old.path == ":memory:":
+                ctx.store = ColdMemoryStore(path, encrypt=True, reuse_frames=True)
+            ctx._hydrate_from_store(strict=True)
+            if ctx._hydration_error:
+                raise ValueError("explicit memory unavailable")
+            if old is not ctx.store:
+                detach = getattr(self.s, "detach_agent_os_store", None)
+                if callable(detach):
+                    detach(old)  # no transient matter or scheduler follows the new binding
+                self._attach_agent_os(strict=True)
+        except Exception as exc:
+            # A partial read or failed coordinator attachment cannot authorize a checkpoint.
+            if old is not ctx.store:
+                ctx.store.close()
+                ctx.store = old
+            ctx.clear_all(purge_store=False)
+            ctx._hydration_error = type(exc).__name__
+            self._sync_agent_os_store()
+            _log.warning("fastbrain_explicit_memory_resume_failed reason=%s", type(exc).__name__)
+            return False
+
+        if old is not ctx.store:
+            old.close()  # RAM writes run synchronously on the event loop
+            self._remember_explicit_binding()
+        ctx.enable_persistence()
+        return True
+
+    def _attach_agent_os(self, *, strict: bool = False) -> None:
         """Bind the session's Agent OS v2 coordinator/store/Codex host onto the managed ColdMemoryStore."""
         ensure = getattr(self.s, "ensure_agent_os", None)
         if not callable(ensure):
@@ -4172,6 +4310,8 @@ class QwenDirectLiveAgent:
         try:
             ensure(cold_store=self.context.store, markdown_dir=md_dir)
         except Exception as exc:
+            if strict:
+                raise
             _log.debug("agent_os_attach_skipped err=%s", type(exc).__name__)
 
     def _sync_agent_os_store(self) -> None:
@@ -4179,16 +4319,36 @@ class QwenDirectLiveAgent:
         if cur_store is None or getattr(cur_store, "cold_store", None) is not self.context.store:
             self._attach_agent_os()
 
+    def _allow_history(self) -> bool:
+        return (
+            getattr(self.s, "_client_memory_enabled", None) is not False
+            and not self._memory_revoked
+            and not self._memory_suspended
+        )
+
+    def _can_use_agent_history(self) -> bool:
+        """Guard ingestion and fast/long-form fallback before and after native routing."""
+        engine = getattr(self.s, "slow_brain_engine", None)
+        return self._allow_history() or getattr(engine, "engine_kind", "") == "codex"
+
+    def _clear_slow_brain_question(self) -> None:
+        self._pending_codex_ask_query = ""
+        self._pending_preflight_decision = None
+        self._pending_awaiting_task_id = ""
+        self._pending_private_task = None
+
     def _ingest_agent_os_turn(self, text: str, *, source: str, modality: str) -> None:
         cleaned = (text or "").strip()
         turn_idx = int(self.stats.get("turns", 0))
         marker = (turn_idx, cleaned)
         if self._last_ingested_agent_os_turn == marker:
             return
-        self._last_ingested_agent_os_turn = marker
         cancel_resume = getattr(self.s, "cancel_yield_resume", None)
         if callable(cancel_resume):
             cancel_resume()
+        if not self._can_use_agent_history():
+            return
+        self._last_ingested_agent_os_turn = marker
         if not cleaned:
             # A turn-only cue still supersedes a pending takeover timer.
             return
@@ -4626,14 +4786,12 @@ class QwenDirectLiveAgent:
             PreFlightAlignment,
             resolve_preflight_reply,
         )
+        from freefall.stardive.engines.native.private_task import PrivateNativeTask
 
         engine_kind = str(getattr(engine, "engine_kind", "") or "stardive_native")
-        allow_history = bool(
-            getattr(self.s, "_client_memory_enabled", None) is not False
-            and not self._memory_revoked
-            and not self._memory_suspended
-        )
+        allow_history = self._allow_history()
         eff_matter = coord.current_matter_id if allow_history else None
+        private_mode = engine_kind == "stardive_native" and not allow_history
         has_file_art = bool(
             allow_history
             and eff_matter
@@ -4645,6 +4803,19 @@ class QwenDirectLiveAgent:
         # Resume path 1: user is answering a paused `ask_user` question from the slow-brain engine.
         resuming_awaiting_task: TaskRecord | None = None
         pending_await_tid = self._pending_awaiting_task_id
+        private_task = None
+        if private_mode:
+            if (pending_await_tid or self._pending_codex_ask_query) and is_abort_phrase(cleaned):
+                self._clear_slow_brain_question()
+                self._awaiting_ask_reply = False
+                return "已停止当前制作任务。", "done"
+            private_task, self._pending_private_task = self._pending_private_task, None
+            self._pending_awaiting_task_id = ""
+            if private_task is None or is_codex_slow_brain_intent(cleaned) or has_desktop_action_intent(cleaned):
+                private_task = None
+                pending_await_tid = ""
+            else:
+                coord = private_task.coord
         if pending_await_tid and not has_desktop_action_intent(cleaned):
             candidate_t = coord.store.get_task(pending_await_tid)
             if candidate_t is not None and candidate_t.needs_input and candidate_t.engine_thread_id:
@@ -4756,6 +4927,7 @@ class QwenDirectLiveAgent:
                 current_matter_id=eff_matter,
                 is_pure_longform=False,
                 allow_history=allow_history,
+                require_current_target=private_mode,
             )
             if pf_decision.action in ("confirm_scope", "clarify_required"):
                 await _release_concurrent_native_turn()
@@ -4773,7 +4945,11 @@ class QwenDirectLiveAgent:
             if pf_decision.resolved_artifact_ref and not preflight_target_ref:
                 preflight_target_ref = pf_decision.resolved_artifact_ref
 
-        ref_res = None if use_unbound_matter else coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+        ref_res = (
+            None
+            if use_unbound_matter or private_mode
+            else coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+        )
         if ref_res is not None and ref_res.ambiguous and ref_res.clarification_prompt:
             await _release_concurrent_native_turn()
             return ref_res.clarification_prompt, "done"
@@ -4786,6 +4962,12 @@ class QwenDirectLiveAgent:
             if data_dir
             else Path.home() / ".stardive" / "workspaces" / (eff_matter or "default")
         )
+        if private_mode:
+            private_task = private_task or PrivateNativeTask(engine, data_dir=data_dir)
+            coord, views, engine = private_task.coord, private_task.views, private_task.engine
+            ws_root = private_task.workdir
+            eff_matter = None
+            preflight_target_ref = None
         resumable = resuming_awaiting_task
         if resumable is None and eff_matter:
             prior_tasks = coord.store.list_tasks(matter_id=eff_matter, limit=5)
@@ -4880,6 +5062,7 @@ class QwenDirectLiveAgent:
         if res.status == "awaiting_input" and (res.final_text or "").strip():
             ask_q = res.final_text.strip()
             self._pending_awaiting_task_id = task.task_id
+            self._pending_private_task = private_task
             self._pending_ask_options.clear()
             self._awaiting_ask_reply = True
             if native_vad_turn is not None:
@@ -5036,7 +5219,11 @@ class QwenDirectLiveAgent:
         if self._memory_suspended:
             # Invalidate disabled-period turns (including late replies and queued
             # notes) before either reopening access or migrating from RAM.
-            self.suspend_memory()
+            if self._explicit_disk_path is not None:
+                if not self._resume_explicit_memory():
+                    return
+            else:
+                self.suspend_memory()
             self._memory_suspended = False
         self._memory_revoked = False
         self.context._dialogue_enabled = getattr(self.s, "_client_memory_enabled", None) is not False
@@ -5469,7 +5656,7 @@ class QwenDirectLiveAgent:
                             await asyncio.to_thread(clear_legacy_store, Path(self.context.store.path).parent)
                         if item[0] == self.context._rev:
                             self.context._purge_on_exit_prefix = None
-                            self.s._pending_fastbrain_purge = False
+                            self._finish_memory_clear(True)
                             # Clear with the switch still on starts an empty memory.
                             if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self._closed:
                                 self._memory_suspended = False
@@ -5483,7 +5670,7 @@ class QwenDirectLiveAgent:
                         err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
                     )
                     if is_purge:
-                        self.s._pending_fastbrain_purge = True
+                        self._finish_memory_clear(False)
                         from ..server.session import log as session_log
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
@@ -5501,10 +5688,10 @@ class QwenDirectLiveAgent:
                         self.context.store.purge_scope(pending_prefix, vacuum=False)
                     else:
                         await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
-                    self.s._pending_fastbrain_purge = False
+                    self._finish_memory_clear(True)
                 except Exception as exc:
                     self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
-                    self.s._pending_fastbrain_purge = True
+                    self._finish_memory_clear(False)
                     break
         finally:
             self._writer_closing_store = True
@@ -6119,9 +6306,7 @@ class QwenDirectLiveAgent:
             self._clear_in_flight_self_quit()
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
-            self._pending_codex_ask_query = ""
-            self._pending_preflight_decision = None
-            self._pending_awaiting_task_id = ""
+            self._clear_slow_brain_question()
             self._pending_confirm = None
             active_sb = getattr(self.s, "_active_slow_brain_task", None)
             sb_engine = getattr(self.s, "slow_brain_engine", None)
@@ -6298,9 +6483,8 @@ class QwenDirectLiveAgent:
         self._pending_ask_options.clear()
         self._clear_in_flight_self_quit()
         self._awaiting_ask_reply = False
-        self._pending_codex_ask_query = ""
-        self._pending_preflight_decision = None
-        self._pending_awaiting_task_id = ""
+        self._clear_slow_brain_question()
+        self._last_ingested_agent_os_turn = None
         self._pending_confirm = None
         self._checkpoint_paused = False
         self._takeover_paused = False
@@ -6367,9 +6551,7 @@ class QwenDirectLiveAgent:
             self._pending_ask_options.clear()
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
-            self._pending_codex_ask_query = ""
-            self._pending_preflight_decision = None
-            self._pending_awaiting_task_id = ""
+            self._clear_slow_brain_question()
         if self.native_vad:
             self.native_vad.takeover = scope == "input"
         if self.duplex:
@@ -6649,9 +6831,7 @@ class QwenDirectLiveAgent:
             self._clear_in_flight_self_quit()
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
-            self._pending_codex_ask_query = ""
-            self._pending_preflight_decision = None
-            self._pending_awaiting_task_id = ""
+            self._clear_slow_brain_question()
             self._pending_confirm = None
             active_sb = getattr(self.s, "_active_slow_brain_task", None)
             sb_engine = getattr(self.s, "slow_brain_engine", None)
@@ -8575,7 +8755,12 @@ class QwenDirectLiveAgent:
             self._ingest_agent_os_turn(voice_memory_text(turn_query_for_os), source="voice", modality="voice")
         coord_for_fb = getattr(self.s, "coordinator", None)
         views_for_fb = getattr(self.s, "context_views", None)
-        if coord_for_fb is not None and views_for_fb is not None and turn_query_for_os:
+        if (
+            coord_for_fb is not None
+            and views_for_fb is not None
+            and turn_query_for_os
+            and self._can_use_agent_history()
+        ):
             fb_view = views_for_fb.build_fast_brain_view(
                 query_text=turn_query_for_os,
                 since_state_seq=self._last_agent_os_seq,

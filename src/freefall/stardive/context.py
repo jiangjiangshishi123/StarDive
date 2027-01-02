@@ -1404,6 +1404,7 @@ class ColdMemoryStore:
         *,
         encrypt: bool = False,
         encryption_key: bytes | None = None,
+        existing_file: tuple[int, int] | None = None,
         reuse_frames: bool = False,
         max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
@@ -1440,8 +1441,9 @@ class ColdMemoryStore:
                 )
             ):
                 raise OSError("refusing symlink for memory database")
-            db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.name == "posix":
+            if existing_file is None:
+                db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if existing_file is None and os.name == "posix":
                 try:
                     home_resolved = Path.home().resolve()
                     parent_resolved = db_path.parent.resolve()
@@ -1454,8 +1456,19 @@ class ColdMemoryStore:
                         os.chmod(db_path.parent, 0o700)
                 except OSError:
                     pass
-        self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
+        if existing_file is None:
+            self.db = sqlite3.connect(
+                self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False
+            )
+        else:
+            # A deferred clear must never create the missing target or initialize a replacement file.
+            uri = Path(path).absolute().as_uri() + "?mode=rw"
+            self.db = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
         try:
+            if existing_file is not None:
+                info = Path(path).lstat()
+                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != existing_file:
+                    raise OSError("unconfirmed memory file")
             if self.path == ":memory:":
                 self.db.execute("PRAGMA auto_vacuum=FULL;")
                 self.db.execute("PRAGMA cache_size=-4096;")
@@ -3182,7 +3195,7 @@ class ContextManager:
         while len(self._archive_ids) > _ARCHIVE_ID_LIMIT:
             self._archive_ids.popitem(last=False)
 
-    def _hydrate_from_store(self) -> None:
+    def _hydrate_from_store(self, *, strict: bool = False) -> None:
         """Read durable state across all 4 tables for a stable workspace/user scope (strictly read-only)."""
         restored_any = False
         now = time.time()
@@ -3203,7 +3216,11 @@ class ContextManager:
             try:
                 data = json.loads(raw_ckpt)
             except ValueError:
+                if strict:
+                    raise
                 data = {}
+            if strict and not isinstance(data, dict):
+                raise ValueError("invalid memory record")
             if isinstance(data, dict):
                 self._step_counter = max(self._step_counter, int(data.get("step_counter") or 0))
                 if isinstance(data.get("primary_goal"), dict):
@@ -3293,6 +3310,8 @@ class ContextManager:
         try:
             dialogue_row = self.store.read_file_with_ts(self._prefix + DIALOGUE_VFS_PATH)
         except (ValueError, sqlite3.Error):
+            if strict:
+                raise
             dialogue_row = None
         if dialogue_row is not None:
             dlg_text, dlg_ts = dialogue_row
@@ -3300,7 +3319,11 @@ class ContextManager:
                 try:
                     dlg_data = json.loads(dlg_text)
                 except ValueError:
+                    if strict:
+                        raise
                     dlg_data = {}
+                if strict and not isinstance(dlg_data, dict):
+                    raise ValueError("invalid memory record")
                 if isinstance(dlg_data, dict):
                     self._dialogue_turn_seq = max(self._dialogue_turn_seq, int(dlg_data.get("turn_seq") or 0))
                     for item in dlg_data.get("turns") or ():
@@ -3313,6 +3336,8 @@ class ContextManager:
         try:
             ltm_row = self.store.read_file_with_ts(self._prefix + LONG_TERM_MEMORY_VFS_PATH)
         except (ValueError, sqlite3.Error):
+            if strict:
+                raise
             ltm_row = None
         if ltm_row is not None:
             ltm_text, ltm_ts = ltm_row
@@ -3320,6 +3345,9 @@ class ContextManager:
             if not (ltm_ttl > 0 and ltm_ts > 0 and (now - ltm_ts) > ltm_ttl):
                 if self._ltm.load_payload(ltm_text, now=now):
                     restored_any = True
+                elif strict and not isinstance(json.loads(ltm_text), dict):
+                    # Empty or expired entries are valid. A broken payload cannot be overwritten.
+                    raise ValueError("invalid memory record")
 
         if restored_any:
             self._hydrated = True

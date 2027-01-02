@@ -607,7 +607,11 @@
       "id": "CAP-UX-05",
       "area": "ux",
       "rule": "R-PROD-08",
-      "summary": "Single global per-user companion memory store (disabling pauses read/write without wiping; explicit clear button purges).",
+      "summary": "Pausing memory preserves saved data. New Live agents use RAM until the original explicit database and scope can resume. A pause or a request-level restriction isolates the native task through clarification and follow-up, with its own in-memory context, workspace, current approvals and stop controls. Private tasks skip revision learning. Pausing also invalidates pending background memory work. Re-enabling memory never imports this context. Explicit clear purges saved memory.",
+      "brain": {
+        "code": ["src/freefall/server/session.py", "src/freefall/live/qwen_direct.py", "src/freefall/stardive/context.py", "src/freefall/stardive/memory_policy.py", "src/freefall/stardive/agent_os/context_view.py", "src/freefall/stardive/agent_os/conversation.py", "src/freefall/stardive/agent_os/memory_scope.py", "src/freefall/stardive/engines/host.py", "src/freefall/stardive/engines/native/preflight.py", "src/freefall/stardive/engines/native/private_task.py", "src/freefall/stardive/engines/native/engine.py", "src/freefall/stardive/engines/native/skills.py", "src/freefall/stardive/engines/native/context_budget.py"],
+        "tests": ["tests/test_native_private_task.py", "protocol/client-contract/native_private_task_cases.json", "tests/test_explicit_memory_pause.py", "protocol/client-contract/explicit_memory_pause_cases.json"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift"],
