@@ -83,14 +83,38 @@ class PreFlightAlignment:
         coordinator: ConversationCoordinator,
         current_matter_id: str | None = None,
         is_pure_longform: bool = False,
+        allow_history: bool = True,
     ) -> PreFlightDecision:
         cleaned = (utterance or "").strip()
-        eff_matter = current_matter_id if current_matter_id is not None else coordinator.current_matter_id
-        profile = coordinator.store.get_user_profile()
-        style_hint = "、".join(profile.style_preferences[:2]) if profile.style_preferences else ""
-
         if not cleaned:
             return PreFlightDecision(action="clarify_required", question="请告诉我你想让我做什么内容？", reason="empty")
+
+        if not allow_history:
+            # Session-only / memory-disabled isolation: never read UserProfile, USER.md,
+            # or historical matters/artifacts across sessions.
+            if is_pure_longform:
+                return PreFlightDecision(
+                    action="proceed",
+                    resolved_matter_id=None,
+                    style_hint="",
+                    reason="session_only_pure_longform",
+                )
+            if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=False):
+                return PreFlightDecision(
+                    action="clarify_required",
+                    question="好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。",
+                    reason="bare_topic_missing",
+                )
+            return PreFlightDecision(
+                action="proceed",
+                resolved_matter_id=None,
+                style_hint="",
+                reason="session_only_no_history",
+            )
+
+        eff_matter = current_matter_id if current_matter_id is not None else coordinator.current_matter_id
+        profile = coordinator.store.get_user_profile(allow_history=allow_history)
+        style_hint = "、".join(profile.style_preferences[:2]) if profile.style_preferences else ""
 
         # Pure long-form writing skips deliverable scope prompts unless ambiguous artifact reference.
         if is_pure_longform:
