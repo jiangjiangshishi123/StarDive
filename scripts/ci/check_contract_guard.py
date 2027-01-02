@@ -74,6 +74,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/vision.py",
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
+        "src/freefall/stardive/fast_lane.py",
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/native_transcript.py",  # CAP-AUDIO-02: local observation and restricted input checks
         "src/freefall/stardive/no_change.py",
@@ -84,7 +85,8 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/agent_os/models.py",
         "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
-        "src/freefall/stardive/intent.py",  # Shared read-only intent
+        "src/freefall/stardive/intent.py",  # R-G2-08 literal values and independent restrictions
+        "src/freefall/stardive/readonly_guard.py",  # R-G2-08 read-only status checks
         "src/freefall/stardive/engines/__init__.py",
         "src/freefall/stardive/engines/base.py",
         "src/freefall/stardive/engines/codex.py",
