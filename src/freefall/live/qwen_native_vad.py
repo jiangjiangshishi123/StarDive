@@ -1485,6 +1485,7 @@ class QwenNativeVadDuplex:
                         prev.stop_tx()
                 a._interrupt_for_voice(stop=True)
             else:
+                a._stop_pending_resume()
                 a._checkpoint_paused = False
                 a._takeover_paused = False
                 a.context.clear_primary_goal()
@@ -3117,6 +3118,7 @@ class QwenNativeVadDuplex:
                 or bool(c.preempted_fragment)
                 or bool(getattr(a, "_pending_ask_options", ()))
                 or bool(getattr(a, "_awaiting_ask_reply", False))
+                or getattr(a.s, "awaiting_resume_reply", False)
             ):
                 read_extra["wait_for_transcript_s"] = 0.35
             elif self.enable_transcription:

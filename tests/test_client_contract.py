@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from freefall.act import keys as act_keys
@@ -55,6 +56,7 @@ from freefall.config import (
 )
 from freefall.live import seed_trace
 from freefall.server.dispatch import FOCUS_REPORT_LAG_S, WINDOWS_DRIVE_TYPE_CHARS, LiveStep, WireGate, WireSink
+from freefall.stardive.action_barrier import command_ack_timeout_s
 from freefall.types import DisplayGeometry, Frame
 
 CONTRACT_REL = Path("protocol/client-contract")
@@ -283,11 +285,13 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
     expected_files = {
         "error_codes.json",
         "error_feedback_cases.json",
+        "file_fallback_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
         "plan_cases.json",
@@ -496,6 +500,11 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert list(inv["timed_keys_whitelist"]) == list(TIMED_KEYS_WHITELIST)
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
+    win_type = adapt["typing"]["windows"]
+    planned_ms = (WINDOWS_DRIVE_TYPE_CHARS - 1) * win_type["inter_chunk_gap_ms"]
+    assert round(command_ack_timeout_s("type", paced_type_chars=WINDOWS_DRIVE_TYPE_CHARS) * 1000) == (
+        planned_ms + win_type["brain_drive_ack_slack_ms"]
+    )
 
     py_events = sources["py_events"]
     swift_commands = sources["swift_commands"]
@@ -553,7 +562,10 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
     assert f"public static let timedKeysMinMs = {inv['timed_keys_min_ms']}" in swift_commands
     assert f"public static let timedKeysMaxKeyMs = {inv['timed_keys_max_key_ms']:,}".replace(",", "_") in swift_commands
-    assert f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_") in swift_commands
+    assert (
+        f"public static let timedKeysMaxTotalMs = {inv['timed_keys_max_total_ms']:,}".replace(",", "_")
+        in swift_commands
+    )
     assert f"public static let timedKeysMaxConcurrent = {inv['timed_keys_max_concurrent']}" in swift_commands
     assert f"public static let timedKeysMaxSegments = {inv['timed_keys_max_segments']}" in swift_commands
     assert f"TIMED_KEYS_MIN_MS: u64 = {inv['timed_keys_min_ms']}" in rust_lines
@@ -736,6 +748,40 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         else f"LIVE_DEFAULT_CHECKPOINT_SECONDS={LIVE_DEFAULT_CHECKPOINT_SECONDS} != {budget['default_checkpoint_seconds']}",
     )
     tracker.assert_clean()
+
+
+def test_realtime_connection_diagnostics_are_local_and_duration_only():
+    from freefall.agent_trace import filter_diagnostic_log_lines, format_agent_trace, sanitize_agent_trace_line
+
+    cases = _load_json("realtime_connection_cases.json")
+    assert cases["rule"] == "R-TIME-13"
+    lines = cases["accepted"] + cases["rejected"]
+    assert filter_diagnostic_log_lines("\n".join(lines)) == (cases["accepted"], len(cases["rejected"]))
+    for line in cases["accepted"]:
+        assert sanitize_agent_trace_line(line) == line
+    fields = dict(transport_ms=11, session_created_ms=17, config_wait_ms=23, config_ack_ms=60)
+    line = format_agent_trace(ts="2026-01-01T00:00:00Z", agent="stardive", ev="connection", **fields)
+    assert line == cases["accepted"][1]
+    for value in (None, True, -1, "42", 0.5, float("nan"), float("inf"), 10**400):
+        malformed = format_agent_trace(agent="stardive", ev="connection", **(fields | {"config_ack_ms": value}))
+        assert "config_ack_ms=" not in malformed and sanitize_agent_trace_line(malformed) is None
+    assert "transport_ms=" not in format_agent_trace(agent="stardive", ev="timing", **fields)
+    for event in ("step", "turn_end"):
+        record = format_agent_trace(agent="planner", ev=event, dur_ms=9, **fields)
+        assert "dur_ms=9" in record and not any(key in record for key in fields)
+    assert format_agent_trace(agent="planner", ev="connection", **fields) == ""
+    assert (
+        format_agent_trace(
+            agent="stardive",
+            ev="connection",
+            ts="2026-01-01T00:00:00Z",
+            task="synthetic",
+            sid="a123",
+            model="example",
+            **fields,
+        )
+        == line
+    )
 
 
 def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
@@ -1103,6 +1149,72 @@ def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
             if attr in exp and getattr(actual, attr) != exp[attr]:
                 return f"expected {attr}={exp[attr]!r}, got {getattr(actual, attr)!r}"
     return None
+
+
+@pytest.mark.parametrize("platform", ("macos", "windows"))
+@pytest.mark.parametrize("case", _load_json("timed_input_cases.json")["prompt_cases"])
+def test_timed_key_guidance_in_prompt_and_combo_repair(monkeypatch, platform, case):
+    from unittest.mock import AsyncMock
+
+    import brain_host
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.stardive.adapters import qwen_realtime as wire
+    from test_qwen_live_text_input import _make_session
+    from test_stardive_ws_window import _Peer, _Turn
+
+    brain_host.as_brain_host(monkeypatch, platform)
+
+    async def run():
+        session, client = _make_session(monkeypatch, mode=case["mode"])
+        session.platform = platform
+        session.local = False
+        session.capabilities = set(case["capabilities"])
+        peer = _Peer([_Turn("combo\nwait 800\nend\n"), _Turn("done ok\n")])
+        monkeypatch.setattr(wire, "ws_connect", AsyncMock(return_value=peer))
+        agent = session._qwen_text_agent = QwenDirectLiveAgent(
+            session, adapter=wire.QwenRealtimeAdapter("offline"), db_path=":memory:"
+        )
+        monkeypatch.setattr(agent, "_resolve_slow_brain", lambda: None)
+        try:
+            await agent.run_text_once("页面中央是什么？")
+            assert not any(event["type"] == "computer.commands" for event in client.messages)
+            assert sum(e["type"] == "response.create" for e in peer.sent) == 2
+            [header] = [e["session"]["instructions"] for e in peer.sent if e["type"] == "session.update"]
+            _, repair = [e["item"]["content"][0]["text"] for e in peer.sent if e["type"] == "conversation.item.create"]
+            assert "combo_wait_exceeded" in repair
+            for text in (header, agent._effective_base_prompt(voice_turn=True), repair):
+                assert "combo ... end" in text
+                assert ("combo keys" in text) is case["expect_timed"]
+            assert "hold_key MOD" in header and "release_key MOD" in header
+            assert ("hold_key KEY MS" in header) is case["expect_timed"]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_timed_key_prompt_rechecks_session_and_preserves_custom_instructions():
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+    session = SimpleNamespace(platform="macos", cfg=SimpleNamespace(data_dir=""))
+    agent = QwenDirectLiveAgent(session, adapter=SimpleNamespace(), db_path=":memory:")
+    try:
+        assert "combo keys" not in agent.context.system_prompt
+        session.capabilities = {"input.timed_keys.v1"}
+        assert "combo keys" not in agent._effective_base_prompt()
+        session.mode = "drive"
+        assert "combo keys" in agent._effective_base_prompt()
+        session.mode = "background"
+        assert "combo keys" not in agent._effective_base_prompt()
+    finally:
+        agent.context.store.close()
+
+    custom = "Custom instructions / combo keys ... end"
+    agent = QwenDirectLiveAgent(session, adapter=SimpleNamespace(), system_prompt=custom, db_path=":memory:")
+    try:
+        assert agent.context.system_prompt == agent._effective_base_prompt(voice_turn=True) == custom
+    finally:
+        agent.context.store.close()
 
 
 def test_timed_input_cases_match_python_parser():
@@ -1558,6 +1670,20 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
 
 
+def test_live_temporary_ink_uses_only_existing_overlay_events():
+    fixture = _load_json("live_ink_cases.json")
+    validator = Draft202012Validator(SPEC)
+    label, clear = fixture["events"]
+    assert [e["data"]["shape"] for e in (label, clear)] == fixture["interrupted_after_label"]
+    for event in (label, clear):
+        assert event["type"] == "ink.draw"
+        validator.validate(event)
+    assert label["data"]["shape"] == "text"
+    assert label["data"]["coord_space"] == "norm_1000"
+    assert label["data"]["ttl_ms"] > 0
+    assert clear["data"] == {"shape": "clear", "params": {}}
+
+
 def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
     """CAP-UX-06 / R-PROD-20: neither platform unilaterally enables animated action-execution pointer VFX."""
     matrix = json.loads((CONTRACT_DIR / "parity_matrix.json").read_text(encoding="utf-8"))
@@ -1971,16 +2097,25 @@ def test_agent_trace_allowlists_match_swift_diagnostic_report():
     swift_receipts = _extract_swift_string_set(swift_src, "agentTraceReceipts")
     swift_errors = _extract_swift_string_set(swift_src, "agentTraceErrors")
     swift_int_keys = _extract_swift_string_set(swift_src, "agentTraceIntKeys")
-    swift_extra_keys = set(
-        re.findall(
-            r'"([^"]+)"',
-            _extract_swift_bracket_block(
-                swift_src,
-                r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=[\s\S]*?\.union\(\s*\[",
-            ),
-        )
+    swift_connection_ms = _extract_swift_string_set(swift_src, "connectionDurations")
+
+    # Only count unions chained to agentTraceAllKeys, regardless of their order.
+    all_keys = re.search(
+        r"\blet\s+agentTraceAllKeys\s*:\s*Set<String>\s*=\s*Set\(\s*agentTraceEnumValues\.keys\s*\)"
+        r"((?:\s*\.union\(\s*(?:\w+|\[[^\]]*\])\s*\))+)(?!\s*\.)",
+        swift_src,
     )
-    swift_all_keys = set(swift_enums.keys()) | swift_int_keys | swift_extra_keys
+    assert all_keys, "missing or unsupported Swift agentTraceAllKeys initializer"
+    named_sets = set(re.findall(r"\.union\(\s*(\w+)\s*\)", all_keys[1]))
+    assert named_sets == {"agentTraceIntKeys", "connectionDurations"}
+    swift_extra_keys = set(re.findall(r'"([^"]+)"', all_keys[1]))
+    swift_general_keys = set(swift_enums) | swift_int_keys | swift_extra_keys
+    assert swift_connection_ms == set(agent_trace._CONNECTION_MS), (
+        f"connection duration drift: python_only={set(agent_trace._CONNECTION_MS) - swift_connection_ms}, "
+        f"swift_only={swift_connection_ms - set(agent_trace._CONNECTION_MS)}"
+    )
+    assert swift_connection_ms.isdisjoint(swift_general_keys)
+    swift_all_keys = swift_general_keys | swift_connection_ms
 
     # Explicit 1:1 assertions for required diagnostic trace allowlists.
     assert swift_enums["inspect_src"] == set(agent_trace.INSPECT_SOURCES), (

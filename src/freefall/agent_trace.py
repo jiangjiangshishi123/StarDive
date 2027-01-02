@@ -32,7 +32,17 @@ _CLIENT_HIGH_PRIORITY_RE = re.compile(
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
 EVENTS = frozenset(
-    {"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"}
+    {
+        "session_start",
+        "step",
+        "timing",
+        "connection",
+        "tool",
+        "turn_end",
+        "session_end",
+        "speaker_rejected",
+        "voice_context",
+    }
 )
 SPEAKER_REASONS = frozenset(
     {
@@ -318,7 +328,9 @@ _KEY_ORDER: tuple[str, ...] = (
     "jpeg_q",
     "jpeg_sub",
 )
-ALLOWED_KEYS = frozenset(_KEY_ORDER)
+_CONNECTION_MS = ("transport_ms", "session_created_ms", "config_wait_ms", "config_ack_ms")
+_CONNECTION_ORDER = ("ts", "agent", "ev", *_CONNECTION_MS)
+ALLOWED_KEYS = frozenset(_KEY_ORDER + _CONNECTION_MS)
 
 _INT_KEYS = frozenset(
     {
@@ -542,6 +554,8 @@ def _sanitize_field(key: str, value: object) -> str | None:
         s = str(value).strip().lower() if isinstance(value, str) else ""
         allow = _ENUM_KEYS[key]
         return s if s in allow else ("other" if "other" in allow else None)
+    if key in _CONNECTION_MS:
+        return str(value) if type(value) is int and 0 <= value <= 999_999_999 else None
     if key in _INT_KEYS:
         if isinstance(value, bool):
             return None
@@ -587,7 +601,8 @@ def format_agent_trace(**fields: object) -> str:
         fields["ts"] = utc_stamp()
     parts: list[str] = [PREFIX]
     total_len = len(PREFIX)
-    for key in _KEY_ORDER:
+    connection = _sanitize_field("ev", fields.get("ev")) == "connection"
+    for key in _CONNECTION_ORDER if connection else _KEY_ORDER:
         if key not in fields:
             continue
         val = _sanitize_field(key, fields[key])
@@ -598,12 +613,16 @@ def format_agent_trace(**fields: object) -> str:
             continue
         parts.append(token)
         total_len += 1 + len(token)
+    if connection and (len(parts) != len(_CONNECTION_ORDER) + 1 or "agent=stardive" not in parts):
+        return ""
     return " ".join(parts)
 
 
 def emit_agent_trace(sink=None, **fields: object) -> str:
     """Format and write one sanitized ``agent.trace`` line to ``sink`` (default stderr)."""
     line = format_agent_trace(**fields)
+    if not line:
+        return ""
     if sink is None:
         print(line, file=sys.stderr, flush=True)
     else:
@@ -644,6 +663,8 @@ def sanitize_agent_trace_line(line: str) -> str | None:
         # Re-validate structured field types so tampered log lines cannot smuggle prose.
         if key in _ENUM_KEYS and val not in _ENUM_KEYS[key]:
             return None
+        if key in _CONNECTION_MS and not re.fullmatch(r"0|[1-9][0-9]{0,8}", val):
+            return None
         if key in _INT_KEYS and not val.isdigit():
             return None
         if key in ("src", "sent") and not _DIM_RE.fullmatch(val):
@@ -667,6 +688,11 @@ def sanitize_agent_trace_line(line: str) -> str | None:
         seen_keys.add(key)
         clean_tokens.append(f"{key}={val}")
     if "agent" not in seen_keys or "ev" not in seen_keys:
+        return None
+    if "ev=connection" in clean_tokens:
+        if "agent=stardive" not in clean_tokens or seen_keys | {"ts"} != set(_CONNECTION_ORDER):
+            return None
+    elif not seen_keys.isdisjoint(_CONNECTION_MS):
         return None
     return " ".join(clean_tokens)
 

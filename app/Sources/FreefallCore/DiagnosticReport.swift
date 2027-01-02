@@ -570,7 +570,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["stardive", "planner", "seed"],
-        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"],
+        "ev": ["session_start", "step", "timing", "connection", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -646,7 +646,12 @@ public enum DiagnosticReport {
         "post_permission_denied", "timeout", "stuck", "stopped", "unverified", "other",
     ]
 
+    private static let connectionDurations: Set<String> = [
+        "transport_ms", "session_created_ms", "config_wait_ms", "config_ack_ms",
+    ]
+
     private static let agentTraceAllKeys: Set<String> = Set(agentTraceEnumValues.keys)
+        .union(connectionDurations)
         .union(agentTraceIntKeys)
         .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err", "speaker_similarity"])
 
@@ -673,6 +678,8 @@ public enum DiagnosticReport {
             }
             if let allowedEnums = agentTraceEnumValues[key] {
                 guard allowedEnums.contains(val) else { return nil }
+            } else if connectionDurations.contains(key) {
+                guard val.wholeMatch(of: #/0|[1-9][0-9]{0,8}/#) != nil else { return nil }
             } else if agentTraceIntKeys.contains(key) {
                 guard val.allSatisfy(\.isASCII) && val.allSatisfy(\.isNumber) else { return nil }
             } else if key == "src" || key == "sent" {
@@ -701,6 +708,12 @@ public enum DiagnosticReport {
             seen.insert(key)
         }
         guard seen.contains("agent"), seen.contains("ev") else { return nil }
+        if parts.contains("ev=connection") {
+            guard parts.contains("agent=stardive"),
+                  seen.subtracting(["ts", "agent", "ev"]) == connectionDurations else { return nil }
+        } else if !seen.isDisjoint(with: connectionDurations) {
+            return nil
+        }
         return line
     }
 
