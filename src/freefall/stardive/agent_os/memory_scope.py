@@ -383,6 +383,23 @@ class MemoryScopeManager:
         return ev is not None
 
 
+_LOCAL_DIGEST = "本地事件摘录（按时间顺序）：\n"
+
+
+def summary_excerpt(summary: str, limit: int) -> str:
+    """Keep the first constraint and newest revisions in a long chronological local digest."""
+    gap = "\n…\n"
+    budget = limit - len(_LOCAL_DIGEST) - len(gap)
+    if budget <= 0 or len(summary) <= limit or not summary.startswith(_LOCAL_DIGEST):
+        return summary[: max(0, limit)]
+    body = summary.removeprefix(_LOCAL_DIGEST).replace(gap, "\n")
+    head = body.partition("\n")[0][: budget // 3]
+    tail = body[-(budget - len(head)) :]
+    if "\n" in tail:
+        tail = tail.partition("\n")[2]
+    return _LOCAL_DIGEST + head + gap + tail
+
+
 class DeepSeekMemoryConsolidator:
     """Async DeepSeek sidecar that summarizes matter history with `covered_seq` + `privacy_epoch` fencing.
 
@@ -395,10 +412,12 @@ class DeepSeekMemoryConsolidator:
         *,
         summarize_fn: Callable[[str, str, list[dict[str, Any]]], Awaitable[str] | str] | None = None,
         model_spec: str = "deepseek:deepseek-chat",
+        config: Any | None = None,
     ) -> None:
         self.store = store
         self._summarize_fn = summarize_fn
         self.model_spec = model_spec
+        self._config = config
 
     async def consolidate_matter(self, matter_id: str) -> bool:
         """Incrementally summarize events after `summary_covered_seq` with privacy_epoch fencing."""
@@ -447,24 +466,24 @@ class DeepSeekMemoryConsolidator:
         existing_summary: str,
         events: list[dict[str, Any]],
     ) -> str:
-        """Call DeepSeek via StarDive's provider layer when configured; fail safely to local digest."""
+        """Call DeepSeek (or configured Raixis/slow-brain provider on official builds); fail safely to local digest."""
+        prompt = (
+            "你是 StarDive 记忆整理助手。请把已有摘要和新增事实事件合并为简洁、客观的 Markdown 背景摘要。"
+            "只保留明确事实、数字、决策、产出物版本与已验证修改；绝不记录密码/验证码/密钥，绝不编造。"
+        )
+        body = (
+            f"事项：{matter_title}\n"
+            f"已有摘要：\n{existing_summary or '（无）'}\n\n"
+            f"新增事件：\n{events}"
+        )
         try:
             from freefall.config import load_config
             from freefall.providers import get_provider
             from freefall.providers.base import Message
 
-            cfg = load_config()
+            cfg = self._config if self._config is not None else load_config()
             provider = get_provider(self.model_spec, cfg)
             if not getattr(provider, "key_missing", True) and callable(getattr(provider, "stream", None)):
-                prompt = (
-                    "你是 StarDive 记忆整理助手。请把已有摘要和新增事实事件合并为简洁、客观的 Markdown 背景摘要。"
-                    "只保留明确事实、数字、决策、产出物版本与已验证修改；绝不记录密码/验证码/密钥，绝不编造。"
-                )
-                body = (
-                    f"事项：{matter_title}\n"
-                    f"已有摘要：\n{existing_summary or '（无）'}\n\n"
-                    f"新增事件：\n{events}"
-                )
                 chunks: list[str] = []
                 async with asyncio.timeout(25.0):
                     async for delta in provider.stream(
@@ -476,11 +495,51 @@ class DeepSeekMemoryConsolidator:
                 text = "".join(chunks).strip()
                 if text:
                     return text
+
+            # Fallback for official Raixis-only builds (no standalone DEEPSEEK_API_KEY)
+            # or custom slow-brain providers: route via unified tool_stream client.
+            from freefall.providers.tool_stream import (
+                AgentMessage,
+                TaskRoutingHint,
+                TextDelta,
+                resolve_tool_model_client,
+            )
+
+            client = resolve_tool_model_client(cfg)
+            inner = getattr(client, "_provider", None)
+            has_creds = bool(
+                getattr(client, "api_key", "")
+                or (inner is not None and not getattr(inner, "key_missing", True))
+                or getattr(client, "provider_name", "") == "raixis"
+            )
+            if has_creds:
+                raixis_ready = True
+                if getattr(client, "provider_name", "") == "raixis":
+                    from freefall import raixis_auth
+
+                    raixis_ready = bool(raixis_auth.is_logged_in())
+                if raixis_ready:
+                    chunks = []
+                    async with asyncio.timeout(25.0):
+                        async for ev in client.stream_turn(
+                            [AgentMessage(role="system", content=prompt), AgentMessage(role="user", content=body)],
+                            tools=(),
+                            max_tokens=900,
+                            routing_hint=TaskRoutingHint(task_kind="memory_consolidate", complexity="simple"),
+                        ):
+                            if isinstance(ev, TextDelta) and ev.text:
+                                chunks.append(ev.text)
+                    text = "".join(chunks).strip()
+                    if text:
+                        return text
         except Exception as exc:
             _log.debug("deepseek_consolidate_fallback err=%s", type(exc).__name__)
 
-        # Deterministic offline fallback digest
-        lines: list[str] = [existing_summary.strip()] if existing_summary.strip() else []
+        # Deterministic offline fallback digest preserving original leading constraint + newest revisions
+        existing_body = existing_summary.strip()
+        if existing_body.startswith(_LOCAL_DIGEST.strip()):
+            existing_body = existing_body.removeprefix(_LOCAL_DIGEST.strip()).strip()
+        lines: list[str] = [existing_body] if existing_body else []
         for ev in events:
             kind = ev["kind"]
             payload = ev["payload"]
@@ -490,7 +549,10 @@ class DeepSeekMemoryConsolidator:
                 lines.append(f"- 已验证改动（{payload.get('before_ref', '')}→{payload.get('after_ref', '')}）：{payload['summary']}")
             elif kind == "artifact_registered" and payload.get("ref"):
                 lines.append(f"- 产出物 `{payload['ref']}`：{payload.get('title', '')}")
-        return "\n".join(lines[-40:]).strip()
+        if not lines:
+            return ""
+        digest = _LOCAL_DIGEST + "\n".join(lines).strip()
+        return summary_excerpt(digest, 4000).strip()
 
 
 class AgentOSConsolidationScheduler:

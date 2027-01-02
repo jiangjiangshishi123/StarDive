@@ -47,7 +47,7 @@ def _safe_ws_op(msg: object) -> str:
         return type(msg).__name__
     try:
         parsed = json.loads(msg)
-    except ValueError:
+    except (ValueError, RecursionError):
         return "invalid_json"
     if isinstance(parsed, dict):
         kind = parsed.get("type")

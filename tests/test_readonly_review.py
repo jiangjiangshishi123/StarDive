@@ -68,14 +68,17 @@ def test_split_voice_values_keep_their_role_and_independent_limits(parts, readon
 
 
 @pytest.mark.parametrize(
-    ("parts", "secret"),
+    ("parts", "sensitive", "secret"),
     [
-        (("请检查标题，然后输入“删", "除，不要操作”。"), False),
-        (("请检查标题，然后输入“验", "证。", "码 000000，不要操作”。"), True),
+        # CAP-AGENTOS-04 distinguishes soft deletion from irreversible deletion.
+        (("请检查标题，然后输入“删", "除，不要操作”。"), False, False),
+        (("请检查标题，然后输入“永久删", "除，不要操作”。"), True, False),
+        (("请检查标题，然后输入“转", "账，不要操作”。"), True, False),
+        (("请检查标题，然后输入“验", "证。", "码 000000，不要操作”。"), True, True),
     ],
 )
-def test_quoted_input_keeps_sensitive_and_secret_checks(parts, secret):
-    assert analyze_fragment_safety(*parts) == (False, True, secret)
+def test_quoted_input_keeps_sensitive_and_secret_checks(parts, sensitive, secret):
+    assert analyze_fragment_safety(*parts) == (False, sensitive, secret)
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows"])
