@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
@@ -2708,6 +2708,8 @@ class QwenDirectLiveAgent:
         self._ink_line = 0
         self.job: asyncio.Task[None] | None = None
         self.turn: asyncio.Task[None] | None = None
+        # Session-local categories only. Keep them out of traces, wire messages and persistence.
+        self.native_input_counts: Counter[str] = Counter()
         self.stats: dict[str, Any] = {
             "turns": 0,
             "steps": 0,
@@ -2840,6 +2842,11 @@ class QwenDirectLiveAgent:
                 with suppress(BaseException):
                     await cancel_waiter
         return ""
+
+    @staticmethod
+    def _restricted_voice_input(fragment: str, text: str) -> bool:
+        readonly, sensitive, secret, _ = _classify_spend_or_delete_kind(fragment, text)
+        return readonly or sensitive or secret or is_abort_phrase(text) or is_user_meta_complaint_to_ai(text)
 
     def _mark_recent_sensitive(
         self, kind: Literal["spend", "delete"], *, now: float | None = None
@@ -8374,6 +8381,8 @@ class QwenDirectLiveAgent:
             )
         )
         check_voice = bool(audio_pcm and not text_input and pending_confirm_for_turn is None)
+        # The original voice turn owns this evidence even on manual visual steps.
+        input_transcript = getattr(native_vad_turn, "input_transcript", None) if not text_input else None
         reference = ""
         if audio_pcm:
             if check_voice and self._voice_question and not native_vad_turn:
@@ -10993,6 +11002,21 @@ class QwenDirectLiveAgent:
                 deferred_label_id: int | None = None
                 draws_before_label = self.stats["draws_emitted"]
 
+                async def ask_voice_question(verb: str, reason: str, executed=executed) -> None:
+                    nonlocal control, replied_this_step
+                    control = "asked"
+                    executed.append(f"{verb}->{reason}")
+                    self._emit_diag_trace(ev="voice_context", turn=self.stats["turns"], intent=reason)
+                    question = {
+                        "extra_action": "还需要我做什么？",
+                        "missing_object": "你想操作哪个对象？",
+                        "weak_audio": "我没听清，可以再说一遍吗？",
+                        "target_conflict": "请再说一下要打开的应用名，好吗？",
+                    }[reason]
+                    self._voice_question = question
+                    await self._emit_reply(question, text_input=False, kind="question")
+                    replied_this_step = True
+
                 async def consume(
                     events,
                     *,
@@ -11222,6 +11246,31 @@ class QwenDirectLiveAgent:
                                 blocked_reason = "scope_changed"
                                 control = "cancelled"
                                 return
+                        # Ordinary voice actions keep the existing pipeline. Only a known
+                        # restriction can turn uncertain attribution into a repetition request.
+                        if (
+                            native_vad_turn is not None
+                            and input_transcript is not None
+                            and input_transcript.applies(ev.command)
+                        ):
+                            evidence_text = (native_vad_turn.transcript or native_vad_turn.transcript_partial).strip()
+                            actions = ev.command.args["actions"] if ev.command.verb == "combo" else (ev.command,)
+                            restricted = (
+                                readonly_intent
+                                or sensitive_intent
+                                or getattr(self.s, "readonly_mode", False)
+                                or self._active_recent_sensitive_kind() is not None
+                                or (
+                                    evidence_text != voice_live_text
+                                    and self._restricted_voice_input(native_vad_turn.preempted_fragment, evidence_text)
+                                )
+                                or any(a.verb == "type" and contains_sensitive_secret(a.args["text"]) for a in actions)
+                            )
+                            if input_transcript.should_ask(
+                                ev.command, restricted=restricted, counts=self.native_input_counts
+                            ):
+                                await ask_voice_question(ev.command.verb, "weak_audio")
+                                return
                         if step_crop_region is not None and _is_roi_fullscreen_coord_echo(
                             ev.command,
                             roi_origin_global_point,
@@ -11297,18 +11346,7 @@ class QwenDirectLiveAgent:
                                 ),
                             )
                             if reason:
-                                control = "asked"
-                                executed.append(f"{cmd.verb}->{reason}")
-                                self._emit_diag_trace(ev="voice_context", turn=self.stats["turns"], intent=reason)
-                                question = {
-                                    "extra_action": "还需要我做什么？",
-                                    "missing_object": "你想操作哪个对象？",
-                                    "weak_audio": "我没听清，可以再说一遍吗？",
-                                    "target_conflict": "请再说一下要打开的应用名，好吗？",
-                                }[reason]
-                                self._voice_question = question
-                                await self._emit_reply(question, text_input=False, kind="question")
-                                replied_this_step = True
+                                await ask_voice_question(cmd.verb, reason)
                                 return
                         if step_crop_active:
                             step_remapped_lines.append(cmd.raw)

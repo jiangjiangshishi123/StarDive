@@ -17,6 +17,7 @@ Run the three contract test suites directly from the repo root:
 | File | Purpose | Runners |
 | --- | --- | --- |
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
+| `native_voice_input_cases.json` | Session-only transcript observations for ordinary input and repetition for restricted turns without reliable evidence (`CAP-AUDIO-02` / `R-AUDIO-02`) | Python (`test_native_voice_input.py`), Swift and Rust (question decoding) |
 | `live_step_cause_cases.json` | Optional Live timing causes and rejected private or unallowlisted fields (`CAP-DIAG-01` / `R-TIME-12`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `realtime_connection_cases.json` | Local connection timing records and rejected fields (`CAP-DIAG-02` / `R-TIME-13`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |

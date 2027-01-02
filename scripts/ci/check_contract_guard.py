@@ -74,6 +74,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/native_transcript.py",  # CAP-AUDIO-02: local observation and restricted input checks
         "src/freefall/stardive/no_change.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "rule": "R-AUDIO-02",
+  "question": {
+    "type": "live.transcript", "id": "evt_repeat", "session": "s_test", "ts": 2.0,
+    "data": { "role": "agent", "kind": "question", "final": true, "text": "我没听清，可以再说一遍吗？" }
+  },
+  "cases": [
+    { "id": "missing", "expect": "dispatch" },
+    { "id": "preview", "expect": "ask" },
+    { "id": "partial", "expect": "ask" },
+    { "id": "another_commit_after_done", "expect": "dispatch" },
+    { "id": "another_response_after_done", "expect": "dispatch" },
+    { "id": "failed", "expect": "dispatch" },
+    { "id": "blank", "expect": "dispatch" },
+    { "id": "malformed", "expect": "dispatch" },
+    { "id": "unidentified", "expect": "dispatch" },
+    { "id": "missing_after_done", "expect": "dispatch" },
+    { "id": "blank_id", "expect": "dispatch" },
+    { "id": "numeric_id", "expect": "dispatch" },
+    { "id": "other_item", "expect": "dispatch" },
+    { "id": "uncommitted", "expect": "dispatch" },
+    { "id": "two_items", "expect": "dispatch" },
+    { "id": "conflicting_completion", "expect": "ask" },
+    { "id": "second_onset", "expect": "dispatch" },
+    { "id": "other_response", "expect": "dispatch" },
+    { "id": "veto_rewritten", "expect": "ask" },
+    { "id": "veto_replaced_final", "expect": "ask" },
+    { "id": "sensitive_rewritten", "expect": "ask" },
+    { "id": "sensitive_missing_id", "expect": "ask" },
+    { "id": "readonly_missing_id", "expect": "ask" },
+    { "id": "current", "expect": "dispatch" },
+    { "id": "current_response", "expect": "dispatch" },
+    { "id": "precommit", "expect": "dispatch" },
+    { "id": "current_after_done", "expect": "dispatch" },
+    { "id": "readonly_after_done", "expect": "readonly" },
+    { "id": "off", "expect": "dispatch" },
+    { "id": "rejected", "expect": "dispatch" }
+  ]
+}

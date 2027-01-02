@@ -855,6 +855,26 @@
       }
     },
     {
+      "id": "CAP-AUDIO-02",
+      "area": "audio",
+      "rule": "R-AUDIO-02",
+      "summary": "Count potential repetitions once per ordinary native voice turn in memory. Retain all existing checks. When a known restriction lacks attributable evidence, stop before any eligible batch prefix and ask for repetition.",
+      "brain": {
+        "code": ["src/freefall/stardive/native_transcript.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_native_voice_input.py", "tests/test_bench_native_transcript.py", "tests/test_qwen_native_vad.py", "tests/test_voice_pause_decoupled_task.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["tests/test_native_voice_input.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["tests/test_native_voice_input.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-AX-INSPECT-01",
       "area": "protocol",
       "rule": "R-AX-INSPECT-01",

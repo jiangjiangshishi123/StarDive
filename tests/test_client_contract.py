@@ -290,6 +290,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "no_change_completion_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
+        "native_voice_input_cases.json",
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",

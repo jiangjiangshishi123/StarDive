@@ -48,6 +48,7 @@ from freefall.stardive.adapters.qwen_realtime import (
 )
 from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.arbiter import BargeInArbiter
+from freefall.stardive.native_transcript import NativeInputTranscript
 from freefall.stardive.audio import CHUNK_BYTES, SAMPLE_RATE, is_filler_transcript, pcm_rms
 from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.stardive.context import contains_sensitive_secret
@@ -311,6 +312,7 @@ class NativeVoiceTurn:
     sent_cursor: tuple[Any, Any, tuple[int, int]] | None = None
     transcript: str = ""
     transcript_partial: str = ""
+    input_transcript: NativeInputTranscript | None = None
     output_ids: set[str] = field(default_factory=set)
     response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
@@ -3013,6 +3015,10 @@ class QwenNativeVadDuplex:
             prep_ws = prep.get("ws") if isinstance(prep, dict) else getattr(prep, "ws", None)
             if prep_ws is not None:
                 c.session_ws = prep_ws
+            if isinstance(prep, dict):
+                input_transcript = prep.get("input_transcript")
+                if isinstance(input_transcript, NativeInputTranscript):
+                    c.input_transcript = input_transcript
 
             async def _arm_eof_watchdog() -> None:
                 nonlocal eof_watchdog
@@ -3182,10 +3188,21 @@ class QwenNativeVadDuplex:
                 c.stop_tx()
                 self._enqueue_for_execution(c)
 
+            def _remember_restriction(previous: str, incoming: str) -> None:
+                # Preserve only the veto, never an extra copy of a rewritten preview.
+                evidence = c.input_transcript
+                # A growing partial can end inside a quoted value. Let the
+                # complete utterance classify it, without rescanning each prefix.
+                if evidence is None or not previous or evidence.prior_restriction or incoming.startswith(previous):
+                    return
+                evidence.prior_restriction = a._restricted_voice_input(c.preempted_fragment, previous)
+
             def _on_transcript_delta(preview: str) -> None:
+                _remember_restriction(c.transcript_partial, preview)
                 c.transcript_partial = preview
 
             def _on_transcript_completed(text: str) -> None:
+                _remember_restriction(c.transcript or c.transcript_partial, text)
                 c.transcript = text
 
             def _on_delta(delta: str) -> None:
