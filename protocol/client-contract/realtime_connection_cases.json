@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "rule": "R-TIME-13",
+  "accepted": [
+    "agent.trace agent=stardive ev=timing prep_ms=7",
+    "agent.trace ts=2026-01-01T00:00:00Z agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60",
+    "agent.trace agent=stardive ev=connection transport_ms=0 session_created_ms=0 config_wait_ms=0 config_ack_ms=999999999"
+  ],
+  "rejected": [
+    "agent.trace agent=stardive ev=connection",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23",
+    "agent.trace agent=stardive ev=timing transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60",
+    "agent.trace agent=planner ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60 sid=1234",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60 task=example",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60 model=private",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60 transport_ms=5",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=60 detail=private",
+    "agent.trace agent=stardive ev=connection transport_ms=-1 session_created_ms=17 config_wait_ms=23 config_ack_ms=60",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=1000000000 config_wait_ms=23 config_ack_ms=60",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=3.5 config_ack_ms=60",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=zero",
+    "agent.trace agent=stardive ev=connection transport_ms=11 session_created_ms=17 config_wait_ms=23 config_ack_ms=６０"
+  ]
+}

@@ -14,6 +14,7 @@ _OFFICE = {
 }
 _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _XML_LIMIT = 4 << 20
+_WORKSHEET_LIMIT = 4
 
 
 def _xml(archive: ZipFile, name: str) -> ET.Element:
@@ -61,7 +62,30 @@ def _slide_has_content(package: ZipFile, name: str, slide: ET.Element) -> bool:
     return False
 
 
-def _office(path: Path, main: str, root: str, kind: str) -> bool:
+def _workbook_has_content(package: ZipFile, worksheets: list[str], blank_template: bool) -> bool:
+    # All samples together have the same byte budget as the original single
+    # worksheet. A style on an otherwise empty cell is not data.
+    remaining = _XML_LIMIT
+    for name in worksheets:
+        info = package.getinfo(name)
+        remaining -= max(info.file_size, info.compress_size)
+        if remaining < 0:
+            return False
+        sheet = _xml(package, name)
+        data = sheet.find("{*}sheetData")
+        if sheet.tag.split("}")[-1] != "worksheet" or data is None:
+            return False
+        if blank_template:
+            return True
+        for cell in data.iterfind("{*}row/{*}c"):
+            if any((node.text or "").strip() for node in cell if node.tag.split("}")[-1] in ("v", "f")):
+                return True
+            if any((node.text or "").strip() for node in cell.iterfind("{*}is//{*}t")):
+                return True
+    return False
+
+
+def _office(path: Path, main: str, root: str, kind: str, blank_template: bool) -> bool:
     # Bound the central directory before ZipFile allocates its member table.
     # Unsupported ZIP64 or commented archives remain unverified.
     with path.open("rb") as stream:
@@ -99,27 +123,35 @@ def _office(path: Path, main: str, root: str, kind: str) -> bool:
                     or body.find(".//{*}drawing") is not None
                 )
 
-            # Check referenced members and sample the first slide/sheet within a fixed read budget.
+            # Validate every referenced member before sampling any content.
+            # A chartsheet is a legitimate tab, but cannot attest worksheet data.
             folder, filename = main.split("/")
             ref, part = ("sldId", "slide") if root == "presentation" else ("sheet", "worksheet")
-            targets = {
-                r.get("Id"): r.get("Target", "")
-                for r in _xml(package, f"{folder}/_rels/{filename}.rels")
-                if r.get("Type") == f"{_REL}/{part}" and r.get("TargetMode") != "External"
-            }
-            first = ""
-            for item in doc.iterfind(f".//{{*}}{ref}"):
-                target = targets[item.attrib[f"{{{_REL}}}id"]]
-                name = _member(folder, target)
-                if not name.startswith(f"{folder}/{part}s/") or not package.getinfo(name).file_size:
+            kinds = {f"{_REL}/{part}": part}
+            if part == "worksheet":
+                kinds[f"{_REL}/chartsheet"] = "chartsheet"
+            targets: dict[str, tuple[str, str]] = {}
+            for link in _xml(package, f"{folder}/_rels/{filename}.rels"):
+                relation = kinds.get(link.get("Type", ""))
+                if relation is None:
+                    continue
+                rid = link.attrib["Id"]
+                if rid in targets or link.get("TargetMode", "Internal") != "Internal":
                     return False
-                first = first or name
-            if not first:
+                targets[rid] = (relation, link.attrib["Target"])
+            members: list[str] = []
+            for item in doc.iterfind(f".//{{*}}{ref}"):
+                relation, target = targets[item.attrib[f"{{{_REL}}}id"]]
+                name = _member(folder, target)
+                if not name.startswith(f"{folder}/{relation}s/") or not package.getinfo(name).file_size:
+                    return False
+                if relation == part and len(members) < _WORKSHEET_LIMIT:
+                    members.append(name)
+            if not members:
                 return False
-            body = _xml(package, first)
             if part == "slide":
-                return _slide_has_content(package, first, body)
-            return body.find("{*}sheetData/{*}row/{*}c") is not None
+                return _slide_has_content(package, members[0], _xml(package, members[0]))
+            return _workbook_has_content(package, members, blank_template)
 
 
 def _pdf(path: Path) -> bool:
@@ -173,12 +205,12 @@ def _pdf(path: Path) -> bool:
         return False
 
 
-def document_structure_matches(path: Path) -> bool:
+def document_structure_matches(path: Path, *, blank_template: bool = False) -> bool:
     """Check structural evidence only. This does not grade content or guarantee rendering."""
     suffix = path.suffix.lower()
     try:
         if suffix in _OFFICE:
-            return _office(path, *_OFFICE[suffix])
+            return _office(path, *_OFFICE[suffix], blank_template=blank_template)
         if suffix == ".pdf":
             return _pdf(path)
         return True

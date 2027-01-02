@@ -9,11 +9,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from freefall.commands import parse_line
-from freefall.safety.gate import SafetyGate
+from freefall.commands import MUTATING, Command, parse_line
+from freefall.safety.gate import SafetyGate, Verdict
 from freefall.stardive.agent_os.context_view import SlowBrainContextView
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
-from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState, TaskRecord
+from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState, TaskRecord, evidence_from_receipt
 
 
 @dataclass(frozen=True)
@@ -61,8 +61,16 @@ class EngineTaskResult:
     evidence_state: EvidenceState = EvidenceState.UNKNOWN
     error: str = ""
     changed_files: int = 0
+    desktop_verified: bool = False
 
     def message(self) -> str:
+        if (
+            self.status == "completed"
+            and self.evidence_state == EvidenceState.VERIFIED
+            and self.desktop_verified
+            and not self.artifacts
+        ):
+            return self.final_text or "已核实本次桌面操作。"
         if self.status == "completed" and self.evidence_state == EvidenceState.VERIFIED and self.artifacts:
             lines = [f"- `{a.ref}` {a.title} ({a.location})" for a in self.artifacts]
             return "\n\n".join(filter(None, (self.final_text, "已核实产出物：\n" + "\n".join(lines))))
@@ -83,7 +91,11 @@ class EngineTaskResult:
             status=self.status,
             evidence_state=self.evidence_state,
             engine_thread_id=self.thread_id or task.engine_thread_id,
-            milestone=(self.final_text[:200] or "文件交付已核实") if self.status == "completed" else self.message(),
+            milestone=(
+                self.final_text[:200] or ("本次桌面操作已核实" if self.desktop_verified else "文件交付已核实")
+                if self.status == "completed"
+                else self.message()
+            ),
         )
 
 
@@ -97,6 +109,17 @@ def sha256_file(path: Path) -> str:
         while chunk := fh.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def same_task_run(saved: TaskRecord, task: TaskRecord) -> bool:
+    return (
+        saved.task_id == task.task_id
+        and saved.run_id == task.run_id
+        and saved.matter_id == task.matter_id
+        and saved.target_id == task.target_id
+        and saved.target_generation == task.target_generation
+        and saved.privacy_epoch == task.privacy_epoch
+    )
 
 
 class ObservedDesktopToolGate:
@@ -131,6 +154,8 @@ class ObservedDesktopToolGate:
         under: str = "",
         idempotent: bool = False,
         executor: Callable[[str], Awaitable[tuple[bool, str]]],
+        confirm_override: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
+        consume_on_mutation: bool = False,
     ) -> tuple[EvidenceState, str]:
         """Validate observation lease, write lock, replay fence, and payment_only safety before acting."""
         if self.is_run_revoked(run_id):
@@ -150,6 +175,25 @@ class ObservedDesktopToolGate:
         if not obs_ok:
             return EvidenceState.NOT_EXECUTED, obs_reason
 
+        owner = self.coord.store.get_task(task_id)
+        epoch = self.coord.store.privacy_epoch()
+
+        def current() -> bool:
+            if self.is_run_revoked(run_id) or self.coord.store.privacy_epoch() != epoch:
+                return False
+            saved = self.coord.store.get_task(task_id)
+            if owner is None:
+                return saved is None
+            return (
+                owner.run_id == run_id
+                and owner.target_id == target_id
+                and owner.privacy_epoch == epoch
+                and saved is not None
+                and same_task_run(saved, owner)
+            )
+
+        if not current():
+            return EvidenceState.NOT_EXECUTED, "run_revoked"
         if not self.coord.write_lease.acquire(task_id, run_id):
             return EvidenceState.NOT_EXECUTED, "desktop_write_lease_busy"
 
@@ -159,9 +203,12 @@ class ObservedDesktopToolGate:
             except Exception:
                 return EvidenceState.NOT_EXECUTED, "bad_command"
             verdict = await self.safety_gate.assess(cmd, under=under)
+            if not current():
+                return EvidenceState.NOT_EXECUTED, "run_revoked"
             if verdict.action == "deny":
                 self.coord.record_action_evidence(
                     task_id=task_id,
+                    expected_privacy_epoch=epoch,
                     action_key=action_key,
                     action_summary=dsl_line,
                     evidence_state=EvidenceState.DENIED,
@@ -169,32 +216,56 @@ class ObservedDesktopToolGate:
                 )
                 return EvidenceState.DENIED, verdict.reason
             if verdict.action == "confirm":
-                if self.safety_gate.confirm is None:
+                confirm_fn = confirm_override if confirm_override is not None else self.safety_gate.confirm
+                if confirm_fn is None:
                     self.coord.record_action_evidence(
                         task_id=task_id,
+                        expected_privacy_epoch=epoch,
                         action_key=action_key,
                         action_summary=dsl_line,
                         evidence_state=EvidenceState.DENIED,
                         detail=verdict.reason,
                     )
                     return EvidenceState.DENIED, f"confirm_required:{verdict.reason}"
-                approved = await self.safety_gate.confirm(cmd, verdict)
+                approved = await confirm_fn(cmd, verdict)
+                if not current():
+                    return EvidenceState.NOT_EXECUTED, "run_revoked"
                 if not approved:
                     self.coord.record_action_evidence(
                         task_id=task_id,
+                        expected_privacy_epoch=epoch,
                         action_key=action_key,
                         action_summary=dsl_line,
                         evidence_state=EvidenceState.DENIED,
                         detail="denied_by_user",
                     )
                     return EvidenceState.DENIED, "denied_by_user"
+                recheck_ok, recheck_reason = self.coord.validate_observation(
+                    observation_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    target_id=target_id,
+                    current_window_identity=current_window_identity,
+                    max_age_s=75.0,
+                )
+                if not recheck_ok:
+                    return EvidenceState.NOT_EXECUTED, recheck_reason
+
+            if not current():
+                return EvidenceState.NOT_EXECUTED, "run_revoked"
 
             ok, receipt = await executor(dsl_line)
-            from freefall.stardive.agent_os.models import evidence_from_receipt
+            if consume_on_mutation and cmd.verb in MUTATING:
+                self.coord.consume_observation(observation_id)
+            if not current():
+                # Dispatch already happened. Never claim it was not executed
+                # or attach the old receipt to a replacement with the same ID.
+                return EvidenceState.UNKNOWN, "run_revoked"
 
-            state = evidence_from_receipt(ok=ok, receipt=receipt)
+            state = evidence_from_receipt(ok=ok, receipt=receipt, error=("" if ok else receipt))
             self.coord.record_action_evidence(
                 task_id=task_id,
+                expected_privacy_epoch=epoch,
                 action_key=action_key,
                 action_summary=dsl_line,
                 evidence_state=state,

@@ -228,6 +228,62 @@
       "snapshot": { "role": "AXButton", "title": "消费明细" },
       "for_return_submit": false,
       "expect_risk": false
+    },
+    {
+      "id": "AXG-29/zh-gift-image-card-context-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXImage", "card_context": "亲吻 99钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-30/zh-gift-static-text-card-context-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXStaticText", "title": "亲吻", "card_context": "亲吻 99钻" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-31/zh-semi-group-card-context-gift-send-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXGroup", "identifier": "semi-btn-content", "card_context": "赠送" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-32/zh-cancel-button-isolated-from-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "取消", "card_context": "亲吻 99钻 赠送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-33/zh-text-field-isolated-from-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXTextField", "card_context": "亲吻 99钻 赠送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-34/zh-card-context-balance-and-disclaimer-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXGroup", "card_context": "余额 450 钻石 理性消费" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-35/zh-named-edit-button-without-card-context-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "编辑" },
+      "for_return_submit": false,
+      "expect_risk": false
     }
   ]
 }

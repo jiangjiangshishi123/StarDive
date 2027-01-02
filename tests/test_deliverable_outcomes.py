@@ -337,6 +337,7 @@ def test_text_does_not_accept_unowned_or_unverified_delivery(monkeypatch, tmp_pa
 def test_text_clarification_is_waiting_not_done(monkeypatch, tmp_path):
     async def run():
         agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        agent.s.set_memory("", enabled=True)
         coord = agent.s.coordinator
         coord.store.upsert_matter(matter_id="M", title="季度项目")
         coord.set_current_matter("M")
@@ -389,6 +390,7 @@ def test_native_voice_does_not_replay_or_archive_discarded_output(monkeypatch, t
             engine = CodexSlowBrainEngine(agent.s.coordinator, client_factory=lambda wd: rpc)
             _attach(agent, tmp_path, engine)
             if question:
+                agent.s.set_memory("", enabled=True)
                 coord = agent.s.coordinator
                 coord.store.upsert_matter(matter_id="M", title="季度项目")
                 coord.set_current_matter("M")
@@ -643,6 +645,7 @@ def test_incomplete_or_mismatched_rpc_ids_do_not_attest_delivery(coord, tmp_path
 def test_only_authorized_resume_creates_a_new_owned_version(monkeypatch, tmp_path):
     async def run():
         agent, ws, engine = _text_agent(monkeypatch, tmp_path)
+        agent.s.set_memory("", enabled=True)
         coord = agent.s.coordinator
         coord.store.upsert_matter(matter_id="M", title="季度项目")
         coord.set_current_matter("M")

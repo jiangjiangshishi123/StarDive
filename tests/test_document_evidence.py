@@ -121,3 +121,60 @@ def test_pdf_without_a_readable_page_is_not_delivery(tmp_path, content):
     file = tmp_path / "missing.pdf"
     file.write_bytes(content)
     assert not document_structure_matches(file)
+
+
+def _workbook(path, sheets):
+    """Build worksheet and chartsheet relationships in workbook order."""
+    with ZipFile(io.BytesIO(document_bytes(".xlsx"))) as src, ZipFile(path, "w", ZIP_DEFLATED) as out:
+        out.writestr("_rels/.rels", src.read("_rels/.rels"))
+        types = src.read("[Content_Types].xml").decode().split('<Override PartName="/xl/worksheets')[0]
+        refs, links = [], []
+        for number, content in enumerate(sheets, 1):
+            kind = "chartsheet" if content in {"chart", "outside"} else "worksheet"
+            part = f"{kind}s/sheet{number}.xml"
+            refs.append(f'<sheet name="Sheet{number}" sheetId="{number}" r:id="r{number}"/>')
+            mode = ' TargetMode="External"' if content == "outside" else ""
+            links.append(f'<Relationship Type="{_REL}/{kind}" Id="r{number}" Target="{part}"{mode}/>')
+            types += (
+                f'<Override PartName="/xl/{part}" '
+                f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml"/>'
+            )
+            if content == "missing":
+                continue
+            body = (
+                "<chartsheet/>" if kind == "chartsheet" else f"<worksheet><sheetData>{content}</sheetData></worksheet>"
+            )
+            out.writestr("xl/" + part, body)
+        out.writestr("[Content_Types].xml", types + "</Types>")
+        out.writestr("xl/workbook.xml", f'<workbook xmlns:r="{_REL}"><sheets>{"".join(refs)}</sheets></workbook>')
+        out.writestr("xl/_rels/workbook.xml.rels", "<Relationships>" + "".join(links) + "</Relationships>")
+
+
+_VALUE = "<row><c><v>0</v></c></row>"
+_STYLE = '<row><c s="1"/></row>'
+
+
+@pytest.mark.parametrize(
+    "sheets,expected",
+    [
+        (["", _VALUE], True),
+        (["chart", "", _VALUE], True),
+        ([_STYLE, "<row><c><f>SUM(A2:A5)</f></c></row>"], True),
+        (["chart"], False),
+        ([_STYLE], False),
+        (["<row><c><is><t>  </t></is></c></row>"], False),
+        ([_VALUE, "missing"], False),
+        ([_VALUE, "outside"], False),
+        (["", "", "", "", _VALUE], False),
+    ],
+)
+def test_worksheet_evidence_checks_all_references_and_samples_only_real_sheets(tmp_path, sheets, expected):
+    path = tmp_path / "book.xlsx"
+    _workbook(path, sheets)
+    assert document_structure_matches(path) is expected
+
+
+def test_worksheet_samples_share_one_xml_budget(tmp_path):
+    path = tmp_path / "book.xlsx"
+    _workbook(path, [" " * (2 << 20), " " * (2 << 20) + _VALUE])
+    assert not document_structure_matches(path)

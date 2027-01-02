@@ -1959,16 +1959,16 @@ def test_busy_probe_enabled_checks_runtime_available_and_preload_busy_probe(monk
 
 
 def test_idle_farfield_filtering_defers_recovers_soft_onset_discards_chatter_and_honors_flush(monkeypatch):
-    """Conservative idle far-field filtering:
+    """Idle far-field filtering (default `auto` 0.40x owner baseline):
     - Normal near-field speech has zero added latency.
-    - Far-field speech (< 0.30 * owner_rms) defers WS upload while keeping `pcm_buf`,
+    - Far-field speech (< 0.40 * owner_rms) defers WS upload while keeping `pcm_buf`,
       and silently discards after 360 ms silence or 800 ms low-volume chatter (0 WS / 0 UI).
     - Soft-onset owner speech whose volume subsequently rises uploads the full lossless `pcm_buf`.
     - Explicit manual `flush_audio()` and pending confirmations bypass idle far-field filtering."""
     from freefall.live.qwen_direct import _PendingConfirm
     from freefall.stardive.dsl import ActionCommand
 
-    FARFIELD = _tone(500)  # RMS ~353.5 (< 0.30 * VOICE ~636.4)
+    FARFIELD = _tone(500)  # RMS ~353.5 (< 0.40 * VOICE ~848.5)
 
     async def run():
         peer = _NativeVadPeer(
@@ -2061,7 +2061,7 @@ def test_owner_rms_cold_bootstrap_only_no_warm_double_poison(monkeypatch):
     """`run()` bootstraps `_owner_speech_rms_p50` and marks `owner_rms_recorded=True` ONLY on cold
     start (`<= 0.0`); once calibrated, `run()` does not double-update EMA or let a quieter
     zero-action plain reply poison the owner baseline."""
-    MID_VOICE = _tone(1400)  # RMS ~989 (> 0.30 * 2121 so passes idle farfield, quieter than owner)
+    MID_VOICE = _tone(1400)  # RMS ~989 (> 0.40 * 2121 so passes idle farfield, quieter than owner)
 
     async def run():
         peer = _NativeVadPeer(
@@ -2124,5 +2124,478 @@ def test_owner_rms_cold_bootstrap_only_no_warm_double_poison(monkeypatch):
             assert len(rms_updates) == updates_after_t1 + 1
             expected_single_ema = 0.8 * baseline_after_t1 + 0.2 * rms_updates[-1]
             assert nv._owner_speech_rms_p50 == pytest.approx(expected_single_ema)
+
+    asyncio.run(run())
+
+
+def test_owner_rms_cross_session_reuse_mic_profile_priority_and_cold_start_rollback(monkeypatch, tmp_path):
+    """Owner RMS baseline cross-session reuse, MicProfileStore priority, and cold-start rollback:
+    - Session resolves calibrated MicProfileStore `speech_rms_p50` first, else per-mic_uid runtime cache.
+    - Switching mic_uid isolates cached runtime RMS so cross-mic gain mismatch cannot leak.
+    - Cold-start low-volume audio (< max(gate_min_rms * 2.0, 800.0)) never writes provisional baseline.
+    - Cold-start loud audio sets provisional baseline and rolls back to 0.0 on zero_action_plain_reply or empty done;
+      only valid turns commit and publish to Session cache."""
+    from freefall.audio.mic_calibration import MicProfileStore
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    LOW_NOISE = _tone(900)  # RMS ~636.4 (< max(300*2, 800) = 800)
+    FARFIELD = _tone(600)  # RMS ~424.3 (< 0.40 * 1950 = 780)
+
+    async def run():
+        # 1. Calibrated MicProfileStore injects initial_owner_speech_rms on live_start;
+        # uncalibrated mic uses Session per-mic_uid cache; switching mic_uid isolates cache.
+        s = Client("success").session
+        s.owner = True
+        s.platform = "macos"
+        s.capabilities.add("seed.direct")
+        s.cfg.data_dir = str(tmp_path)
+        monkeypatch.setattr(Config, "api_key", lambda *args: "offline")
+        monkeypatch.delenv("STARDIVE_NATIVE_VAD", raising=False)
+
+        store = MicProfileStore(tmp_path)
+        store.save_calibration(
+            "mic-cal",
+            "Desk Mic",
+            dict(
+                ambient_rms_p50=60.0,
+                ambient_rms_p95=90.0,
+                ambient_dbfs_p50=-54.7,
+                speech_rms_p10=1200.0,
+                speech_rms_p50=1950.0,
+                speech_dbfs_p50=-24.5,
+                speech_voiced_ratio=0.72,
+                snr_db=30.2,
+                nearfield_rms_threshold=320.0,
+                isolation_grade="high_nearfield",
+                diagnosis="ok",
+            ),
+        )
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.initial_owner_speech_rms == pytest.approx(1950.0)
+            assert s.live.native_vad is not None
+            assert s.live.native_vad._owner_speech_rms_p50 == pytest.approx(1950.0)
+        finally:
+            await s.live_stop()
+
+        # Switch to uncalibrated mic-u1: starts at 0.0, records 2100.0, reuses across live_start,
+        # and stays isolated when switching to mic-u2.
+        store.select_mic("mic-u1", "USB Mic 1")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.native_vad is not None
+            assert s.live.native_vad._owner_speech_rms_p50 == 0.0
+            s.live.native_vad._record_owner_speech_rms(2100.0)
+            assert s._runtime_owner_rms_p50["mic-u1"] == pytest.approx(2100.0)
+        finally:
+            await s.live_stop()
+
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.native_vad is not None
+            assert s.live.native_vad._owner_speech_rms_p50 == pytest.approx(2100.0)
+        finally:
+            await s.live_stop()
+
+        store.select_mic("mic-u2", "USB Mic 2")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.native_vad is not None
+            assert s.live.native_vad._owner_speech_rms_p50 == 0.0
+        finally:
+            await s.live_stop()
+
+        # 2. Cold-start pollution seal: low-RMS noise, loud zero_action_plain_reply, and loud bare `done`
+        # all leave `_owner_speech_rms_p50 == 0.0` and never write Session cache; only valid turn commits!
+        published: list[float] = []
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "杂音一", "reply": "抱歉没听清，请再说一遍。\n"},
+                {"transcript": "杂音二", "reply": "抱歉没听清，请再说一遍。\n"},
+                {"transcript": "杂音三", "reply": "done\n"},
+                {"transcript": "点击按钮", "reply": "click 500 500\ndone 已点击\n"},
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, _client, mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            nv._on_owner_rms_update = published.append
+
+            # Turn 1: Cold-start low-volume audio (< 800 RMS) + plain reply -> never sets provisional or baseline.
+            await mic.feed(12, LOW_NOISE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert published == []
+
+            # Turn 2: Cold-start loud audio (>= 800 RMS) + zero_action_plain_reply -> provisional rolled back to 0.0!
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert nv._owner_rms_provisional is False
+            assert published == []
+
+            # Turn 3: Cold-start loud audio + empty `done` (0 actions) -> provisional rolled back to 0.0!
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 3 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert nv._owner_rms_provisional is False
+            assert published == []
+
+            # Explicit rollback helper works cleanly on a provisional turn.
+            probe_turn = NativeVoiceTurn(authority=(), key=(0, "99"), onset_ts=0.0, barge_in=False)
+            assert nv._set_provisional_owner_rms(probe_turn, 1800.0) is True
+            assert probe_turn.provisional_owner_rms is True
+            assert nv._owner_speech_rms_p50 == pytest.approx(1800.0)
+            assert published == []
+            assert nv.rollback_provisional_owner_rms(probe_turn) is True
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert probe_turn.provisional_owner_rms is False
+
+            # Turn 4: Valid action turn commits provisional baseline and notifies Session callback once!
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 4 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 > 1500.0
+            assert nv._owner_rms_provisional is False
+            assert len(published) == 1
+            assert published[0] == pytest.approx(nv._owner_speech_rms_p50)
+
+        # 3. Direct constructor injection (`initial_owner_rms` + `on_owner_rms_update`) works on Turn 1 immediately.
+        updates: list[float] = []
+        peer2 = _NativeVadPeer(vad_replies=[{"reply": "done ok\n"}], vad_trigger_audio_bytes=3200)
+        async with _native_live(monkeypatch, [peer2]) as (agent2, _client2, mic2, dial2):
+            injected = QwenNativeVadDuplex(
+                agent2,
+                agent2.speaker_lock,
+                agent2.native_vad.gate,
+                initial_owner_rms=1950.0,
+                on_owner_rms_update=updates.append,
+            )
+            assert injected._owner_speech_rms_p50 == pytest.approx(1950.0)
+            agent2.native_vad = injected
+            # Far-field speech (< 0.40 * 1950 = 780) is blocked immediately on Turn 1 with zero cold start!
+            await mic2.feed(10, FARFIELD)
+            await mic2.feed(20, SILENCE)
+            await _until(lambda: injected.idle_farfield_filtered == 1 and injected.current is None)
+            assert dial2.call_count == 0
+            injected._record_owner_speech_rms(2050.0)
+            assert len(updates) == 1
+
+    asyncio.run(run())
+
+
+def test_idle_farfield_sensitivity_modes_300ms_spike_rejection_and_flush_for_pause(monkeypatch):
+    """Idle far-field gating:
+    - Ratio scales with sensitivity mode (`quiet=0.25`, `auto=0.40`, `nearfield=0.50`).
+    - 60-100 ms loud spike inside ambient noise cannot punch through the 300 ms (15-frame) window.
+    - Manual mute `flush_for_pause()` enforces `_is_farfield_while_idle` instead of bypassing it."""
+    from freefall.audio.mic_calibration import GateProfile
+    from freefall.live.qwen_native_vad import IDLE_FARFIELD_RATIO, NativeVoiceTurn
+
+    assert IDLE_FARFIELD_RATIO == pytest.approx(0.40)
+
+    FARFIELD = _tone(500)  # RMS ~353.5
+
+    async def run():
+        # 1. Sensitivity-mode ratio thresholds on exact boundary RMS values (owner_rms = 2000).
+        peer_modes = _NativeVadPeer(vad_replies=[], vad_trigger_audio_bytes=3200)
+        async with _native_live(monkeypatch, [peer_modes]) as (agent, _client, _mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            nv._owner_speech_rms_p50 = 2000.0
+
+            def _cand(rms_samples: list[float]) -> NativeVoiceTurn:
+                t = NativeVoiceTurn(authority=(), key=(0, "1"), onset_ts=0.0, barge_in=False)
+                t.voiced_rms_samples = list(rms_samples)
+                return t
+
+            # quiet -> 0.25 * 2000 = 500
+            nv.gate.profile = GateProfile(min_rms=160.0, hold_min_rms=110.0, sensitivity_mode="quiet")
+            assert nv._is_farfield_while_idle(_cand([480.0] * 10)) is True
+            assert nv._is_farfield_while_idle(_cand([520.0] * 10)) is False
+
+            # auto -> 0.40 * 2000 = 800
+            nv.gate.profile = GateProfile(min_rms=300.0, hold_min_rms=200.0, sensitivity_mode="auto")
+            assert nv._is_farfield_while_idle(_cand([780.0] * 10)) is True
+            assert nv._is_farfield_while_idle(_cand([820.0] * 10)) is False
+
+            # nearfield -> 0.50 * 2000 = 1000
+            nv.gate.profile = GateProfile(min_rms=520.0, hold_min_rms=320.0, sensitivity_mode="nearfield")
+            assert nv._is_farfield_while_idle(_cand([980.0] * 10)) is True
+            assert nv._is_farfield_while_idle(_cand([1020.0] * 10)) is False
+
+            # 300ms window anti-spike: 10 low frames + 4 loud spike frames (80ms) -> median stays low!
+            nv.gate.profile = GateProfile(min_rms=300.0, hold_min_rms=200.0, sensitivity_mode="auto")
+            assert nv._is_farfield_while_idle(_cand([350.0] * 10 + [2500.0] * 4)) is True
+            # 10 low frames + 5 loud spike frames (100ms) -> last 15 frames have 10 low + 5 high -> still low!
+            assert nv._is_farfield_while_idle(_cand([350.0] * 10 + [2500.0] * 5)) is True
+            # Sustained soft-onset owner speech (10 low + 8 loud = 160ms) -> last 15 frames have 7 low + 8 high -> passes!
+            assert nv._is_farfield_while_idle(_cand([350.0] * 10 + [2500.0] * 8)) is False
+
+        # 2. End-to-end: 80ms laugh spike inside far-field chatter is blocked, AND `flush_for_pause()`
+        # on deferred idle far-field noise discards instead of uploading!
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "不应上云", "reply": "click 500 500\ndone 误触发\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            nv = agent.native_vad
+            assert nv is not None
+            nv._owner_speech_rms_p50 = 2100.0
+
+            # 10 frames FARFIELD + 4 frames (80ms) loud laugh spike + silence -> must NOT dial or upload!
+            await mic.feed(10, FARFIELD)
+            await mic.feed(4, VOICE)
+            assert nv.current is not None and nv.current.upload_started is False
+            await mic.feed(20, SILENCE)
+            await _until(lambda: nv.idle_farfield_filtered == 1 and nv.current is None)
+            assert dial.call_count == 0
+            assert client.commands == []
+
+            # Manual mute (`flush_for_pause`) while deferred far-field noise is open -> discarded, 0 WS uploads!
+            await mic.feed(10, FARFIELD)
+            assert nv.current is not None and nv.current.upload_started is False
+            assert nv.flush_for_pause() is True
+            await nv.events.join()
+            await _until(lambda: nv.idle_farfield_filtered == 2 and nv.current is None)
+            assert dial.call_count == 0
+            assert client.commands == []
+
+    asyncio.run(run())
+
+
+def test_deferred_barge_hold_160ms_high_noise_backoff_and_task_end_noise_race(monkeypatch):
+    """Busy barge-in anti-freeze & anti-race invariants:
+    1. Phase-1 HOLD defers from 100 ms onset until `barge_in_ready()` (160 ms continuous voiced) and non-farfield.
+    2. >= 3 `barge_absorbed` within 15 s activates busy high-noise backoff: far-field threshold rises to 0.55x,
+       and candidates < 0.65 * owner_rms run non-blocking async probe without engaging HOLD (abort still stops!).
+    3. Task-end race sealed: `_handle_busy_probe_result` checks far-field & `absorb` BEFORE `not actually_busy`;
+       `_maybe_start_upload` / `hold_timeout` discard sub-threshold busy-onset candidates when old task ends."""
+    from freefall.live.qwen_native_vad import BUSY_HIGH_NOISE_FARFIELD_RATIO
+
+    MID_HIGH_NOISE_FF = _tone(1350)  # RMS ~954.6 (~0.45 * VOICE 2121: > 0.35x normal, < 0.55x high-noise)
+    MID_NONBLOCKING = _tone(1800)  # RMS ~1272.8 (~0.60 * VOICE 2121: >= 0.55x, < 0.65x high-noise)
+    FARFIELD = _tone(600)  # RMS ~424.3
+
+    async def run():
+        # Part 1: Deferred Phase-1 HOLD (5 frames = 100ms does NOT hold; 8 frames = 160ms DOES hold).
+        hold_1 = asyncio.Event()
+        now_1 = [100.0]
+        peer1 = _NativeVadPeer(
+            vad_replies=[{"transcript": "点击按钮", "reply": "click 500 500\n"}],
+            manual_replies=["click 900 900\n", "done 完成\n"],
+            hold_manual_event=hold_1,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], clock=lambda: now_1[0]) as (agent, client, mic, dial):
+            probe_reply = ["嗯"]
+            agent.native_vad._busy_probe_transcriber = lambda _pcm: asyncio.sleep(0, result=probe_reply[0])
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer1.sent))
+            assert agent._busy is True
+            assert agent.native_vad._owner_speech_rms_p50 > 1500.0
+
+            # 100 ms onset (5 frames) -> HOLD MUST NOT engage!
+            await mic.feed(5, VOICE)
+            assert agent.holding_input() is False
+            # 3 more frames -> 160 ms continuous voiced (`barge_in_ready()`) -> NOW HOLD engages!
+            await mic.feed(3, VOICE)
+            assert agent.holding_input() is True
+            # Silence resolves probe as `absorb` ("嗯"), releasing HOLD cleanly (#1 of 3).
+            await mic.feed(12, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 1 and not agent.holding_input())
+
+            # Trigger 2 more absorbs within 15 s (#2 and #3) -> enters busy high-noise state!
+            for expected_abs in (2, 3):
+                now_1[0] += 1.0
+                await mic.feed(10, VOICE)
+                await mic.feed(12, SILENCE)
+                await _until(lambda n=expected_abs: agent.native_vad.barge_absorbed == n and agent.native_vad.current is None)
+
+            assert agent.native_vad._is_busy_high_noise() is True
+            assert agent.native_vad._busy_farfield_ratio() == pytest.approx(BUSY_HIGH_NOISE_FARFIELD_RATIO)
+
+            # In high-noise state: ~0.45x candidate (< 0.55x) is treated as far-field (NO HOLD, absorbed even for steer!).
+            probe_reply[0] = "不对，点上面那个"
+            await mic.feed(10, MID_HIGH_NOISE_FF)
+            assert agent.holding_input() is False
+            await mic.feed(12, SILENCE)
+            await _until(lambda: agent.native_vad.barge_absorbed == 4 and agent.native_vad.current is None)
+            assert agent.stats["barge_ins"] == 0
+
+            # In high-noise state: ~0.60x candidate (0.55x <= rms < 0.65x) runs non-blocking probe WITHOUT HOLD,
+            # and explicit "停" still immediately aborts the active task!
+            probe_reply[0] = "停"
+            await mic.feed(10, MID_NONBLOCKING)
+            assert agent.holding_input() is False
+            await mic.feed(12, SILENCE)
+            await _until(lambda: agent.native_vad.barge_aborts == 1 and not agent._busy)
+            assert client.answers[-1] == "已停止"
+            assert dial.call_count == 1
+
+            # Advancing clock past 15 s exits high-noise state cleanly.
+            now_1[0] += 16.0
+            assert agent.native_vad._is_busy_high_noise() is False
+
+        # Part 2: Task-end noise race in `_handle_busy_probe_result` — old task finishes WHILE
+        # probing `"哈哈哈"` (`absorb`) or far-field noise -> MUST discard, NEVER upload as new turn!
+        for label, tone_pkt, probe_text in (
+            ("absorb_after_task_end", VOICE, "哈哈哈"),
+            ("farfield_after_task_end", FARFIELD, "打开计算器"),
+        ):
+            hold_2 = asyncio.Event()
+            probe_started = asyncio.Event()
+            probe_gate = asyncio.Event()
+            peer2_a = _NativeVadPeer(
+                vad_replies=[{"transcript": "点击按钮", "reply": "click 500 500\n"}],
+                manual_replies=["done 任务一完成\n"],
+                hold_manual_event=hold_2,
+                vad_trigger_audio_bytes=3200,
+            )
+            peer2_b = _NativeVadPeer(
+                vad_replies=[{"transcript": probe_text, "reply": "click 900 900\ndone 误抢跑\n"}],
+                vad_trigger_audio_bytes=3200,
+            )
+            async with _native_live(monkeypatch, [peer2_a, peer2_b]) as (agent2, client2, mic2, dial2):
+                async def _gated_probe(_pcm: bytes, *, txt=probe_text) -> str | None:
+                    probe_started.set()
+                    await probe_gate.wait()
+                    return txt
+
+                agent2.native_vad._busy_probe_transcriber = _gated_probe
+                await mic2.feed(12, VOICE)
+                await _until(lambda: any(e["type"] == "response.create" for e in peer2_a.sent))
+                assert agent2.native_vad._owner_speech_rms_p50 > 1500.0
+
+                # Busy candidate enters probe; old task finishes BEFORE probe returns!
+                await mic2.feed(10, tone_pkt)
+                await mic2.feed(10, SILENCE)
+                await _until(lambda: probe_started.is_set())
+                hold_2.set()
+                await _until(lambda: not agent2._busy)
+
+                probe_gate.set()
+                await _until(lambda: agent2.native_vad.barge_absorbed == 1 and agent2.native_vad.current is None)
+                assert dial2.call_count == 1, label
+                assert client2.commands == ["click 320 200"], label
+
+        # Part 3: Unprobed busy-onset candidate (`c.barge_in == True`) below high-noise 0.55x floor
+        # when old task finishes -> `_maybe_start_upload` discards immediately instead of uploading!
+        hold_3 = asyncio.Event()
+        now_3 = [200.0]
+        peer3_a = _NativeVadPeer(
+            vad_replies=[{"transcript": "点击按钮", "reply": "click 500 500\n"}],
+            manual_replies=["done 任务完成\n"],
+            hold_manual_event=hold_3,
+            vad_trigger_audio_bytes=3200,
+        )
+        peer3_b = _NativeVadPeer(
+            vad_replies=[{"transcript": "杂音抢跑", "reply": "click 900 900\ndone 误抢跑\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer3_a, peer3_b], clock=lambda: now_3[0]) as (agent3, client3, mic3, dial3):
+            nv3 = agent3.native_vad
+            assert nv3 is not None
+            nv3._enable_busy_probe = False
+            await mic3.feed(12, VOICE)
+            await _until(lambda: any(e["type"] == "response.create" for e in peer3_a.sent))
+            # Seed high-noise window (>= 3 absorbs in 15 s).
+            for _ in range(3):
+                nv3._inc_barge_absorbed()
+            assert nv3._is_busy_high_noise() is True
+
+            # Start a busy candidate at ~0.45x owner RMS (5 frames = 100ms, unprobed, < 0.55x high-noise floor).
+            await mic3.feed(5, MID_HIGH_NOISE_FF)
+            assert nv3.current is not None and nv3.current.barge_in is True and nv3.current.upload_started is False
+            # Old task finishes right now!
+            hold_3.set()
+            await _until(lambda: not agent3._busy)
+            # Next audio chunk hits `_maybe_start_upload` with `not actually_busy` -> discarded, NOT uploaded!
+            await mic3.feed(1, MID_HIGH_NOISE_FF)
+            await _until(lambda: nv3.current is None)
+            assert dial3.call_count == 1
+            assert client3.commands == ["click 320 200"]
+
+    asyncio.run(run())
+
+
+def test_normal_first_voice_turn_waits_for_late_sensitive_transcript(monkeypatch):
+    """P0 race guard: when `enable_transcription` is True, normal first-turn voice passes
+    `wait_for_transcript_s = 0.30` so a late `transcription.completed` arriving right after
+    `response.done` still populates `c.transcript` and triggers `sensitive_intent` confirmation."""
+
+    class _LateSensitiveTranscriptPeer(_NativeVadPeer):
+        def _emit_vad_completion(self, spec: dict[str, object]) -> None:
+            iid = self._next_item_id("vad_audio")
+            out_id = self._next_item_id("vad_out")
+            self.inbox.put_nowait(json.dumps({"type": "input_audio_buffer.speech_stopped"}))
+            self.inbox.put_nowait(json.dumps({"type": "input_audio_buffer.committed", "item_id": iid}))
+            self.inbox.put_nowait(json.dumps({"type": "conversation.item.created", "item": {"id": iid, "role": "user"}}))
+            self.inbox.put_nowait(json.dumps({"type": "response.created"}))
+            reply = str(spec.get("reply") or "")
+            if reply:
+                self.inbox.put_nowait(json.dumps({"type": "response.text.delta", "delta": reply}))
+            self.inbox.put_nowait(
+                json.dumps(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{"id": out_id}],
+                            "usage": {"input_tokens": 120, "output_tokens": 12},
+                        },
+                    }
+                )
+            )
+            transcript = str(spec.get("transcript") or "")
+            if transcript:
+                async def _send_late() -> None:
+                    await asyncio.sleep(0.04)
+                    self.inbox.put_nowait(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": iid,
+                                "transcript": transcript,
+                            }
+                        )
+                    )
+
+                self._pending_tasks.append(asyncio.create_task(_send_late()))
+
+    async def run():
+        seen_wait_args: list[float] = []
+        seen_transcripts: list[str] = []
+        peer = _LateSensitiveTranscriptPeer(
+            vad_replies=[{"transcript": "给主播打赏100元", "reply": "click 500 500\ndone 完成\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _dial):
+            orig_read = agent.adapter.read_native_vad_turn
+            orig_run = agent._run_utterance
+
+            async def _spy_read(*args, **kwargs):
+                seen_wait_args.append(float(kwargs.get("wait_for_transcript_s", 0.0)))
+                return await orig_read(*args, **kwargs)
+
+            async def _spy_run(*args, **kwargs):
+                seen_transcripts.append(str(kwargs.get("local_transcript") or ""))
+                return await orig_run(*args, **kwargs)
+
+            monkeypatch.setattr(agent.adapter, "read_native_vad_turn", _spy_read)
+            monkeypatch.setattr(agent, "_run_utterance", _spy_run)
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+
+            assert seen_wait_args == [pytest.approx(0.30)]
+            assert seen_transcripts == ["给主播打赏100元"]
+            cmd_events = [e for e in client.all_events if e.get("type") == "computer.commands"]
+            assert cmd_events
+            cmd_items = (cmd_events[0].get("data") or {}).get("cmds") or []
+            assert cmd_items and cmd_items[0].get("sensitive_intent") is True
 
     asyncio.run(run())

@@ -14,10 +14,20 @@ from freefall.stardive.engines.codex import (
     build_codex_slow_brain_argv,
     is_codex_slow_brain_intent,
 )
+from freefall.stardive.engines.desktop_mcp import (
+    DesktopActionResult,
+    DesktopBridgeHooks,
+    DesktopMcpBridge,
+    DesktopObservation,
+)
 
 __all__ = [
     "CodexRpcClient",
     "CodexSlowBrainEngine",
+    "DesktopActionResult",
+    "DesktopBridgeHooks",
+    "DesktopMcpBridge",
+    "DesktopObservation",
     "EngineApprovalDecision",
     "EngineApprovalRequest",
     "EngineProbeResult",

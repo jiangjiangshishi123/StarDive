@@ -7,7 +7,16 @@ command needs the current intent too. Never scan history or a typed draft.
 import re
 
 from freefall.commands import element_dialog, element_name, element_names
-from freefall.decide.local import BACKS_OUT, has_virtual_currency_price, normalize
+from freefall.decide.local import (
+    BACKS_OUT,
+    LIVE_GIFT_CONTEXT_ZH,
+    LIVE_GIFT_EXPLICIT_ZH,
+    LIVE_GIFT_INTENT_EN,
+    LIVE_ROOM_CONTEXT,
+    has_live_gift_intent,
+    has_virtual_currency_price,
+    normalize,
+)
 from freefall.safety.gate import TEXT_INPUT_ROLES, has_line_break
 
 _SPEND = re.compile(
@@ -71,9 +80,38 @@ _GENERIC = re.compile(r"确定|確定|确认|確認|继续|繼續|是|好|提交
 _NOTIFICATION_SUBJECT = re.compile(r"(?:发送|转发|发出)(?:付款|支付|扣款|转账|提现|买入|卖出|删除)(?:通知|提醒|消息)")
 
 
+def _normalize_label(text: str) -> str:
+    return normalize(text).replace("_", " ").replace("-", " ")
+
+
+def is_live_room_context(text: str) -> bool:
+    """True when `text` references a live-streaming room or streamer context."""
+    if not text:
+        return False
+    return bool(LIVE_ROOM_CONTEXT.search(_normalize_label(text)))
+
+
+def is_spend_intent(text: str) -> bool:
+    """True when `text` expresses spending, payment, trading, tipping, or gifting intent."""
+    if not text:
+        return False
+    cleaned = _NOTIFICATION_SUBJECT.sub("", text)
+    label = _normalize_label(cleaned)
+    return bool(
+        _SPEND.search(label)
+        or has_virtual_currency_price(label)
+        or has_live_gift_intent(label)
+    )
+
+
 def sensitive(text):
-    label = normalize(text).replace("_", " ").replace("-", " ")
-    return bool(_SPEND.search(label) or _DELETE.search(label) or has_virtual_currency_price(label))
+    label = _normalize_label(text)
+    return bool(
+        _SPEND.search(label)
+        or _DELETE.search(label)
+        or has_virtual_currency_price(label)
+        or has_live_gift_intent(label)
+    )
 
 
 def sensitive_intent(text):
@@ -88,7 +126,14 @@ def sensitive_intent(text):
 def sensitive_control(el):
     if any(sensitive(n) for n in element_names(el)):
         return True
-    return not BACKS_OUT.fullmatch(element_name(el)) and sensitive(element_dialog(el))
+    if BACKS_OUT.fullmatch(element_name(el)):
+        return False
+    role = str(el.get("role") or "")
+    if role not in TEXT_INPUT_ROLES:
+        card_ctx = el.get("card_context")
+        if isinstance(card_ctx, str) and card_ctx.strip() and sensitive(card_ctx):
+            return True
+    return sensitive(element_dialog(el))
 
 
 def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None):

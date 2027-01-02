@@ -92,6 +92,21 @@ import Testing
         #expect(migrated.covers(["Raixis"]))
     }
 
+    @Test func qwen4GuiModelConstantAndDisclosurePreserveDefaultModel() {
+        #expect(RaixisAccount.defaultModel == "doubao-seed-2-2-turbo")
+        #expect(RaixisAccount.qwen4GuiModel == "qwen4-35b-a3b")
+        let spec = BrainLaunch.spec(provider: RaixisAccount.providerName, model: RaixisAccount.qwen4GuiModel, edition: .official)
+        #expect(spec == "raixis:qwen4-35b-a3b")
+        #expect(Disclosure.recipient(spec: spec) == "Raixis")
+        #expect(Disclosure.recipient(spec: "structured:\(spec)") == "Raixis")
+        #expect(Disclosure.recipients(
+            provider: RaixisAccount.providerName,
+            model: RaixisAccount.qwen4GuiModel,
+            liveProvider: nil,
+            openAIKey: false
+        ) == ["Raixis"])
+    }
+
     @Test func raixisHandsNoAPIKeysAndStripsChildEnvironment() {
         #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "raixis:doubao-seed-2-2-turbo", edition: .official) == [])
         #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: LiveProviders.appDefault, edition: .official) == [])

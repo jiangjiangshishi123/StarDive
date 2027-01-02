@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
@@ -251,6 +252,38 @@ class AgentOSStore:
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
             return int(row[0]) if row else 1
+
+    def context_epoch(self) -> int:
+        """No view or summary can use a store in the middle of a clear."""
+        with self._lock:
+            values = dict(
+                self.db.execute("SELECT key, value FROM os_meta WHERE key IN ('privacy_epoch', 'pending_purge_epoch')")
+            )
+            return int(values.get("privacy_epoch", 0)) if values.get("pending_purge_epoch") == "0" else 0
+
+    def file_task_epoch(self, matter_id: str | None) -> int:
+        """Validate the current file-task scope without loading historical text."""
+        with self._lock:
+            epoch = self.privacy_epoch()
+            if epoch <= 0 or epoch != self.context_epoch():
+                raise sqlite3.OperationalError("file task context unavailable")
+            if matter_id:
+                status = self.db.execute("SELECT status FROM os_matters WHERE matter_id = ?", (matter_id,)).fetchone()
+                # A first task may predate its matter row. A missing parent
+                # with surviving records cannot be treated as a new matter.
+                if status is None:
+                    orphaned = self.db.execute(
+                        """SELECT EXISTS(SELECT 1 FROM os_tasks WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_events WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_artifacts WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_engine_runs WHERE matter_id = ?1)""",
+                        (matter_id,),
+                    ).fetchone()
+                    if orphaned and orphaned[0]:
+                        raise sqlite3.OperationalError("file task context incomplete")
+                elif status[0] != "active":
+                    raise sqlite3.OperationalError("file task context inactive")
+            return epoch
 
     def _bump_privacy_epoch_locked(self) -> int:
         row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
@@ -672,7 +705,7 @@ class AgentOSStore:
             milestone=self._open(row[11]),
             needs_input=bool(row[12]),
             question=self._open(row[13]),
-            privacy_epoch=int(row[14] or 1),
+            privacy_epoch=int(row[14] or 0),
             updated_at=float(row[15] or 0.0),
         )
 
@@ -824,7 +857,7 @@ class AgentOSStore:
             verification_status=str(row[9] or "unverified"),
             summary=self._open(row[10]),
             capabilities=caps,
-            privacy_epoch=int(row[12] or 1),
+            privacy_epoch=int(row[12] or 0),
             created_at=float(row[13] or 0.0),
         )
 
@@ -1143,7 +1176,7 @@ class AgentOSStore:
             status=str(row[5]),
             transcript=transcript,
             revoked=bool(row[7]),
-            privacy_epoch=int(row[8] or 1),
+            privacy_epoch=int(row[8] or 0),
             updated_at=float(row[9] or 0.0),
         )
 
@@ -1181,6 +1214,31 @@ class AgentOSStore:
             if matter_id is not None and row[0] != matter_id:
                 return False
             return True
+
+    def can_resume_file_task(self, task: TaskRecord, prior_run_id: str | None) -> bool:
+        """Recheck the bound run and thread ownership without opening any transcript."""
+        if not (task.matter_id and task.engine_thread_id and prior_run_id and task.privacy_epoch > 0):
+            return False
+        with self._lock:
+            row = self.db.execute(
+                """
+                SELECT run_id = ? AND task_id = ? AND matter_id = ? AND status = 'completed'
+                       AND revoked = 0 AND privacy_epoch = ?
+                       AND EXISTS (SELECT 1 FROM os_matters AS m
+                                   WHERE m.matter_id = os_engine_runs.matter_id AND m.status = 'active')
+                FROM os_engine_runs WHERE engine_kind = ? AND thread_id = ?
+                ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                """,
+                (
+                    prior_run_id,
+                    task.task_id,
+                    task.matter_id,
+                    task.privacy_epoch,
+                    task.engine_kind,
+                    task.engine_thread_id,
+                ),
+            ).fetchone()
+            return bool(row and row[0])
 
     def list_authorized_engine_runs(
         self,

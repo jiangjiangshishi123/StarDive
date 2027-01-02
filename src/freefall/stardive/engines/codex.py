@@ -20,14 +20,15 @@ from freefall.providers.chatgpt import (
     CodexClient,
     ProcessTransport,
     available_features,
+    child_env,
     find_codex,
     login_status,
     mcp_server_names,
 )
 from freefall.safety.gate import SafetyGate
 from freefall.stardive.agent_os.context_view import (
-    CODEX_USER_FACING_INSTRUCTIONS,
     SlowBrainContextView,
+    build_codex_user_facing_instructions,
 )
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
 from freefall.stardive.agent_os.models import (
@@ -35,7 +36,9 @@ from freefall.stardive.agent_os.models import (
     EngineRunRecord,
     EvidenceState,
     TaskRecord,
+    evidence_from_receipt,
 )
+from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.engines.base import (
     ApprovalCallback,
     EngineApprovalDecision,
@@ -45,8 +48,27 @@ from freefall.stardive.engines.base import (
     ObservedDesktopToolGate,
     ProgressCallback,
     SlowBrainEngine,
+    same_task_run,
 )
-from freefall.stardive.engines.delivery import delivery_result, prepare_delivery, register_delivery, snapshot_workdir
+from freefall.stardive.engines.delivery import (
+    delivery_result,
+    original_is_unambiguous,
+    original_matches,
+    prepare_delivery,
+    register_delivery,
+    requires_original,
+    snapshot_workdir,
+)
+from freefall.stardive.engines.desktop_mcp import (
+    DESKTOP_MCP_DEFAULT_SERVER_NAME,
+    DESKTOP_MCP_ENV_VAR_RE,
+    DESKTOP_MCP_SERVER_NAME_RE,
+    DESKTOP_MCP_URL_RE,
+    DesktopActionResult,
+    DesktopBridgeHooks,
+    DesktopMcpBridge,
+    DesktopObservation,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -79,14 +101,30 @@ class CodexRpcClient(Protocol):
     async def close(self) -> None: ...
 
 
+def pick_desktop_mcp_server_name(existing_mcp_names: list[str] | tuple[str, ...] | set[str]) -> str:
+    """Choose a collision-free name for StarDive's managed loopback desktop MCP server."""
+    existing = set(existing_mcp_names)
+    if DESKTOP_MCP_DEFAULT_SERVER_NAME not in existing:
+        return DESKTOP_MCP_DEFAULT_SERVER_NAME
+    while True:
+        candidate = f"{DESKTOP_MCP_DEFAULT_SERVER_NAME}_{uuid.uuid4().hex[:6]}"
+        if candidate not in existing:
+            return candidate
+
+
 def build_codex_slow_brain_argv(
     *,
     codex_bin: str | None = None,
     extra_args: tuple[str, ...] = (),
+    desktop_mcp_url: str | None = None,
+    desktop_mcp_token_env: str | None = None,
+    desktop_mcp_server_name: str = DESKTOP_MCP_DEFAULT_SERVER_NAME,
 ) -> list[str]:
     """Build hardened `codex app-server` argv overriding user config and disabling external MCP servers.
 
     Fails closed if MCP server enumeration cannot be verified (matching providers/chatgpt.py).
+    When `desktop_mcp_url` is supplied, injects ONLY StarDive's managed loopback `stardive_desktop`
+    Streamable-HTTP MCP server referencing the Bearer token strictly by env var name (never literal).
     """
     codex = codex_bin or find_codex()
     if not codex:
@@ -101,8 +139,6 @@ def build_codex_slow_brain_argv(
         "app-server",
         *flags,
         "-c",
-        'web_search="disabled"',
-        "-c",
         "notify=[]",
         "-c",
         "sandbox_workspace_write.exclude_tmpdir_env_var=true",
@@ -111,6 +147,24 @@ def build_codex_slow_brain_argv(
     ]
     for name in mcp_names:
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
+    if desktop_mcp_url is not None:
+        m = DESKTOP_MCP_URL_RE.fullmatch(desktop_mcp_url)
+        if m is None or not (1 <= int(m.group(1)) <= 65535):
+            raise ValueError("desktop_mcp_url must be a loopback http://127.0.0.1:<port>/mcp URL")
+        if not desktop_mcp_token_env or not DESKTOP_MCP_ENV_VAR_RE.fullmatch(desktop_mcp_token_env):
+            raise ValueError("desktop_mcp_token_env must be a valid uppercase environment variable name")
+        if not DESKTOP_MCP_SERVER_NAME_RE.fullmatch(desktop_mcp_server_name):
+            raise ValueError("desktop_mcp_server_name contains unsupported characters")
+        if desktop_mcp_server_name in mcp_names:
+            raise RuntimeError("desktop MCP server name collides with a disabled foreign MCP server")
+        argv += [
+            "-c",
+            f'mcp_servers.{desktop_mcp_server_name}.url="{desktop_mcp_url}"',
+            "-c",
+            f'mcp_servers.{desktop_mcp_server_name}.bearer_token_env_var="{desktop_mcp_token_env}"',
+            "-c",
+            f"mcp_servers.{desktop_mcp_server_name}.enabled=true",
+        ]
     argv.extend(extra_args)
     return argv
 
@@ -152,6 +206,7 @@ _CODEX_STAGE_SUMMARIES: dict[str, str] = {
     "reasoning": "正在构思内容与结构…",
     "commandExecution": "正在制作并校验文档…",
     "fileChange": "正在写入成稿文件…",
+    "mcpToolCall": "正在通过 StarDive 操作桌面…",
     "agentMessage": "正在整理完成说明…",
 }
 _DEFAULT_PROGRESS_THROTTLE_S = 1.5
@@ -186,6 +241,28 @@ def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = Fa
     if has_matter_file_artifact and re.search(r"(?:改一下|修改|更新|重做|导出|加一页|删一页|润色文件)", cleaned):
         return True
     return False
+
+
+def is_codex_desktop_only(text: str) -> bool:
+    """Only a single, explicit Codex navigation request can finish without a file."""
+    request = re.fullmatch(
+        r"(?:请|麻烦)?(?:帮我)?(?:用|让|交给)\s*codex\s*(?:帮我)?"
+        r"([\w-]+(?:\s+[\w-]+)?)[。！？!?]?",
+        (text or "").strip(),
+        re.I,
+    )
+    if request is None or not _CODEX_UI_ONLY_RE.fullmatch(request[1]):
+        return False
+    action = request[1]
+    return not (
+        requires_original(action)
+        or re.search(
+            r"并|再|后|同时|以及|顺便|保存|导出|另存|下载|截图|复制|新建|生成|制作|做|写|改|编辑|整理|输出|转成|转为|"
+            r"文档|文件|报告|表格|幻灯片|演示|代码|脚本|图片|ppt|pdf|docx?|xlsx?|csv|word|excel|markdown|html",
+            action,
+            re.I,
+        )
+    )
 
 
 def is_incomplete_codex_deliverable_request(text: str, *, has_matter_file_artifact: bool = False) -> bool:
@@ -282,8 +359,13 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         self.effort = effort
         self.turn_timeout_s = max(1.0, float(turn_timeout_s))
         self.progress_throttle_s = max(0.0, float(progress_throttle_s))
-        self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
+        self._active_runs: dict[str, str] = {}
         # task_id -> (client, thread_id, turn_id, run_id)
+        self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
+        self._active_bridges: dict[str, DesktopMcpBridge] = {}
+
+    def active_desktop_bridge(self, task_id: str) -> DesktopMcpBridge | None:
+        return self._active_bridges.get(task_id)
 
     async def probe(self) -> EngineProbeResult:
         if self._client_factory is not None:
@@ -333,19 +415,58 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             detail=auth,
         )
 
-    async def _open_client(self, workdir: Path) -> CodexRpcClient:
+    def _resolve_desktop_server_name_sync(self) -> str:
+        codex = find_codex()
+        if not codex:
+            return DESKTOP_MCP_DEFAULT_SERVER_NAME
+        feats = available_features(codex)
+        flags = [tok for feat in _DISABLED_CODEX_FEATURES if feat in feats for tok in ("--disable", feat)]
+        names = mcp_server_names(codex, flags=flags)
+        if not names:
+            return DESKTOP_MCP_DEFAULT_SERVER_NAME
+        return pick_desktop_mcp_server_name(names)
+
+    async def _open_client(
+        self,
+        workdir: Path,
+        *,
+        desktop_bridge: DesktopMcpBridge | None = None,
+        may_start: Callable[[], bool],
+    ) -> CodexRpcClient:
         if self._client_factory is not None:
-            client = self._client_factory(workdir)
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(self._client_factory)
+                if "desktop_bridge" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["desktop_bridge"] = desktop_bridge
+            except (TypeError, ValueError):
+                pass
+            client = self._client_factory(workdir, **kwargs)
             if inspect.isawaitable(client):
                 client = await client
-            await client.start()
             return client
-        argv = build_codex_slow_brain_argv()
-        transport = ProcessTransport(argv, str(workdir))
-        await transport.start()
-        client = CodexClient(transport)
-        await client.start()
-        return client
+        argv = await asyncio.to_thread(
+            build_codex_slow_brain_argv,
+            desktop_mcp_url=(desktop_bridge.url if desktop_bridge is not None else None),
+            desktop_mcp_token_env=(desktop_bridge.token_env_var if desktop_bridge is not None else None),
+            desktop_mcp_server_name=(
+                desktop_bridge.server_name if desktop_bridge is not None else DESKTOP_MCP_DEFAULT_SERVER_NAME
+            ),
+        )
+        if not may_start():
+            raise RuntimeError("run revoked before client startup")
+        env = child_env(argv[0])
+        if desktop_bridge is not None:
+            env.update(desktop_bridge.child_env_overrides())
+        transport = ProcessTransport(argv, str(workdir), env=env)
+        try:
+            await transport.start()
+            return CodexClient(transport)
+        except (Exception, asyncio.CancelledError):
+            await transport.close()
+            raise
 
     def _thread_params(self, workdir: Path, instructions: str) -> dict[str, Any]:
         return {
@@ -382,6 +503,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         workdir: Path,
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
         is_current: Callable[[], bool] | None = None,
     ) -> EngineTaskResult:
         return await self._run_session(
@@ -392,6 +514,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             resume_thread_id=None,
             approval_callback=approval_callback,
             progress_callback=progress_callback,
+            desktop_hooks=desktop_hooks,
             is_current=is_current,
         )
 
@@ -404,27 +527,32 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         followup_prompt: str,
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
         is_current: Callable[[], bool] | None = None,
     ) -> EngineTaskResult:
         """Resume ONLY if the thread was created by StarDive, belongs to this matter, and is unrevoked."""
         candidate_tid = task.engine_thread_id
-        authorized = bool(
+        if not (
             candidate_tid
-            and self.store.is_authorized_engine_thread(
-                engine_kind=self.engine_kind,
-                thread_id=candidate_tid,
-                matter_id=task.matter_id,
+            and candidate_tid in view.authorized_thread_ids
+            and view.prior_run_id
+            and view.matter_id == task.matter_id
+            and view.task_id == task.task_id
+            and view.privacy_epoch == task.privacy_epoch
+        ):
+            return EngineTaskResult(
+                task.task_id, task.run_id, "", "interrupted", evidence_state=EvidenceState.NOT_EXECUTED
             )
-        )
         prompt = f"{view.brief_text}\n\n后续要求：{followup_prompt}"
         return await self._run_session(
             task=task,
             view=view,
             workdir=workdir,
             prompt_text=prompt,
-            resume_thread_id=candidate_tid if authorized else None,
+            resume_thread_id=candidate_tid,
             approval_callback=approval_callback,
             progress_callback=progress_callback,
+            desktop_hooks=desktop_hooks,
             is_current=is_current,
         )
 
@@ -438,13 +566,20 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         resume_thread_id: str | None,
         approval_callback: ApprovalCallback | None,
         progress_callback: ProgressCallback | None,
+        desktop_hooks: DesktopBridgeHooks | None = None,
         is_current: Callable[[], bool] | None,
     ) -> EngineTaskResult:
+        if view.task_id != task.task_id or view.matter_id != task.matter_id or view.privacy_epoch != task.privacy_epoch:
+            return EngineTaskResult(
+                task.task_id, task.run_id, "", "interrupted", evidence_state=EvidenceState.NOT_EXECUTED
+            )
         workdir = workdir.absolute()
         run_id = task.run_id or f"run-{uuid.uuid4().hex[:10]}"
         snapshot_epoch = view.privacy_epoch
         task = replace(task, run_id=run_id, engine_kind=self.engine_kind, privacy_epoch=snapshot_epoch)
         transcript: list[dict[str, Any]] = []
+        desktop_bridge: DesktopMcpBridge | None = None
+        client: CodexRpcClient | None = None
         thread_id = ""
         denied_in_turn = False
         turn_status = "unknown"
@@ -454,19 +589,42 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         reserved_workspace = None
         delivered_files: list[dict[str, Any]] = []
         changed: set[Path] = set()
-        client = None
+        owns_run = False
+        accepting_actions = False
+        desktop_verified = False
+        desktop_conflict = False
+        unverified_actions = 0
 
         def revoked() -> bool:
-            if self.tool_gate.is_run_revoked(run_id) or (is_current is not None and not is_current()):
+            if owns_run and self._active_runs.get(task.task_id) != run_id:
                 return True
             try:
+                if self.tool_gate.is_run_revoked(run_id) or (is_current is not None and not is_current()):
+                    return True
                 saved = self.store.get_task(task.task_id)
-                return (saved is not None and saved.run_id != run_id) or self.store.privacy_epoch() != snapshot_epoch
+                return self.store.privacy_epoch() != snapshot_epoch or (
+                    saved is not None and not same_task_run(saved, task)
+                )
             except sqlite3.Error:
                 return True
 
+        def may_start() -> bool:
+            # Only a resume requires a prior run. Never re-read its metadata
+            # once the user, session or matter has withdrawn authorization.
+            if revoked():
+                return False
+            if not resume_thread_id:
+                return True
+            return self.coord.current_matter_id == task.matter_id and self.store.can_resume_file_task(
+                task, view.prior_run_id
+            )
+
         def finish(
-            status: str, registered: tuple[ArtifactRecord, ...] = (), after_seq: int | None = None
+            status: str,
+            registered: tuple[ArtifactRecord, ...] = (),
+            after_seq: int | None = None,
+            *,
+            desktop: bool = False,
         ) -> EngineTaskResult:
             evidence = {
                 "denied": EvidenceState.DENIED,
@@ -481,12 +639,14 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 artifacts=registered if status == "completed" else (),
                 evidence_state=evidence,
                 changed_files=len(changed),
+                desktop_verified=desktop,
             )
             finished = [
                 *transcript,
                 {
                     "ts": time.time(),
                     "event": "turn_finished",
+                    **({"desktop_verified": True} if desktop else {}),
                     **(
                         {
                             "registered_after": after_seq,
@@ -506,13 +666,13 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 current = self.store.get_task(task.task_id)
                 # A late run may close its own mirror but cannot replace a newer task.
                 saved = None
-                if current is None or current.run_id == run_id:
+                if current is None or same_task_run(current, task):
                     saved = self.store.upsert_task(
                         result.as_task(task),
                         expected_privacy_epoch=snapshot_epoch,
                         min_revision=current.revision if current else 0,
                     )
-                if registered and (mirrored is None or saved is None):
+                if status == "completed" and (mirrored is None or saved is None):
                     raise ValueError("delivery state declined")
                 if registered and result.final_text:
                     reply_seq = self.coord.record_assistant_reply(
@@ -526,7 +686,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                     if reply_seq is None:
                         raise ValueError("delivery reply declined")
             except sqlite3.Error:
-                if registered:
+                if status == "completed":
                     raise
                 # A retiring session can close its store while the transport drains.
                 return EngineTaskResult(task.task_id, run_id, thread_id, "interrupted")
@@ -534,10 +694,17 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
         try:
             # A repeated call cannot restart or overwrite an accepted run.
-            if self.store.get_engine_run(run_id) is not None:
+            if run_id in self._active_runs.values() or self.store.get_engine_run(run_id) is not None:
                 return EngineTaskResult(task.task_id, run_id, "", "unknown")
-            if revoked() or workdir.is_symlink():
+            if not may_start() or workdir.is_symlink():
                 return finish("interrupted")
+            editing = requires_original(task.goal)
+            if editing and (
+                not resume_thread_id
+                or view.target_artifact is None
+                or not original_is_unambiguous(task.goal, view.target_artifact, view.artifacts)
+            ):
+                return finish("unknown")
             workdir.mkdir(parents=True, exist_ok=True)
             root = workdir.resolve(strict=True)
             with _WORKSPACE_LOCK:
@@ -547,19 +714,89 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                     reserved_workspace = root
             if busy:
                 return finish("unknown")
-            client = await self._open_client(workdir)
-            params = self._thread_params(workdir, instructions=CODEX_USER_FACING_INSTRUCTIONS)
-            if resume_thread_id:
-                try:
-                    res = await client.request(
-                        "thread/resume",
-                        {**params, "threadId": resume_thread_id},
-                        timeout=90.0,
+            # Reserve this run before the first await. Only its owner may publish
+            # a late startup response, steer the turn, or withdraw desktop access.
+            previous = self._active_runs.get(task.task_id)
+            if previous is not None:
+                self.tool_gate.revoke_run(previous)
+                old_bridge = self._active_bridges.pop(task.task_id, None)
+                if old_bridge is not None:
+                    old_bridge.revoke()
+            self._active_runs[task.task_id] = run_id
+            owns_run = True
+            if desktop_hooks is not None:
+                server_name = (
+                    DESKTOP_MCP_DEFAULT_SERVER_NAME
+                    if self._client_factory is not None
+                    else await asyncio.to_thread(self._resolve_desktop_server_name_sync)
+                )
+                if not may_start():
+                    return finish("interrupted")
+                execute = desktop_hooks.execute
+
+                async def checked_execute(
+                    cmd: ActionCommand, line: str, obs: DesktopObservation
+                ) -> DesktopActionResult:
+                    nonlocal desktop_verified, unverified_actions
+                    if not accepting_actions or revoked():
+                        return DesktopActionResult(False, "run_revoked")
+                    # A pending or failed second action must not borrow the first
+                    # action's success, even when the peer sends its terminal early.
+                    unverified_actions += 1
+                    receipt = await execute(cmd, line, obs)
+                    if not accepting_actions or revoked():
+                        return DesktopActionResult(False, "run_revoked")
+                    state = evidence_from_receipt(
+                        ok=receipt.ok,
+                        receipt=receipt.receipt,
+                        via=receipt.via,
+                        posted=receipt.posted,
+                        error=receipt.error,
                     )
-                except Exception:
-                    # Clean rebuild from authoritative StarDive task facts when resume fails.
-                    resume_thread_id = None
-                    res = await client.request("thread/start", params, timeout=90.0)
+                    if (
+                        receipt.ok is True
+                        and not receipt.error
+                        and receipt.via != "none"
+                        and receipt.posted != "unknown"
+                        and state == EvidenceState.VERIFIED
+                    ):
+                        unverified_actions -= 1
+                        desktop_verified |= cmd.verb not in ("wait", "move")
+                    return receipt
+
+                desktop_bridge = DesktopMcpBridge(
+                    tool_gate=self.tool_gate,
+                    task_id=task.task_id,
+                    run_id=run_id,
+                    target_id=task.target_id,
+                    hooks=replace(desktop_hooks, execute=checked_execute),
+                    progress_callback=progress_callback,
+                    server_name=server_name,
+                )
+                await desktop_bridge.start()
+                if not may_start():
+                    return finish("interrupted")
+                self._active_bridges[task.task_id] = desktop_bridge
+
+            client = await self._open_client(workdir, desktop_bridge=desktop_bridge, may_start=may_start)
+            if not may_start():
+                return finish("interrupted")
+            # Own the client before an interruptible handshake so cancellation
+            # still closes exactly this instance.
+            await client.start()
+            instructions = build_codex_user_facing_instructions(
+                desktop_mcp_server_name=(desktop_bridge.server_name if desktop_bridge is not None else None)
+            )
+            params = self._thread_params(workdir, instructions=instructions)
+            if not may_start():
+                return finish("interrupted")
+            if resume_thread_id:
+                # An uncertain resume is never permission to start a new thread.
+                res = await client.request(
+                    "thread/resume",
+                    {**params, "threadId": resume_thread_id},
+                    timeout=90.0,
+                )
             else:
                 res = await client.request("thread/start", params, timeout=90.0)
 
@@ -570,12 +807,23 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 return finish("unknown")
             thread_id = returned_id
 
-            if revoked():
+            if not may_start():
                 return finish("interrupted")
             pre_turn_files = await asyncio.to_thread(snapshot_workdir, workdir)
+            # The original can change while a thread is opening. A changed
+            # target must stop the turn before the peer can write anything.
             if revoked():
                 return finish("interrupted")
+            if editing:
+                target = view.target_artifact
+                if target is None or not await asyncio.to_thread(original_matches, task, workdir, target):
+                    return finish("unknown")
+                if revoked() or self.store.get_artifact(target.artifact_id) != target:
+                    return finish("interrupted")
             q = client.subscribe(thread_id)
+            if not may_start():
+                return finish("interrupted")
+            accepting_actions = True
             turn_res = await client.request(
                 "turn/start",
                 {
@@ -585,11 +833,16 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 },
                 timeout=90.0,
             )
+            if not may_start():
+                return finish("interrupted")
             turn_id = (turn_res.get("turn") or {}).get("id")
             if not isinstance(turn_id, str) or not turn_id.strip():
                 return finish("unknown")
-            self._active_clients[task.task_id] = (client, thread_id, turn_id, run_id)
-
+            # A verified desktop action can update the queued task while
+            # turn/start is awaiting its response. Never adopt another run.
+            queued = self.store.get_task(task.task_id)
+            if queued is not None and (queued.run_id != run_id or queued.status not in ("queued", "running")):
+                return finish("interrupted")
             running_task = replace(
                 task,
                 status="running",
@@ -597,14 +850,16 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 engine_thread_id=thread_id,
                 milestone="慢脑已启动",
             )
+            revision = queued.revision if queued and (desktop_verified or unverified_actions) else task.revision
             if revoked() or not self.store.upsert_task(
-                running_task, expected_privacy_epoch=snapshot_epoch, min_revision=task.revision
+                running_task, expected_privacy_epoch=snapshot_epoch, min_revision=revision
             ):
                 return finish("interrupted")
             transcript.append({"ts": time.time(), "event": "turn_started", "thread_id": thread_id, "turn_id": turn_id})
             if not self._mirror_run(run_id, task, thread_id, "running", transcript, snapshot_epoch):
                 return finish("interrupted")
 
+            self._active_clients[task.task_id] = (client, thread_id, turn_id, run_id)
             last_progress_stage = ""
             last_progress_at = float("-inf")
 
@@ -723,6 +978,8 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                                 if itype in ("artifactDelivered", "fileChange"):
                                     delivered_files.append({})
                                 continue
+                            if item.get("status") not in (None, "completed") or item.get("error") is not None:
+                                desktop_conflict = True
                             if itype == "agentMessage" and item.get("status") in (None, "completed"):
                                 text = item.get("text")
                                 if isinstance(text, str) and text.strip():
@@ -732,14 +989,20 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                                         unphased_text = text.strip()
                             elif itype in ("artifactDelivered", "fileChange"):
                                 delivered_files.extend(_declared_files(item))
+                            elif itype == "mcpToolCall":
+                                output = item.get("result")
+                                if isinstance(output, dict) and output.get("isError") is True:
+                                    desktop_conflict = True
                             elif itype == "commandExecution":
                                 code = item.get("exitCode")
-                                command_succeeded |= (
+                                succeeded = (
                                     item.get("status") == "completed"
                                     and type(code) is int
                                     and code == 0
                                     and item.get("error") is None
                                 )
+                                command_succeeded |= succeeded
+                                desktop_conflict |= not succeeded
                             if progress_callback is not None:
                                 try:
                                     cb_res = progress_callback(
@@ -773,6 +1036,10 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 except Exception as exc:
                     _log.debug("codex_timeout_interrupt_err err=%s", type(exc).__name__)
 
+            accepting_actions = False
+            active = self._active_clients.get(task.task_id)
+            if active and active[3] == run_id and active[0] is client:
+                self._active_clients.pop(task.task_id)
             # Freeze the candidate set at the terminal event. A late write during
             # close cannot create a candidate or replace the bytes we will verify.
             post_turn_files = await asyncio.to_thread(snapshot_workdir, workdir)
@@ -787,20 +1054,37 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 return finish("unknown")
             if turn_status == "completed":
                 final_text = final_text or unphased_text
-                claims = await asyncio.to_thread(
-                    prepare_delivery,
-                    task,
-                    workdir,
-                    {p: post_turn_files[p] for p in changed},
-                    delivered_files,
-                    command_succeeded,
-                )
+                # A file cannot prove desktop navigation, and an action
+                # receipt cannot prove delivery of a requested document.
+                desktop_only = is_codex_desktop_only(task.goal)
+                claims: dict[Path, dict[str, Any]] | None = {}
+                if not desktop_only:
+                    claims = await asyncio.to_thread(
+                        prepare_delivery,
+                        task,
+                        workdir,
+                        {p: post_turn_files[p] for p in changed},
+                        delivered_files,
+                        command_succeeded,
+                        existing=pre_turn_files.keys(),
+                        target=view.target_artifact,
+                    )
                 if revoked():
                     return finish("interrupted")
-                if claims:
+                desktop = (
+                    desktop_only
+                    and not changed
+                    and not delivered_files
+                    and view.target_artifact is None
+                    and desktop_verified
+                    and not unverified_actions
+                    and not desktop_conflict
+                )
+                if claims or desktop:
                     # No await, filesystem scan or asynchronous callback inside
                     # the transaction. Any rejected write discards the batch.
-                    with self.coord.delivery_batch(task) as (after_seq, batch):
+                    transaction = self.coord.delivery_batch(task) if claims else self.store.delivery_transaction()
+                    with transaction as scope:
                         live = self.store.get_engine_run(run_id)
                         current = self.store.get_task(task.task_id)
                         if (
@@ -812,18 +1096,24 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                             or live.status != "running"
                             or live.task_id != task.task_id
                             or live.thread_id != thread_id
+                            or live.matter_id != task.matter_id
+                            or live.privacy_epoch != snapshot_epoch
                         ):
                             self.tool_gate.revoke_run(run_id)
                             raise ValueError("delivery revoked")
-                        register_delivery(self.coord, task, claims, batch)
-                        result = finish("completed", tuple(batch), after_seq)
+                        if isinstance(scope, tuple) and claims:
+                            after_seq, batch = scope
+                            register_delivery(self.coord, task, claims, batch, target=view.target_artifact)
+                            result = finish("completed", tuple(batch), after_seq)
+                        else:
+                            result = finish("completed", desktop=desktop)
                         pending = asyncio.current_task()
                         if pending is not None and pending.cancelling():
                             raise asyncio.CancelledError
                         if revoked() or delivery_result(task, result, workdir, self.coord) != result:
                             raise ValueError("delivery ownership changed")
                     return result
-                if claims == {} and is_codex_usable_outline(final_text):
+                if not desktop_only and claims == {} and is_codex_usable_outline(final_text):
                     turn_status = "incomplete"
                 else:
                     turn_status = "unknown"
@@ -835,18 +1125,29 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             _log.warning("codex_turn_failed err=%s", type(exc).__name__)
             turn_status = "interrupted" if revoked() else "denied" if denied_in_turn else "unknown"
         finally:
+            accepting_actions = False
             active = self._active_clients.get(task.task_id)
-            if active and active[3] == run_id:
+            if active and active[3] == run_id and active[0] is client:
                 self._active_clients.pop(task.task_id)
+            if owns_run and self._active_runs.get(task.task_id) == run_id:
+                self._active_runs.pop(task.task_id)
+            if desktop_bridge is not None:
+                if self._active_bridges.get(task.task_id) is desktop_bridge:
+                    self._active_bridges.pop(task.task_id)
+                desktop_bridge.revoke()
             try:
                 if client is not None:
                     await client.close()
             except Exception as exc:
                 _log.debug("codex_close_failed err=%s", type(exc).__name__)
             finally:
-                if reserved_workspace is not None:
-                    with _WORKSPACE_LOCK:
-                        _BUSY_WORKSPACES.discard(reserved_workspace)
+                try:
+                    if desktop_bridge is not None:
+                        await desktop_bridge.aclose()
+                finally:
+                    if reserved_workspace is not None:
+                        with _WORKSPACE_LOCK:
+                            _BUSY_WORKSPACES.discard(reserved_workspace)
         return finish(turn_status)
 
     def _mirror_run(
@@ -874,10 +1175,26 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             expected_privacy_epoch=privacy_epoch,
         )
 
+    def _owns_run(self, task: TaskRecord) -> bool:
+        if not task.run_id or self._active_runs.get(task.task_id) != task.run_id:
+            return False
+        try:
+            current = self.store.get_task(task.task_id)
+            return task.privacy_epoch == self.store.privacy_epoch() and (
+                current is None or same_task_run(current, task)
+            )
+        except sqlite3.Error:
+            return False
+
     async def steer_task(self, task: TaskRecord, instruction: str) -> bool:
         """Cache-preserving mid-task steer via Codex `turn/steer`."""
         entry = self._active_clients.get(task.task_id)
-        if entry is None or (task.run_id and entry[3] != task.run_id):
+        if (
+            entry is None
+            or entry[3] != task.run_id
+            or not self._owns_run(task)
+            or self.tool_gate.is_run_revoked(task.run_id)
+        ):
             return False
         client, thread_id, turn_id, _ = entry
         await client.request(
@@ -893,13 +1210,18 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
     async def interrupt_task(self, task: TaskRecord) -> bool:
         """Two-step hard stop: revoke local tool authority + turn/interrupt + clean background terminals."""
-        entry = self._active_clients.get(task.task_id)
-        if entry is None or (task.run_id and entry[3] != task.run_id):
+        if not self._owns_run(task):
             return False
-        client, thread_id, turn_id, run_id = entry
         # Step 0: immediately revoke tool-gate authority & invalidate desktop observations.
-        self.tool_gate.revoke_run(run_id)
+        bridge = self._active_bridges.get(task.task_id)
+        if bridge is not None and bridge.run_id == task.run_id:
+            bridge.revoke()
+        self.tool_gate.revoke_run(task.run_id)
         self.coord.invalidate_observations("engine_interrupt", target_id=task.target_id)
+        entry = self._active_clients.get(task.task_id)
+        if entry is None or entry[3] != task.run_id:
+            return True
+        client, thread_id, turn_id, _ = entry
         # Step 1: interrupt active Codex turn.
         await client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=15.0)
         # Step 2: clean any background terminal processes Codex spawned (proven required in verify_stop.py).

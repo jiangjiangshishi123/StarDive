@@ -258,4 +258,91 @@ import Testing
         )
         #expect(plain == "AXTextField 'Search' value='\(String(repeating: "a", count: 60))'")
     }
+
+    @Test func collectExtractsToggleStateEnabledAndExcludesSecureSubtrees() throws {
+        #expect(AXSearch.roles.isSuperset(of: ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXTab"]))
+
+        let window = Node("window", role: "AXWindow", title: "Settings")
+
+        let checkedBox = Node("checked-box", role: "AXCheckBox", title: "Auto-update")
+        checkedBox.values[kAXValueAttribute] = NSNumber(value: 1)
+        checkedBox.values[kAXEnabledAttribute] = kCFBooleanTrue
+
+        let uncheckedDisabledBox = Node("disabled-box", role: "AXCheckBox", title: "Beta channel")
+        uncheckedDisabledBox.values[kAXValueAttribute] = NSNumber(value: 0)
+        uncheckedDisabledBox.values[kAXEnabledAttribute] = kCFBooleanFalse
+
+        let radio = Node("radio", role: "AXRadioButton", title: "Dark")
+        radio.values[kAXValueAttribute] = NSNumber(value: 1)
+
+        let switchGroup = Node("switch-row", role: "AXGroup", title: "Notifications")
+        let toggleSwitch = Node("switch", role: "AXSwitch")
+        toggleSwitch.values[kAXValueAttribute] = kCFBooleanTrue
+        toggleSwitch.values[kAXEnabledAttribute] = kCFBooleanFalse
+        switchGroup.children = [toggleSwitch]
+
+        let selectedTab = Node("tab-general", role: "AXTab", title: "General")
+        selectedTab.values[kAXSelectedAttribute] = kCFBooleanTrue
+        selectedTab.values[kAXEnabledAttribute] = kCFBooleanTrue
+
+        let nonBoolEnabled = Node("plain-btn", role: "AXButton", title: "Apply")
+        nonBoolEnabled.values[kAXEnabledAttribute] = "false" as CFString
+
+        let secure = Node("password", role: "AXTextField", title: "Password", subrole: "AXSecureTextField")
+        secure.values[kAXValueAttribute] = "hunter2" as CFString
+        secure.values[kAXEnabledAttribute] = kCFBooleanTrue
+        let underSecure = Node("under-secure-box", role: "AXCheckBox", title: "Remember")
+        underSecure.values[kAXValueAttribute] = NSNumber(value: 1)
+        secure.children = [underSecure]
+
+        window.children = [
+            checkedBox,
+            uncheckedDisabledBox,
+            radio,
+            switchGroup,
+            selectedTab,
+            nonBoolEnabled,
+            secure,
+        ]
+
+        let t = Tree()
+        let found = t.collect([window])
+        func info(_ key: String) throws -> AXElementInfo {
+            try #require(found.first { $0.0.key == key }?.1)
+        }
+
+        let checkedInfo = try info("checked-box")
+        #expect(checkedInfo.role == "AXCheckBox")
+        #expect(checkedInfo.value == "1")
+        #expect(checkedInfo.enabled == true)
+
+        let disabledInfo = try info("disabled-box")
+        #expect(disabledInfo.role == "AXCheckBox")
+        #expect(disabledInfo.value == "0")
+        #expect(disabledInfo.enabled == false)
+
+        let radioInfo = try info("radio")
+        #expect(radioInfo.role == "AXRadioButton")
+        #expect(radioInfo.value == "1")
+        #expect(radioInfo.enabled == nil)
+
+        let switchInfo = try info("switch")
+        #expect(switchInfo.role == "AXSwitch")
+        #expect(switchInfo.value == "1")
+        #expect(switchInfo.enabled == false)
+        #expect(switchInfo.ancestor == "Notifications")
+
+        let tabInfo = try info("tab-general")
+        #expect(tabInfo.role == "AXTab")
+        #expect(tabInfo.value == "1")
+        #expect(tabInfo.enabled == true)
+
+        let nonBoolInfo = try info("plain-btn")
+        #expect(nonBoolInfo.enabled == nil)
+
+        // Password field and everything under it are strictly excluded without reading details.
+        #expect(!found.contains { $0.0.key == "password" || $0.0.key == "under-secure-box" })
+        #expect(t.reads.filter { $0.0 == "password" }.map(\.1) == [[kAXRoleAttribute, kAXSubroleAttribute]])
+        #expect(!t.reads.contains { $0.0 == "under-secure-box" })
+    }
 }
