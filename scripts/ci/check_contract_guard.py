@@ -65,6 +65,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/qwen_duplex.py",
         "src/freefall/live/qwen_native_vad.py",
+        "src/freefall/live/qwen_readonly.py",  # CAP-VISION-02: full-screen and native inspect evidence
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/action_barrier.py",
         "src/freefall/stardive/arbiter.py",  # R-SESS-13 spoken option matching
