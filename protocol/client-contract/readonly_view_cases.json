@@ -2,6 +2,11 @@
   "schema": 1,
   "rule": "R-VIEW-01",
   "description": "Muted current-screen question. Each second contributes one synthetic full-screen heartbeat. The brain sends one image and requests one answer. A terminal task error replaces an unsupported answer.",
+  "inspect_requests": {
+    "full": {"max_edge": 2048},
+    "crop": {"max_edge": 2048, "region": [250, 250, 500, 500], "inspect_id": 1},
+    "legacy": {"max_edge": 2048, "region": [250, 250, 500, 500]}
+  },
   "notices": {
     "frame_held": {"code": "task", "category": "task", "terminal": true, "message": "屏幕共享已暂停，恢复后请再试一次。"},
     "scope_changed": {"code": "task", "category": "task", "terminal": true, "message": "共享范围或权限已变化，请确认当前画面后再试一次。"},

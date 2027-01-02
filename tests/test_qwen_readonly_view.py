@@ -74,6 +74,10 @@ class _Peer:
         if event["type"] == "session.update":
             self.pending.put_nowait({"type": "session.updated", "session": event["session"]})
         elif event["type"] == GENERATE:
+            if self.reply.startswith("inspect") and self.pending.empty():
+                # Without the provider's item ID the adapter has no retained full-screen
+                # context and intentionally downgrades a regional request to full screen.
+                self.pending.put_nowait({"type": "input_audio_buffer.committed", "item_id": "first"})
             self.pending.put_nowait({"type": "response.text.delta", "delta": self.reply})
             self.pending.put_nowait({"type": "response.done", "response": {"status": "completed"}})
 
@@ -531,6 +535,7 @@ def test_readonly_delivery_does_not_archive_after_target_changes_while_client_ac
             await t.run()
             # The reply was valid on delivery. The awaited send must not authorize a later archive.
             assert t.says() == [ANSWER]
+            assert not any(m["type"] == "error" for m in t.client.messages)
             assert not t.agent.context.dialogue_history
             assert not t.agent.context._window_turns
             assert not t.agent.context.history_frame_steps()
@@ -924,3 +929,200 @@ def test_readonly_expiry_before_delivery_has_a_single_request_owner(replacement)
                 s.owner = True
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("mode", ["full", "crop", "legacy"])
+@pytest.mark.parametrize("change", ["steady", "heartbeat", "page", "gap", "old_capture", "wrong_image"])
+def test_native_readonly_inspect_keeps_fullscreen_evidence(platform, mode, change):
+    async def run():
+        async with _turn(platform) as t:
+            s = t.session
+            s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+            if mode != "legacy":
+                s.capabilities.add("frame.inspect.id")
+            s.displays[1].update(width_pt=2560, height_pt=1600, scale=1.0)
+            first = s.ring.newest()
+            first.meta.pop("region")
+            t.agent.max_steps = 3
+            send = t.client.send
+            traces = []
+            t.agent._emit_diag_trace = lambda **fields: traces.append(fields)
+            t.peer.reply = "inspect\n" if mode == "full" else "inspect 500 500\n"
+
+            async def frame(seq, data, **fields):
+                s.media(HEADER.pack(1, float(seq), seq) + data)
+                meta = dict(seq=seq, display=1, scale=1.0, captured=float(seq)) | fields
+                await s.receive(json.dumps({"type": "media.frame.meta", "data": meta}))
+
+            async def respond(raw):
+                await send(raw)
+                event = json.loads(raw)
+                if event["type"] != "frame.request":
+                    return
+                data = event["data"]
+                assert data == _VIEW_FIXTURE["inspect_requests"][mode]
+                t.peer.reply = f"done {ANSWER}\n"
+                meta = {}
+                if mode != "full":
+                    meta["crop_region"] = data["region"]
+                    if mode == "crop":
+                        meta["inspect_id"] = data["inspect_id"]
+                if change == "old_capture":
+                    meta["captured"] = 0.5
+                color = (31, 59, 179) if change == "wrong_image" else (178, 32, 39)
+                width, height = (2048, 1280) if mode == "full" else (1280, 800)
+                await frame(2, _jpeg(width, height, color), **meta)
+                if change in ("page", "heartbeat", "gap"):
+                    await frame(4 if change == "gap" else 3, SECOND if change == "page" else FIRST)
+
+            t.client.send = respond
+            await t.run()
+            assert len([m for m in t.client.messages if m["type"] == "frame.request"]) == 1
+            if change in ("steady", "heartbeat"):
+                assert t.says() == [ANSWER]
+                assert len(t.peer.events(IMAGE)) == len(t.peer.events(GENERATE)) == 2
+                assert [record.frame.seq for record in t.agent.context._window_turns] == [1, 2]
+                assert t.agent._uploaded_ws_frames[-1][1].seq == 2
+                assert not any(m["type"] == "error" for m in t.client.messages)
+            else:
+                t.assert_paused()
+                assert [e["err"] for e in traces if e["ev"] == "step" and e["idx"] == 1] == ["stale_view"]
+                assert len(t.peer.events(IMAGE)) == len(t.peer.events(GENERATE)) == 1
+                assert [m["data"] for m in t.client.messages if m["type"] == "error"] == [
+                    _VIEW_FIXTURE["notices"]["stale_view"]
+                ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["session.updated", "response.done"])
+def test_readonly_held_during_handshake_or_answer_has_terminal_notice_and_step(stage):
+    async def run():
+        async with _turn() as t:
+            traces = []
+            t.agent._emit_diag_trace = lambda **fields: traces.append(fields)
+            t.change_at(stage, lambda: t.session.note_frames_held("privacy"))
+            await t.run()
+            assert not t.says()
+            assert [m["data"] for m in t.client.messages if m["type"] == "error"] == [
+                _VIEW_FIXTURE["notices"]["frame_held"]
+            ]
+            assert [e.get("err") for e in traces if e["ev"] == "step"] == ["frame_held"]
+            t.assert_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("problem", ["none", "other_id", "other_box", "swapped", "missing_display", "late_meta"])
+def test_readonly_window_snap_after_aligned_cruise_and_full_inspect(platform, problem):
+    from PIL import ImageDraw
+
+    from freefall.stardive.vision import compute_tile_dimensions
+
+    def encode(image, quality):
+        stream = io.BytesIO()
+        image.save(stream, "JPEG", quality=quality)
+        return stream.getvalue()
+
+    # A 2560x1600 shared display. The client may expand or shift the requested
+    # crop to frame the actual window and encode that portion at a higher quality.
+    desktop = Image.new("RGB", (2560, 1600), "#d5dfec")
+    draw = ImageDraw.Draw(desktop)
+    draw.rectangle((448, 272, 1983, 1231), fill="#ffffff")
+    draw.rectangle((448, 272, 759, 1231), fill="#283755")
+    for row in range(10):
+        y = 300 + row * 84
+        draw.rectangle((820, y, 1940, y + 72), fill="#e2e7ed" if row % 2 else "#f4f6fa")
+        draw.text((844, y + 24), f"Test item {row + 1:03d} / offline workspace", fill="#374553", font_size=24)
+    crop = desktop.crop((448, 272, 1984, 1232))
+    cruise = encode(desktop.resize(compute_tile_dimensions(*desktop.size)[:2]), 70)
+    full = encode(desktop.resize((2048, 1280)), 90)
+    snap = encode(crop, 90)
+
+    async def run():
+        async with _turn(platform) as t:
+            s = t.session
+            s.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+            if platform == "macos":
+                s.displays[1].update(width_pt=1280, height_pt=800, scale=2.0)
+            else:
+                s.displays[1].update(width_pt=2560, height_pt=1600, scale=1.0)
+            t.agent.max_steps = 4
+            send = t.client.send
+            t.peer.reply = "inspect\n"
+
+            async def meta(seq, **fields):
+                data = dict(seq=seq, display=1, scale=s.displays[1]["scale"], captured=float(seq)) | fields
+                if problem == "missing_display" and seq == 4:
+                    del data["display"]
+                await s.receive(json.dumps({"type": "media.frame.meta", "data": data}))
+
+            def jpeg(seq, data):
+                s.media(HEADER.pack(1, float(seq), seq) + data)
+
+            async def respond(raw):
+                await send(raw)
+                event = json.loads(raw)
+                if event["type"] != "frame.request":
+                    return
+                data = event["data"]
+                if "region" not in data:
+                    assert data == _VIEW_FIXTURE["inspect_requests"]["full"]
+                    t.peer.reply = "inspect 500 500\n"
+                    jpeg(3, full)
+                    await meta(3)
+                    return
+                assert data == _VIEW_FIXTURE["inspect_requests"]["crop"]
+                t.peer.reply = f"done {ANSWER}\n"
+                region = [175, 170, 600, 600] if problem != "other_box" else [0, 0, 175, 170]
+                jpeg(4, snap)
+                if problem == "swapped":
+                    jpeg(5, cruise)
+                    await meta(5)
+                await meta(4, inspect_id=2 if problem == "other_id" else 1, crop_region=region)
+                if problem != "swapped":
+                    jpeg(5, cruise)
+                    await meta(5)
+                if problem == "late_meta":
+                    await meta(4, inspect_id=2, crop_region=region)
+
+            jpeg(2, cruise)
+            await meta(2)
+            t.client.send = respond
+            await t.run()
+            requests = [m["data"] for m in t.client.messages if m["type"] == "frame.request"]
+            assert len(requests) == 2
+            if problem == "none":
+                assert t.says() == [ANSWER]
+                assert len(t.peer.events(IMAGE)) == 3
+                records = t.agent.context._window_turns
+                assert [rec.frame.seq for rec in records] == [2, 3, 4]
+                assert records[-1].frame.crop_region == (175, 170, 600, 600)
+                assert [f.seq for _, f in t.agent._uploaded_ws_frames] == [2, 3, 4]
+            else:
+                t.assert_paused()
+                assert len(t.peer.events(IMAGE)) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "size,buffer,crop,expected",
+    [
+        # Fractional physical dimensions are rounded before aligning the crop.
+        ((1691 * 1.5, 1067 * 1.5), (2537, 1601), (0, 0, 1269, 801), [(1269, 801)]),
+        ((3840.0, 2160.0), (3840, 2160), (619, 353, 2619, 1528), [(2048, 1194), (2048, 1195)]),
+        ((10240.0, 5760.0), (8192, 4608), (6272, 3528, 1920, 1080), [(1920, 1080)]),
+    ],
+)
+def test_readonly_native_crop_uses_actual_pixel_buffer_and_client_fit(size, buffer, crop, expected):
+    from freefall.live.qwen_readonly import _matches_native_crop
+
+    bounds = [v * 1000 / dimension for v, dimension in zip(crop, buffer * 2)]
+    for dimensions in expected:
+        assert _matches_native_crop(size, bounds, dimensions)
+    w, h = expected[0]
+    assert not _matches_native_crop(size, bounds, (w // 2, h // 2))
+    assert not _matches_native_crop(size, bounds, (w, h + 2))

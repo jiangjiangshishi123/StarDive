@@ -92,10 +92,12 @@ import Testing
             "agent.trace ts=2026-12-29T01:02:07Z agent=stardive sid=a1b2c3d4 turn=1 step=4 idx=3 ev=step in=voice mode=drive inspect_src=roi_coord_echo rcpt=user_utterance_echo_in_type,combo_aborted,combo_aborted_unknown",
             "agent.trace ts=2026-12-29T01:02:07Z agent=stardive sid=a1b2c3d4 turn=1 step=5 idx=4 ev=step in=voice mode=drive rcpt=empty_combo,timed_keys_unsupported,mode_unavailable,combo_rejected",
             "agent.trace ts=2026-12-29T01:02:08Z agent=stardive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive inspect_src=watchdog cancel_why=voice_barge_in barge_abs=2 barge_abt=1 barge_coa=0 outcome=cancelled",
+            "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=session_end mode=drive turns=2 steps=5 idle_ff=3 ws_roll=1",
         ]
         let invalid = [
             "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=turn_end cancel_why=secret_reason",
             "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=turn_end barge_abs=two",
+            "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=session_end idle_ff=bad",
             "agent.trace ts=2026-12-29T01:02:09Z agent=stardive sid=a1b2c3d4 ev=session_start caps=frame_inspect,unknown_cap",
         ]
         let result = DiagnosticReport.safeLines((valid + invalid).joined(separator: "\n"), secrets: [])
@@ -323,5 +325,17 @@ import Testing
         #expect(headerOnly.contains("App: 0.99.5"))
         #expect(headerOnly.contains("FinalReview: evaluated=14, allowed=12"))
         #expect(!headerOnly.contains("--- brain.log:"))
+    }
+
+    @Test func diagnosticReportEmitsConfirmationsFactLine() {
+        var onFacts = makeReportFacts()
+        onFacts.confirmations = true
+        let onText = DiagnosticReport.text(onFacts, logs: [], secrets: [])
+        #expect(onText.contains("Confirmations: on"))
+
+        var offFacts = makeReportFacts()
+        offFacts.confirmations = false
+        let offText = DiagnosticReport.text(offFacts, logs: [], secrets: [])
+        #expect(offText.contains("Confirmations: off"))
     }
 }

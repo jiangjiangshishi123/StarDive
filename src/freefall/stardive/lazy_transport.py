@@ -11,7 +11,7 @@ from freefall.live.qwen_readonly import ReadonlyView
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.base import TurnTelemetry
-from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter, TextScopeExpired
 from freefall.stardive.audio import CHUNK_BYTES
 from freefall.stardive.context import ContextManager
 from freefall.stardive.vision import ScaledFrame
@@ -55,6 +55,8 @@ class _Turn:
     committing: bool = False
     preserve_socket: bool = False
     failure: Exception | None = None
+    text_ready: asyncio.Event | None = None
+    text_allowed: Callable[[], bool] | None = None
     task: asyncio.Task = field(init=False)
 
 
@@ -95,6 +97,8 @@ class LazyTransport:
     def _check(self, t: _Turn):
         if self._turn is not t or self._closed or t.key[0] <= self._cancelled:
             raise asyncio.CancelledError
+        if t.text_allowed is not None and not t.text_allowed():
+            raise TextScopeExpired("text scope expired")
         if not self._allowed(*t.key):
             raise PermissionError("audio scope expired")
 
@@ -122,7 +126,7 @@ class LazyTransport:
             and self._turn in (None, t)
         )
 
-    def _begin(self, key, start):
+    def _begin(self, key, start, *, text_allowed: Callable[[], bool] | None = None):
         if self._closed or key[0] <= self._cancelled or key <= self._last:
             raise ValueError("retired turn")
         if not self._allowed(*key):
@@ -136,9 +140,21 @@ class LazyTransport:
             asyncio.get_running_loop().time() + self._handshake_timeout_s,
             ws=existing_ws,
             initial_ws=existing_ws,
+            text_ready=asyncio.Event() if text_allowed is not None else None,
+            text_allowed=text_allowed,
         )
         t.task = asyncio.create_task(self._pump(t))
         return t
+
+    def prepare_text(self, epoch: int, allowed: Callable[[], bool]) -> None:
+        """Reserve the real turn so a fast refusal and the original deadline survive until commit."""
+        if not self.can_prewarm:
+            raise ValueError("transport busy")
+        self._begin((epoch, 0), 0, text_allowed=allowed)
+
+    def preparing_text(self, epoch: int) -> bool:
+        t = self._turn
+        return t is not None and t.key == (epoch, 0) and t.text_ready is not None and not t.committing
 
     @property
     def can_prewarm(self) -> bool:
@@ -194,7 +210,17 @@ class LazyTransport:
         ws_before = getattr(self._adapter, "_ws", None)
         try:
             async with asyncio.timeout_at(deadline):
-                await self._adapter.open(self._context.system_prompt)
+                if turn is not None and turn.text_ready is not None:
+                    ready = turn.text_ready
+
+                    async def prompt_when_ready():
+                        await ready.wait()
+                        self._check(turn)
+                        return self._context.system_prompt
+
+                    await self._adapter.open_for_text(prompt_when_ready)
+                else:
+                    await self._adapter.open(self._context.system_prompt)
         finally:
             if (
                 turn is not None
@@ -281,7 +307,7 @@ class LazyTransport:
             if t is None and self._max_pending_bytes is not None and len(pcm16) > self._max_pending_bytes:
                 raise BufferError("audio send backlog exceeded")
             t = t or self._begin(key, sample_start)
-            if key != t.key or t.committing:
+            if key != t.key or t.committing or t.text_ready is not None:
                 raise ValueError("inactive turn")
             self._check(t)
             if sample_start != t.end:
@@ -446,11 +472,19 @@ class LazyTransport:
                 t = self._begin(key, 0)
             if not t or t.key != key or t.committing:
                 raise ValueError("inactive turn")
+            if t.text_ready is not None:
+                self._check(t)
+                if audio_pcm is not None or not user_text:
+                    raise ValueError("expected a text turn")
+                t.text_ready.set()
             t.committing = True
             t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta, readonly_view))
         try:
             result = await t.task
             if t.failure:
+                # Revocation outranks even a simultaneous retryable handshake timeout.
+                if t.text_allowed is not None:
+                    self._check(t)
                 raise t.failure
             self._check(t)
             return result
@@ -462,6 +496,8 @@ class LazyTransport:
 
     async def _finish(self, t: _Turn, request: _Commit):
         self._check(t)
+        # From here normal streaming checks apply. A new confirmation can be a valid reply.
+        t.text_allowed = None
         audio_pcm = request.audio_pcm
         if audio_pcm is not None and len(audio_pcm) % 2:
             raise ValueError("invalid audio length")

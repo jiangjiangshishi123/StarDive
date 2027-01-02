@@ -68,6 +68,7 @@ class ROIGuardResult:
     sum_channel: float = 0.0
     sum_chroma: float = 0.0
     changed_tiles: int = 0
+    continuous_animation: bool = False
 
 
 def check_tile_grid_roi_mutation(
@@ -81,6 +82,8 @@ def check_tile_grid_roi_mutation(
     frame_height: int = 0,
     resampled: bool = False,
     ambient_tiles: Iterable[tuple[int, int]] | None = None,
+    continuous_animation: bool = False,
+    high_risk: bool = False,
     peak_threshold: float = DEFAULT_GRID_PEAK_THRESHOLD,
     sum_threshold: float = DEFAULT_GRID_SUM_THRESHOLD,
     chroma_threshold: float = DEFAULT_GRID_CHROMA_THRESHOLD,
@@ -139,8 +142,18 @@ def check_tile_grid_roi_mutation(
         elif mode == "post_click" and tile_area >= 1800.0:
             eff_post = max(2.0, min(eff_post, 2.5))
 
+    eff_min_changed_tiles = int(min_changed_tiles)
     if resampled and mode == "pre_click":
         noise_floor = max(noise_floor, _RESAMPLED_NOISE_FLOOR)
+    if continuous_animation and not high_risk and mode == "pre_click":
+        # Continuous full-screen animation (e.g. live canvas/game): dampen mild
+        # background sway while keeping modal popups, sharp icon swaps, and all
+        # sensitive/high-risk targets strictly guarded.
+        eff_peak *= 1.4
+        eff_sum *= 2.0
+        eff_chroma *= 1.15
+        eff_chroma_sum *= 1.15
+        eff_min_changed_tiles = max(eff_min_changed_tiles, 6)
 
     nx = max(0.0, min(1000.0, float(x_norm)))
     ny = max(0.0, min(1000.0, float(y_norm)))
@@ -228,7 +241,7 @@ def check_tile_grid_roi_mutation(
             mutated, reason = True, "grid_chroma_shift"
         elif peak_max >= eff_peak or sum_max >= eff_sum:
             mutated, reason = True, "grid_luma_shift"
-        elif changed_tiles >= min_changed_tiles:
+        elif changed_tiles >= eff_min_changed_tiles:
             mutated, reason = True, "grid_neighborhood_shift"
         else:
             mutated, reason = False, "grid_stable"
@@ -244,6 +257,7 @@ def check_tile_grid_roi_mutation(
         sum_channel=float(sum_max),
         sum_chroma=float(sum_chroma),
         changed_tiles=changed_tiles,
+        continuous_animation=continuous_animation,
     )
 
 
@@ -265,6 +279,8 @@ def _check_pixel_roi_mutation(
     radius_px: int = 32,
     mean_diff_threshold: float = 22.0,
     ambient_tiles: Iterable[tuple[int, int]] | None = None,
+    continuous_animation: bool = False,
+    high_risk: bool = False,
 ) -> ROIGuardResult:
     """Localized 64x64 pixel fallback when client tile grids are absent.
 
@@ -290,12 +306,12 @@ def _check_pixel_roi_mutation(
     bw = box[2] - box[0]
     bh = box[3] - box[1]
     if bw <= 0 or bh <= 0:
-        return ROIGuardResult(False, 0.0, False, True, "pixel_empty")
+        return ROIGuardResult(False, 0.0, False, True, "pixel_empty", continuous_animation=continuous_animation)
 
     a = im1.crop(box).tobytes()
     b = im2.crop(box).tobytes()
     if a == b:
-        return ROIGuardResult(False, 0.0, False, True, "pixel_identical")
+        return ROIGuardResult(False, 0.0, False, True, "pixel_identical", continuous_animation=continuous_animation)
 
     ambient_set: frozenset[tuple[int, int]] | None = None
     col_gxs: tuple[int, ...] = ()
@@ -364,20 +380,42 @@ def _check_pixel_roi_mutation(
             used_tile_grid=False,
             decoded_image=True,
             reason="pixel_post_click_changed" if mutated else "pixel_stable",
+            continuous_animation=continuous_animation,
         )
 
     # Exempt narrow blinking vertical text caret (<= 4px wide, <= 72 changed px).
     if changed_px > 0 and changed_px <= _CARET_MAX_CHANGED_PX and (max_x - min_x + 1) <= _CARET_MAX_WIDTH_PX:
-        return ROIGuardResult(False, float(mean_diff), False, True, "pixel_caret_exempt")
+        return ROIGuardResult(
+            False, float(mean_diff), False, True, "pixel_caret_exempt", continuous_animation=continuous_animation
+        )
 
-    if mean_diff >= mean_diff_threshold:
-        return ROIGuardResult(True, float(mean_diff), False, True, "pixel_mean_diff")
+    eff_mean_diff = mean_diff_threshold * 1.4 if (continuous_animation and not high_risk) else mean_diff_threshold
+    if mean_diff >= eff_mean_diff:
+        return ROIGuardResult(
+            True, float(mean_diff), False, True, "pixel_mean_diff", continuous_animation=continuous_animation
+        )
     if chroma_px >= _SMALL_ICON_MIN_CHROMA_PX:
-        return ROIGuardResult(True, float(max(mean_diff, chroma_px / 8.0)), False, True, "pixel_icon_chroma_swap")
+        return ROIGuardResult(
+            True,
+            float(max(mean_diff, chroma_px / 8.0)),
+            False,
+            True,
+            "pixel_icon_chroma_swap",
+            continuous_animation=continuous_animation,
+        )
     if changed_px >= _SMALL_ICON_MIN_CHANGED_PX:
-        return ROIGuardResult(True, float(max(mean_diff, changed_px / 10.0)), False, True, "pixel_icon_area_swap")
+        return ROIGuardResult(
+            True,
+            float(max(mean_diff, changed_px / 10.0)),
+            False,
+            True,
+            "pixel_icon_area_swap",
+            continuous_animation=continuous_animation,
+        )
 
-    return ROIGuardResult(False, float(mean_diff), False, True, "pixel_stable")
+    return ROIGuardResult(
+        False, float(mean_diff), False, True, "pixel_stable", continuous_animation=continuous_animation
+    )
 
 
 def check_frame_roi_mutation(
@@ -390,6 +428,8 @@ def check_frame_roi_mutation(
     radius_px: int = 32,
     mean_diff_threshold: float = 22.0,
     ambient_tiles: Iterable[tuple[int, int]] | None = None,
+    continuous_animation: bool = False,
+    high_risk: bool = False,
 ) -> ROIGuardResult:
     """Fast-screen ROI mutation around `(x_norm, y_norm)`.
 
@@ -411,6 +451,8 @@ def check_frame_roi_mutation(
                 frame_width=fw,
                 frame_height=fh,
                 ambient_tiles=ambient_tiles,
+                continuous_animation=continuous_animation,
+                high_risk=high_risk,
                 post_click_threshold=max(2.0, min(mean_diff_threshold, DEFAULT_POST_CLICK_GRID_THRESHOLD)),
             )
         aw = int(getattr(frame_after, "width", 0) or 0)
@@ -435,6 +477,8 @@ def check_frame_roi_mutation(
             frame_height=fh,
             resampled=resampled,
             ambient_tiles=ambient_tiles,
+            continuous_animation=continuous_animation,
+            high_risk=high_risk,
             peak_threshold=DEFAULT_GRID_PEAK_THRESHOLD * scale,
             sum_threshold=DEFAULT_GRID_SUM_THRESHOLD * scale,
             chroma_threshold=DEFAULT_GRID_CHROMA_THRESHOLD * scale,
@@ -450,4 +494,6 @@ def check_frame_roi_mutation(
         radius_px=radius_px,
         mean_diff_threshold=mean_diff_threshold,
         ambient_tiles=ambient_tiles,
+        continuous_animation=continuous_animation,
+        high_risk=high_risk,
     )

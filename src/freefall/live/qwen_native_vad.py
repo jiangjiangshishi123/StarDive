@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from copy import copy
@@ -99,19 +100,33 @@ _BUSY_PROBE_PREFIX_VOICED_MS = 420
 _BUSY_PROBE_REPROBE_VOICED_MS = 720
 _BUSY_PROBE_MAX_WAIT_S = 0.60
 _BUSY_PROBE_ASR_TIMEOUT_S = 0.45
-# Conservative idle far-field filtering: defer WS dial/upload while idle when speech energy
-# stays below max(gate_min_rms, 0.30 * owner_rms); silently discard once local silence reaches
-# 360 ms or sustained low-volume chatter reaches 800 ms, while preserving lossless pcm_buf
-# upload if volume rises (soft-onset owner speech) or user explicitly flushes.
-IDLE_FARFIELD_RATIO = 0.30
+# Idle far-field filtering scaled by mic sensitivity mode (`quiet` 0.25x, `auto` 0.40x, `nearfield` 0.50x):
+# defer WS dial/upload while idle when speech energy stays below max(gate_min_rms, ratio * owner_rms);
+# silently discard once local silence reaches 360 ms or sustained low-volume chatter reaches 800 ms,
+# while preserving lossless pcm_buf upload if sustained volume rises over a 300 ms window or explicit PTT flushes.
+IDLE_FARFIELD_RATIO = 0.40
+IDLE_FARFIELD_RATIO_QUIET = 0.25
+IDLE_FARFIELD_RATIO_NEARFIELD = 0.50
+IDLE_FARFIELD_WINDOW_FRAMES = 15  # 300 ms @ 20 ms/frame
 IDLE_FARFIELD_SILENCE_DISCARD_MS = 360
 IDLE_FARFIELD_MAX_DEFER_VOICED_MS = 800
+# Busy far-field and adaptive high-noise backoff thresholds:
+# >= 3 absorbed busy utterances within 15 s raises busy far-field floor to 0.55x and keeps
+# candidates < 0.65 * owner_rms on non-blocking async probe (no Phase-1 HOLD freeze).
+BUSY_FARFIELD_RATIO = 0.35
+BUSY_HIGH_NOISE_WINDOW_S = 15.0
+BUSY_HIGH_NOISE_ABSORB_THRESHOLD = 3
+BUSY_HIGH_NOISE_FARFIELD_RATIO = 0.55
+BUSY_HIGH_NOISE_NONBLOCKING_RATIO = 0.65
+COLD_START_OWNER_RMS_MIN = 800.0
+_EMPTY_DONE_RE = re.compile(r"^done(?:\s+[\"'`.,。！？…:：;\-–—]*\s*)?$", re.IGNORECASE)
 # Short trailing silence padded only on explicit flush/short-speaker-lock completion so
 # server VAD can finalize cleanly when mic input ends abruptly.
 FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _ERROR_REPLY_COOLDOWN_S = 10.0
-_BLOCKED_REJECT_COOLDOWN_S = 5.0
+_BLOCKED_REJECT_COOLDOWN_S = 2.5
+_POST_HOLD_FRAME_WAIT_S = 0.45
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
 _ZERO_SE_FRAGMENT_MAX_AGE_S = 6.0
@@ -254,8 +269,10 @@ class NativeVoiceTurn:
     onset_rms: float = 0.0
     voiced_rms_samples: list[float] = field(default_factory=list)
     owner_rms_recorded: bool = False
+    provisional_owner_rms: bool = False
     pending_pad_trailing_silence: bool = False
     pending_allow_short_barge_in: bool = False
+    post_hold_waited: bool = False
     local_silent_ms: int = 0
     silent_since_upload_ms: int = 0
     upload_started: bool = False
@@ -424,6 +441,8 @@ class QwenNativeVadDuplex:
         enable_busy_probe: bool | None = None,
         hot_tail_s: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        initial_owner_rms: float = 0.0,
+        on_owner_rms_update: Callable[[float], None] | None = None,
     ) -> None:
         self.agent = agent
         self.speaker = speaker
@@ -441,7 +460,34 @@ class QwenNativeVadDuplex:
         self._enable_busy_probe = enable_busy_probe
         self.arbiter = BargeInArbiter()
         self._barge_holds: set[tuple[int, str]] = set()
-        self._owner_speech_rms_p50: float = 0.0
+        self._barge_absorbed_times: deque[float] = deque()
+        init_rms = initial_owner_rms
+        if (
+            isinstance(init_rms, bool)
+            or not isinstance(init_rms, (int, float))
+            or not math.isfinite(init_rms)
+            or init_rms <= 0.0
+        ):
+            sess_init = getattr(getattr(agent, "s", None), "initial_owner_speech_rms", 0.0)
+            if (
+                not isinstance(sess_init, bool)
+                and isinstance(sess_init, (int, float))
+                and math.isfinite(sess_init)
+                and sess_init > 0.0
+            ):
+                init_rms = float(sess_init)
+            else:
+                init_rms = 0.0
+        else:
+            init_rms = float(init_rms)
+        self._owner_speech_rms_p50: float = init_rms
+        self._owner_rms_provisional: bool = False
+        self._active_turn_cold_guard: tuple[NativeVoiceTurn, int, int, int, int] | None = None
+        if on_owner_rms_update is not None:
+            self._on_owner_rms_update: Callable[[float], None] | None = on_owner_rms_update
+        else:
+            sess_cb = getattr(getattr(agent, "s", None), "record_owner_speech_rms", None)
+            self._on_owner_rms_update = sess_cb if callable(sess_cb) else None
         self.idle_farfield_filtered: int = 0
         self.barge_absorbed: int = 0
         self.barge_aborts: int = 0
@@ -763,8 +809,14 @@ class QwenNativeVadDuplex:
             return False
         return True
 
+    def on_frame_hold_cleared(self) -> None:
+        """Reset blocked-reject cooldown whenever a screen-sharing hold episode clears."""
+        self._last_blocked_reject = None
+
     def on_frame(self, frame: Frame) -> None:
         """Sync changed screen frames during active speech at <= 1 fps."""
+        if self.agent.s.frame_hold(frame) is None:
+            self._last_blocked_reject = None
         c = self.current
         if c is None or not c.first_audio_sent:
             return
@@ -810,13 +862,13 @@ class QwenNativeVadDuplex:
             self.gate.reset()
             self.calibrate = True
         if gate_open:
-            self.put("flush", (uid, "flush", close_metrics))
+            self.put("flush", (uid, "pause_flush", close_metrics))
             return True
         queued = list(getattr(self.events, "_queue", ()))
         has_speech_events = any(kind in _NATIVE_SPEECH_EVENT_KINDS for kind, _ in queued)
         has_close_or_flush = any(kind in ("close", "flush") for kind, _ in queued)
         if self.current is not None and not has_close_or_flush and not self.current.server_speech_stopped:
-            self.put("flush", (int(self.current.key[1]), "flush", close_metrics))
+            self.put("flush", (int(self.current.key[1]), "pause_flush", close_metrics))
             return True
         if not has_close_or_flush:
             pending_uid: int | None = None
@@ -831,7 +883,7 @@ class QwenNativeVadDuplex:
                         pending_uid = int(ev_uid)
                         break
             if pending_uid is not None:
-                self.put("flush", (pending_uid, "flush", close_metrics))
+                self.put("flush", (pending_uid, "pause_flush", close_metrics))
                 return True
         return bool(has_speech_events or self.current is not None)
 
@@ -889,6 +941,22 @@ class QwenNativeVadDuplex:
         else:
             self.audio_eval.write("utterance", payload)
 
+    def _prune_barge_absorbed_times(self, now: float | None = None) -> None:
+        times = getattr(self, "_barge_absorbed_times", None)
+        if times is None:
+            return
+        ts = float(self.clock()) if now is None else float(now)
+        cutoff = ts - BUSY_HIGH_NOISE_WINDOW_S
+        while times and times[0] < cutoff:
+            times.popleft()
+
+    def _is_busy_high_noise(self) -> bool:
+        times = getattr(self, "_barge_absorbed_times", None)
+        if times is None:
+            return False
+        self._prune_barge_absorbed_times()
+        return len(times) >= BUSY_HIGH_NOISE_ABSORB_THRESHOLD
+
     def _inc_barge_absorbed(self, c: NativeVoiceTurn | None = None) -> None:
         if c is not None:
             if c.barge_absorbed_counted:
@@ -896,6 +964,11 @@ class QwenNativeVadDuplex:
             c.barge_absorbed_counted = True
         self.barge_absorbed = int(getattr(self, "barge_absorbed", 0)) + 1
         self.agent.stats["barge_absorbed"] = int(self.agent.stats.get("barge_absorbed", 0)) + 1
+        times = getattr(self, "_barge_absorbed_times", None)
+        if times is not None:
+            now = float(self.clock())
+            self._prune_barge_absorbed_times(now)
+            times.append(now)
 
     def _inc_barge_aborts(self) -> None:
         self.barge_aborts = int(getattr(self, "barge_aborts", 0)) + 1
@@ -909,15 +982,136 @@ class QwenNativeVadDuplex:
         self.idle_farfield_filtered = int(getattr(self, "idle_farfield_filtered", 0)) + 1
         self.agent.stats["idle_farfield_filtered"] = int(self.agent.stats.get("idle_farfield_filtered", 0)) + 1
 
+    def _notify_owner_rms_update(self, rms: float) -> None:
+        cb = getattr(self, "_on_owner_rms_update", None)
+        if callable(cb) and math.isfinite(rms) and rms > 0.0:
+            with suppress(Exception):
+                cb(float(rms))
+
+    def _cold_start_owner_rms_floor(self) -> float:
+        gate = getattr(self, "gate", None)
+        profile = getattr(gate, "profile", None)
+        gate_min_rms = float(getattr(profile, "min_rms", 300.0) or 300.0)
+        return max(gate_min_rms * 2.0, COLD_START_OWNER_RMS_MIN)
+
+    @staticmethod
+    def _is_empty_done_raw(raw_text: str) -> bool:
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        if not lines:
+            return True
+        return all(bool(_EMPTY_DONE_RE.fullmatch(ln)) for ln in lines)
+
+    def _set_provisional_owner_rms(self, c: NativeVoiceTurn, rms: float) -> bool:
+        if isinstance(rms, bool) or not isinstance(rms, (int, float)) or not math.isfinite(rms) or rms <= 0.0:
+            return False
+        if float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0) > 0.0:
+            return False
+        if float(rms) < self._cold_start_owner_rms_floor():
+            return False
+        self._owner_speech_rms_p50 = float(rms)
+        self._owner_rms_provisional = True
+        c.provisional_owner_rms = True
+        c.owner_rms_recorded = True
+        return True
+
+    def rollback_provisional_owner_rms(self, cand: NativeVoiceTurn | None = None) -> bool:
+        """Roll back an uncommitted cold-start provisional owner RMS baseline to 0.0."""
+        if not getattr(self, "_owner_rms_provisional", False):
+            return False
+        if cand is not None and not getattr(cand, "provisional_owner_rms", False):
+            return False
+        self._owner_speech_rms_p50 = 0.0
+        self._owner_rms_provisional = False
+        if cand is not None:
+            cand.provisional_owner_rms = False
+            cand.owner_rms_recorded = False
+        return True
+
+    def commit_provisional_owner_rms(self, cand: NativeVoiceTurn | None = None) -> bool:
+        """Solidify a cold-start provisional owner RMS baseline and publish it to Session cache."""
+        if not getattr(self, "_owner_rms_provisional", False):
+            return False
+        if cand is not None and not getattr(cand, "provisional_owner_rms", False):
+            return False
+        val = float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0)
+        self._owner_rms_provisional = False
+        if cand is not None:
+            cand.provisional_owner_rms = False
+        if val > 0.0 and math.isfinite(val):
+            self._notify_owner_rms_update(val)
+            return True
+        return False
+
+    def _should_rollback_provisional_owner_rms(
+        self,
+        c: NativeVoiceTurn,
+        *,
+        executed_action: bool,
+        dialogue_before: int,
+        ro_before: int,
+    ) -> bool:
+        if executed_action:
+            return False
+        a = self.agent
+        if (
+            c.cancel_event.is_set()
+            or a._cancel_event.is_set()
+            or c.error is not None
+            or (c.telemetry is not None and (bool(c.telemetry.error) or bool(c.telemetry.cancelled)))
+        ):
+            return True
+        raw_text = (c.telemetry.raw_text if c.telemetry is not None else "") or ""
+        if c.telemetry is not None and self._is_empty_done_raw(raw_text):
+            return True
+        dialogue_grew = int(getattr(a.context, "_dialogue_turn_seq", 0) or 0) > dialogue_before
+        if (
+            dialogue_grew
+            or a._pending_confirm is not None
+            or bool(a._pending_ask_options)
+            or bool(a._voice_question)
+            or int(a.stats.get("readonly_blocks", 0)) > ro_before
+        ):
+            return False
+        if (
+            getattr(a.context, "_dialogue_enabled", True)
+            and not getattr(a, "_memory_revoked", False)
+            and not getattr(a, "_closed", False)
+            and not is_sensitive_intent(c.transcript or "")
+        ):
+            return True
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        has_explicit_dsl_reply = any(re.match(r"^(?:done|ask|say)\s+\S", ln, re.IGNORECASE) for ln in lines)
+        return not has_explicit_dsl_reply
+
     def _record_owner_speech_rms(self, rms: float) -> None:
         """Update the near-field owner speech RMS baseline via a slow EMA."""
-        if not math.isfinite(rms) or rms <= 0.0:
+        if isinstance(rms, bool) or not isinstance(rms, (int, float)) or not math.isfinite(rms) or rms <= 0.0:
             return
         cur = float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0)
         if cur <= 0.0:
+            guard = getattr(self, "_active_turn_cold_guard", None)
+            if guard is not None:
+                guard_c, g_cmds, g_draws, g_slow, g_vfs = guard
+                a = self.agent
+                g_acted = (
+                    int(a.stats.get("commands_dispatched", 0)) > g_cmds
+                    or int(a.stats.get("draws_emitted", 0)) > g_draws
+                    or int(a.stats.get("slow_brain_turns", 0)) > g_slow
+                    or int(a.stats.get("vfs_ops", 0)) > g_vfs
+                )
+                g_raw = (guard_c.telemetry.raw_text if guard_c.telemetry is not None else "") or ""
+                if not g_acted and (
+                    float(rms) < self._cold_start_owner_rms_floor()
+                    or (guard_c.telemetry is not None and self._is_empty_done_raw(g_raw))
+                ):
+                    return
+            self._owner_speech_rms_p50 = float(rms)
+        elif getattr(self, "_owner_rms_provisional", False):
             self._owner_speech_rms_p50 = float(rms)
         else:
             self._owner_speech_rms_p50 = 0.8 * cur + 0.2 * float(rms)
+        self._owner_rms_provisional = False
+        self._notify_owner_rms_update(self._owner_speech_rms_p50)
 
     @staticmethod
     def _candidate_median_rms(c: NativeVoiceTurn) -> float:
@@ -933,6 +1127,19 @@ class QwenNativeVadDuplex:
             if frame_rms:
                 return float(median(frame_rms))
         return 0.0
+
+    def _idle_farfield_ratio(self) -> float:
+        gate = getattr(self, "gate", None)
+        profile = getattr(gate, "profile", None)
+        mode = str(getattr(profile, "sensitivity_mode", "auto") or "auto").strip().lower()
+        if mode == "quiet":
+            return IDLE_FARFIELD_RATIO_QUIET
+        if mode == "nearfield":
+            return IDLE_FARFIELD_RATIO_NEARFIELD
+        return float(IDLE_FARFIELD_RATIO)
+
+    def _busy_farfield_ratio(self) -> float:
+        return BUSY_HIGH_NOISE_FARFIELD_RATIO if self._is_busy_high_noise() else BUSY_FARFIELD_RATIO
 
     def _is_farfield_while_busy(self, c: NativeVoiceTurn) -> bool:
         """True iff candidate speech is significantly quieter than the calibrated owner baseline while busy."""
@@ -955,14 +1162,36 @@ class QwenNativeVadDuplex:
         profile = getattr(gate, "profile", None)
         gate_min_rms = float(getattr(profile, "min_rms", 300.0) or 300.0)
         cand_rms = self._candidate_median_rms(c)
-        return cand_rms > 0.0 and cand_rms < max(gate_min_rms, 0.35 * owner_rms)
+        return cand_rms > 0.0 and cand_rms < max(gate_min_rms, self._busy_farfield_ratio() * owner_rms)
+
+    def _is_high_noise_nonblocking_probe(self, c: NativeVoiceTurn) -> bool:
+        """True when busy high-noise backoff is active and candidate RMS < 0.65 * owner_rms."""
+        if not self._is_busy_high_noise():
+            return False
+        owner_rms = float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0)
+        if owner_rms <= 0.0:
+            return False
+        a = self.agent
+        pending_confirm = (
+            a._effective_pending_confirm()
+            if hasattr(a, "_effective_pending_confirm")
+            else getattr(a, "_pending_confirm", None)
+        )
+        if c.audio_only_confirm or pending_confirm is not None or getattr(a, "_pending_ask_options", ()):
+            return False
+        speaker = getattr(self, "speaker", None)
+        spk_state = getattr(speaker, "state", None)
+        if spk_state is not None and getattr(spk_state, "status", "disabled") != "disabled":
+            return False
+        cand_rms = self._candidate_median_rms(c)
+        return cand_rms > 0.0 and cand_rms < BUSY_HIGH_NOISE_NONBLOCKING_RATIO * owner_rms
 
     def _is_farfield_while_idle(self, c: NativeVoiceTurn) -> bool:
-        """True iff idle candidate speech stays below the conservative far-field threshold.
+        """True iff idle candidate speech stays below the sensitivity-linked far-field threshold.
 
-        Matches `_is_farfield_while_busy` preconditions with a stricter 0.30x threshold and
-        checks both overall median and recent 100 ms voiced window so soft-onset owner speech
-        triggers lossless upload immediately once volume rises.
+        Uses a 300 ms sliding voiced window (15 frames, or full median if < 15 frames) so brief
+        60-100 ms laugh/SFX spikes cannot punch through while soft-onset owner speech recovers
+        losslessly once sustained volume rises.
         """
         owner_rms = float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0)
         if owner_rms <= 0.0:
@@ -982,14 +1211,23 @@ class QwenNativeVadDuplex:
         gate = getattr(self, "gate", None)
         profile = getattr(gate, "profile", None)
         gate_min_rms = float(getattr(profile, "min_rms", 300.0) or 300.0)
-        threshold = max(gate_min_rms, IDLE_FARFIELD_RATIO * owner_rms)
+        threshold = max(gate_min_rms, self._idle_farfield_ratio() * owner_rms)
         cand_rms = self._candidate_median_rms(c)
         if cand_rms <= 0.0:
             return False
         samples = getattr(c, "voiced_rms_samples", None)
-        if samples and len(samples) >= 3:
-            cand_rms = max(cand_rms, float(median(samples[-5:])))
+        if samples:
+            window = samples[-IDLE_FARFIELD_WINDOW_FRAMES:] if len(samples) >= IDLE_FARFIELD_WINDOW_FRAMES else samples
+            cand_rms = max(cand_rms, float(median(window)))
         return cand_rms < threshold
+
+    def _is_busy_onset_subthreshold_after_idle(self, c: NativeVoiceTurn) -> bool:
+        """True when a busy-onset candidate that has not passed probe falls below idle (or high-noise 0.55x) floor."""
+        if self._is_farfield_while_idle(c):
+            return True
+        if self._is_busy_high_noise() and self._is_farfield_while_busy(c):
+            return True
+        return False
 
     @staticmethod
     def _is_genuine_fragment_continuation(pending_turns: list[NativeVoiceTurn] | None, text: str) -> bool:
@@ -1020,7 +1258,9 @@ class QwenNativeVadDuplex:
             or a._pending_confirm is not None
             or a._pending_ask_options
             or not self._is_agent_busy()
+            or not c.barge_in_ready()
             or self._is_farfield_while_busy(c)
+            or self._is_high_noise_nonblocking_probe(c)
         ):
             return
         holds = getattr(self, "_barge_holds", None)
@@ -1206,7 +1446,9 @@ class QwenNativeVadDuplex:
                 and not local_speech.is_loaded(local_speech.BUNDLED_DEFAULT)
                 and cand_rms < max(600.0, 0.5 * owner_rms)
             )
-            if self._is_agent_busy() and (self._is_farfield_while_busy(c) or cold_low_energy or c.busy_probe_absorbed):
+            if (self._is_agent_busy() or c.barge_in) and (
+                self._is_farfield_while_busy(c) or cold_low_energy or c.busy_probe_absorbed
+            ):
                 self._inc_barge_absorbed(c)
                 await self._discard(c, "barge_in_probe_timeout_absorbed")
                 return
@@ -1251,6 +1493,7 @@ class QwenNativeVadDuplex:
                         prev.stop_tx()
                 a._interrupt_for_voice(stop=True)
             else:
+                a._stop_pending_resume()
                 a._checkpoint_paused = False
                 a._takeover_paused = False
                 a.context.clear_primary_goal()
@@ -1261,8 +1504,50 @@ class QwenNativeVadDuplex:
             if not a._closed and not a.s.stopping and not a._has_queued_task():
                 await a.s.label("Listening")
             return
-        # Re-check busy state for non-abort utterances: if old task finished while probing,
-        # run normally unless this candidate was already absorbed background speech.
+        # Enforce far-field and `absorb` checks BEFORE `not actually_busy` so background noise
+        # or fillers probed while busy can never slip through as a new idle command if the old
+        # task happens to finish while probing.
+        if self._is_farfield_while_busy(c):
+            self._inc_barge_absorbed(c)
+            await self._discard(c, "barge_in_farfield_absorbed")
+            return
+        if decision.branch == "absorb":
+            if not actually_busy:
+                self._inc_barge_absorbed(c)
+                await self._discard(c, "barge_in_absorbed")
+                return
+            speech_resumed = c.voiced_ms > voiced_snapshot
+            paused_now = bool((closed_snapshot or c.local_silent_ms >= _BUSY_PROBE_PAUSE_MS) and not speech_resumed)
+            # If user paused after a leading filler (e.g. "嗯…") and resumed speaking while
+            # the first probe was in flight, allow at most 1 immediate follow-up re-probe.
+            if (
+                is_paused_or_closed
+                and speech_resumed
+                and not c.busy_probe_reprobed
+                and not c.busy_probe_absorbed
+            ):
+                c.busy_probe_attempts += 1
+                c.busy_probe_reprobed = True
+                self._start_busy_barge_probe(
+                    c,
+                    is_paused_or_closed=bool(closed_snapshot or c.local_silent_ms >= _BUSY_PROBE_PAUSE_MS),
+                    pad_trailing_silence=pad_trailing_silence,
+                    allow_short_barge_in=allow_short_barge_in,
+                )
+                return
+            self._inc_barge_absorbed(c)
+            if paused_now or c.busy_probe_reprobed or c.busy_probe_absorbed:
+                await self._discard(c, "barge_in_absorbed")
+                return
+            # Ongoing filler/chatter: release HOLD immediately so active clicks/typing continue;
+            # allow at most 1 follow-up re-probe only if voiced speech continues >= 720 ms past absorb.
+            c.busy_probe_attempts += 1
+            c.busy_probe_absorbed = True
+            c.busy_probe_absorbed_voiced_ms = c.voiced_ms
+            self._release_barge_hold(c)
+            return
+        # Re-check busy state for non-abort/non-absorb near-field utterances: if old task
+        # finished while probing, run normally unless this candidate was already absorbed.
         if not actually_busy:
             if c.busy_probe_absorbed:
                 self._inc_barge_absorbed(c)
@@ -1275,12 +1560,6 @@ class QwenNativeVadDuplex:
                 pad_trailing_silence=pad_trailing_silence,
                 allow_short_barge_in=allow_short_barge_in,
             )
-            return
-        # Far-field speech while busy: non-blocking probe only catches explicit abort;
-        # everything else is silently absorbed without freezing or cancelling the active task.
-        if self._is_farfield_while_busy(c):
-            self._inc_barge_absorbed(c)
-            await self._discard(c, "barge_in_farfield_absorbed")
             return
         # Active slow-brain task (e.g. Codex deliverable generation): inject near-field
         # user supplements/corrections (`steer` or `follow_up`) directly into `turn/steer`
@@ -1326,39 +1605,7 @@ class QwenNativeVadDuplex:
                 allow_short_barge_in=allow_short_barge_in,
             )
             return
-        # 2. `absorb`: release HOLD and never blindly escalate prolonged fillers/chatter into STEER.
-        if decision.branch == "absorb":
-            speech_resumed = c.voiced_ms > voiced_snapshot
-            paused_now = bool((closed_snapshot or c.local_silent_ms >= _BUSY_PROBE_PAUSE_MS) and not speech_resumed)
-            # If user paused after a leading filler (e.g. "嗯…") and resumed speaking while
-            # the first probe was in flight, allow at most 1 immediate follow-up re-probe.
-            if (
-                is_paused_or_closed
-                and speech_resumed
-                and not c.busy_probe_reprobed
-                and not c.busy_probe_absorbed
-            ):
-                c.busy_probe_attempts += 1
-                c.busy_probe_reprobed = True
-                self._start_busy_barge_probe(
-                    c,
-                    is_paused_or_closed=bool(closed_snapshot or c.local_silent_ms >= _BUSY_PROBE_PAUSE_MS),
-                    pad_trailing_silence=pad_trailing_silence,
-                    allow_short_barge_in=allow_short_barge_in,
-                )
-                return
-            self._inc_barge_absorbed(c)
-            if paused_now or c.busy_probe_reprobed or c.busy_probe_absorbed:
-                await self._discard(c, "barge_in_absorbed")
-                return
-            # Ongoing filler/chatter: release HOLD immediately so active clicks/typing continue;
-            # allow at most 1 follow-up re-probe only if voiced speech continues >= 720 ms past absorb.
-            c.busy_probe_attempts += 1
-            c.busy_probe_absorbed = True
-            c.busy_probe_absorbed_voiced_ms = c.voiced_ms
-            self._release_barge_hold(c)
-            return
-        # 3. `follow_up` (`cancel_inflight_step=False`): catches ambient office chatter falling
+        # 2. `follow_up` (`cancel_inflight_step=False`): catches ambient office chatter falling
         # into `new_goal` as well as non-interrupting follow-ups. Never interrupt the active task;
         # only allow genuine split-fragment continuations on pre-execution turns.
         pending_preexec = preemptable or coalescable
@@ -1604,11 +1851,11 @@ class QwenNativeVadDuplex:
                     if value.barge_in:
                         # Capture active turn at speech onset so even if that turn ends with
                         # `no_ack` while we hold/probe, unconfirmed-dispatch protection survives.
+                        # Defer Phase-1 HOLD until `c.barge_in_ready()` (160 ms continuous voiced)
+                        # and non-farfield to avoid freezing mouse/keyboard on brief SFX/chatter.
                         onset_active = self.active or self._active_turn_native_candidate()
                         if onset_active is not None:
                             value.interrupted_turn = onset_active
-                        if not self._is_farfield_while_busy(value):
-                            self._engage_barge_hold(value)
                     self.speaker.begin_utterance(*value.key)
                 elif kind == "busy_probe":
                     cand, task, text, is_paused_or_closed, voiced_snap, closed_snap, pad_tail, allow_short = value
@@ -1634,6 +1881,13 @@ class QwenNativeVadDuplex:
                             if cand.busy_probe_absorbed:
                                 self._inc_barge_absorbed(cand)
                                 await self._discard(cand, "barge_in_absorbed")
+                            elif (
+                                cand.barge_in
+                                and not cand.busy_probe_approved
+                                and self._is_busy_onset_subthreshold_after_idle(cand)
+                            ):
+                                self._inc_barge_absorbed(cand)
+                                await self._discard(cand, "barge_in_farfield_absorbed")
                             else:
                                 await self._maybe_start_upload(cand)
                         elif not cand.barge_in_ready():
@@ -1650,6 +1904,17 @@ class QwenNativeVadDuplex:
                             else:
                                 self._inc_barge_absorbed(cand)
                                 await self._discard(cand, "barge_in_farfield_absorbed")
+                        elif self._is_high_noise_nonblocking_probe(cand):
+                            self._release_barge_hold(cand)
+                            if self._busy_probe_enabled() and not cand.busy_probe_approved and self.speaker.can_upload(*cand.key):
+                                self._start_busy_barge_probe(
+                                    cand,
+                                    is_paused_or_closed=True,
+                                    pad_trailing_silence=True,
+                                    allow_short_barge_in=False,
+                                )
+                            else:
+                                await self._maybe_start_upload(cand, pad_trailing_silence=True)
                         else:
                             elapsed_audio = max(
                                 float(self.clock()) - cand.last_audio_mono,
@@ -1894,15 +2159,22 @@ class QwenNativeVadDuplex:
                     return
             # Local gate is already closed; no further mic packets will arrive for this utterance,
             # so always pad trailing silence and send EOF to let server VAD finalize cleanly.
+            # Only explicit PTT `flush()` relaxes short/idle-farfield gates; manual mute
+            # `flush_for_pause()` ("pause_flush") still enforces `_is_farfield_while_idle`.
+            is_explicit_ptt_flush = bool(is_flush and reason != "pause_flush")
             if (
-                not is_flush
+                not is_explicit_ptt_flush
                 and not c.audio_only_confirm
                 and self._is_agent_busy()
                 and not c.barge_in_ready()
             ):
                 await self._discard(c, "barge_in_too_short")
                 return
-            await self._maybe_start_upload(c, pad_trailing_silence=True, allow_short_barge_in=is_flush)
+            await self._maybe_start_upload(
+                c,
+                pad_trailing_silence=True,
+                allow_short_barge_in=is_explicit_ptt_flush,
+            )
             if (
                 self.current is c
                 and not c.cancel_event.is_set()
@@ -2051,6 +2323,35 @@ class QwenNativeVadDuplex:
             or getattr(a.s, "_active_slow_brain_task", None) is not None
         )
 
+    async def _wait_for_post_hold_frame(self, c: NativeVoiceTurn, *, timeout_s: float) -> bool:
+        """Wait briefly for a fresh post-hold frame after `frames_held` clears, cancellation-safe."""
+        a = self.agent
+        if a.s.frame_hold() is None:
+            return True
+        if timeout_s <= 0.0 or c.cancel_event.is_set() or self._closed:
+            return False
+        frame_task = asyncio.create_task(
+            a.s.ring.wait_for(
+                lambda f: (
+                    a.s.frames_held is not None
+                    or a.s.frame_hold(f) is None
+                    or c.cancel_event.is_set()
+                    or self._closed
+                ),
+                timeout_s,
+            )
+        )
+        cancel_task = asyncio.create_task(c.cancel_event.wait())
+        waiters: set[asyncio.Task[Any]] = {frame_task, cancel_task}
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in waiters:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return a.s.frame_hold() is None
+
     async def _maybe_start_upload(
         self,
         c: NativeVoiceTurn,
@@ -2079,9 +2380,29 @@ class QwenNativeVadDuplex:
             if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
                 await a._reject_blocked(reason)
             return
-        if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
-            return
         if not c.audio_only_confirm and a.s.frame_hold() is not None:
+            if a.s.frames_held is None and not c.post_hold_waited:
+                elapsed = max(0.0, float(self.clock()) - float(c.created_mono))
+                if not pad_trailing_silence and elapsed < _POST_HOLD_FRAME_WAIT_S:
+                    return
+                c.post_hold_waited = True
+                wait_s = max(0.05, _POST_HOLD_FRAME_WAIT_S - elapsed) if pad_trailing_silence else 0.05
+                await self._wait_for_post_hold_frame(c, timeout_s=wait_s)
+                if self.current is not c or c.cancel_event.is_set() or self._closed:
+                    return
+                if reason := c.blocked or a._authority_block_reason(c.authority):
+                    c.blocked = reason
+                    await self._discard(c, reason)
+                    if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
+                        await a._reject_blocked(reason)
+                    return
+            if a.s.frame_hold() is not None:
+                c.blocked = "frame_held"
+                await self._discard(c, "frame_held")
+                if not c.barge_in and self._should_emit_blocked_reject("frame_held"):
+                    await a._reject_blocked("frame_held")
+                return
+        if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
             return
         if (
             a._pending_confirm is not None
@@ -2096,21 +2417,45 @@ class QwenNativeVadDuplex:
             await self._discard(c, "barge_in_absorbed")
             return
         if (
+            not actually_busy
+            and c.barge_in
+            and not c.busy_probe_approved
+            and not allow_short_barge_in
+            and self._is_busy_onset_subthreshold_after_idle(c)
+        ):
+            if c.holding_dispatch:
+                self._release_barge_hold(c)
+            self._inc_barge_absorbed(c)
+            await self._discard(c, "barge_in_farfield_absorbed")
+            return
+        if (
             actually_busy
             and not allow_short_barge_in
             and not c.audio_only_confirm
             and not c.barge_in_ready()
         ):
             return
+        if (
+            actually_busy
+            and not c.audio_only_confirm
+            and a._pending_confirm is None
+            and not a._pending_ask_options
+            and not c.busy_probe_absorbed
+            and not c.busy_probe_approved
+            and not self.speaker.can_upload(*c.key)
+            and not self._is_farfield_while_busy(c)
+            and not self._is_high_noise_nonblocking_probe(c)
+        ):
+            self._engage_barge_hold(c)
         if not self.speaker.can_upload(*c.key):
             return
         c.permit = copy(self.speaker)
         if not c.authorized():
             return
-        # Conservative idle far-field filtering (zero added latency for near-field speech):
+        # Idle far-field filtering (zero added latency for near-field speech):
         # defer WS dial/upload while retaining `c.pcm_buf` so soft-onset owner speech uploads
-        # losslessly as soon as volume rises; silently discard if energy stays sub-threshold
-        # through 360 ms silence, 800 ms low-volume chatter, or natural local gate close.
+        # losslessly as soon as sustained volume rises; silently discard if energy stays
+        # sub-threshold through 360 ms silence, 800 ms low-volume chatter, or local gate close.
         if not actually_busy and not allow_short_barge_in and self._is_farfield_while_idle(c):
             if c.holding_dispatch:
                 self._release_barge_hold(c)
@@ -2180,7 +2525,11 @@ class QwenNativeVadDuplex:
                 if paused_or_closed:
                     await self._discard(c, "barge_in_absorbed")
                 return
-            self._engage_barge_hold(c)
+            if self._is_high_noise_nonblocking_probe(c):
+                if c.holding_dispatch:
+                    self._release_barge_hold(c)
+            else:
+                self._engage_barge_hold(c)
             if c.busy_probe_pending or (c.busy_probe_task is not None and not c.busy_probe_task.done()):
                 return
             enough_prefix = bool(
@@ -2826,8 +3175,11 @@ class QwenNativeVadDuplex:
                 or bool(c.preempted_fragment)
                 or bool(getattr(a, "_pending_ask_options", ()))
                 or bool(getattr(a, "_awaiting_ask_reply", False))
+                or getattr(a.s, "awaiting_resume_reply", False)
             ):
                 read_extra["wait_for_transcript_s"] = 0.35
+            elif self.enable_transcription:
+                read_extra["wait_for_transcript_s"] = 0.30
             c.reading_response = True
             try:
                 tel = await adapter.read_native_vad_turn(
@@ -3036,6 +3388,13 @@ class QwenNativeVadDuplex:
             if c.steering:
                 a.context.steering = True
             c.execution_started = True
+            cmds_before = int(a.stats.get("commands_dispatched", 0))
+            draws_before = int(a.stats.get("draws_emitted", 0))
+            slow_before = int(a.stats.get("slow_brain_turns", 0))
+            vfs_before = int(a.stats.get("vfs_ops", 0))
+            ro_before = int(a.stats.get("readonly_blocks", 0))
+            dialogue_before = int(getattr(a.context, "_dialogue_turn_seq", 0) or 0)
+            self._active_turn_cold_guard = (c, cmds_before, draws_before, slow_before, vfs_before)
             if (
                 float(getattr(self, "_owner_speech_rms_p50", 0.0) or 0.0) <= 0.0
                 and not c.owner_rms_recorded
@@ -3050,9 +3409,8 @@ class QwenNativeVadDuplex:
                 and (not c.transcript or not is_filler_transcript(c.transcript))
             ):
                 cand_rms = self._candidate_median_rms(c)
-                if cand_rms > 0.0:
-                    self._record_owner_speech_rms(cand_rms)
-                    c.owner_rms_recorded = True
+                if cand_rms >= self._cold_start_owner_rms_floor():
+                    self._set_provisional_owner_rms(c, cand_rms)
             await a._run_utterance(
                 bytes(c.pcm_buf),
                 "",
@@ -3065,7 +3423,39 @@ class QwenNativeVadDuplex:
                 utterance_started_at=c.created_mono,
                 native_vad_turn=c,
             )
+            if c.provisional_owner_rms:
+                executed_action = (
+                    int(a.stats.get("commands_dispatched", 0)) > cmds_before
+                    or int(a.stats.get("draws_emitted", 0)) > draws_before
+                    or int(a.stats.get("slow_brain_turns", 0)) > slow_before
+                    or int(a.stats.get("vfs_ops", 0)) > vfs_before
+                )
+                if self._should_rollback_provisional_owner_rms(
+                    c,
+                    executed_action=executed_action,
+                    dialogue_before=dialogue_before,
+                    ro_before=ro_before,
+                ):
+                    self.rollback_provisional_owner_rms(c)
+                else:
+                    self.commit_provisional_owner_rms(c)
         finally:
+            if c.provisional_owner_rms:
+                guard = getattr(self, "_active_turn_cold_guard", None)
+                acted = False
+                if guard is not None and guard[0] is c:
+                    _, g_cmds, g_draws, g_slow, g_vfs = guard
+                    acted = (
+                        int(a.stats.get("commands_dispatched", 0)) > g_cmds
+                        or int(a.stats.get("draws_emitted", 0)) > g_draws
+                        or int(a.stats.get("slow_brain_turns", 0)) > g_slow
+                        or int(a.stats.get("vfs_ops", 0)) > g_vfs
+                    )
+                if acted:
+                    self.commit_provisional_owner_rms(c)
+                else:
+                    self.rollback_provisional_owner_rms(c)
+            self._active_turn_cold_guard = None
             c.exiting_run = True
             a.context.steering = False
             self.active = None

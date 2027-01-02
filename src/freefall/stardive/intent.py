@@ -80,6 +80,12 @@ _DESKTOP_VIEW_ACTION_INTENT = re.compile(
     rf"(?!\s+{_EN_UI_OR_ERR}\b))",
     re.I,
 )
+_TASK_EXECUTION_ACTION_INTENT = re.compile(
+    r"(?:(?:帮我|替我|去|继续)?(?:玩|打)(?:斗地主|麻将|扫雷|五子棋|象棋|植物大战僵尸|游戏|牌)|"
+    r"出牌|打牌|叫地主|抢地主|摸牌|碰牌|杠牌|胡牌|标雷|插旗|翻开(?:格子|这[个块])?|"
+    r"(?:帮我|替我|去)?(?:订|预订|买)(?:一张|两张|几张|去[^\s，,。]{1,8}的?)?(?:机票|车票|火车票|高铁票|酒店|门票|外卖|咖啡))",
+    re.I,
+)
 
 # A standalone comment on how something looks or sounds is not permission to act.
 # Keep the subject narrow. In 那就用看起来比较亮的, 那 starts an instruction.
@@ -129,7 +135,11 @@ def is_readonly_intent(text: str | None) -> bool:
         excluded
         and not _NO_TOUCH.search(cleaned)
         and not _READONLY_INTENT.search(cleaned)
-        and (_QUIT_WRITE_INTENT.search(remaining) or _DESKTOP_VIEW_ACTION_INTENT.search(remaining))
+        and (
+            _QUIT_WRITE_INTENT.search(remaining)
+            or _DESKTOP_VIEW_ACTION_INTENT.search(remaining)
+            or _TASK_EXECUTION_ACTION_INTENT.search(remaining)
+        )
     ):
         return False
     return bool(
