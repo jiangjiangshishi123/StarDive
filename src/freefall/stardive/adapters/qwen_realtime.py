@@ -189,6 +189,10 @@ def _snapshot_memory_key(snapshot: str) -> str:
     return "actions:" + hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:24]
 
 
+class TextScopeExpired(PermissionError):
+    """Local authority changed while preparing a typed request, before any user input."""
+
+
 class HostedError(ProviderError):
     """Only fixed, user-facing reasons may cross the gateway boundary."""
 
@@ -834,6 +838,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 ):
                     await self._open_session(self._system_prompt)
 
+    async def open_for_text(self, ready: Callable[[], Awaitable[str]]) -> None:
+        """Handshake now, but send no instructions until the text turn commits."""
+        async with self._session_lock:
+            if self._ws is not None:
+                raise ConnectionError("text socket superseded")
+            await self._open_session("", text_ready=ready)
+
     async def open_native_vad(
         self,
         system_prompt: str,
@@ -906,10 +917,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         *,
         vad_type: str | None = None,
         enable_transcription: bool = False,
+        text_ready: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         self._reset_socket_state(preserve_goal=True)
         try:
-            if vad_type is None:
+            if text_ready is not None:
+                await self._connect(system_prompt, text_ready=text_ready)
+            elif vad_type is None:
                 await self._connect(system_prompt)
             else:
                 await self._connect_native_vad(
@@ -921,6 +935,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 # Subclasses overriding _connect() publish a ready socket directly.
                 self._system_prompt = system_prompt
                 self._acked_system_prompt = system_prompt
+        except TextScopeExpired:
+            # A local revocation must not become a transient hosted transport error.
+            raise
         except (Exception, asyncio.CancelledError) as exc:
             if self.hosted_session is not None and isinstance(exc, Exception):
                 refusal = _refusal(exc, "handshake")
@@ -1203,7 +1220,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             max_size=16 * 1024 * 1024,
         )
 
-    async def _connect(self, system_prompt: str) -> None:
+    async def _connect(self, system_prompt: str, *, text_ready: Callable[[], Awaitable[str]] | None = None) -> None:
         self._system_prompt = system_prompt
         phases = _ConnectionPhases()
         raw = await self._dial()
@@ -1226,6 +1243,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
             phases.created = phases.now()
             # Publish only after the latest instructions have been acknowledged.
+            if text_ready is not None:
+                prompt = await text_ready()
+                if self._handshake_ws is not ws:
+                    raise asyncio.CancelledError
+                self._system_prompt = prompt
             while self._handshake_ws is ws:
                 prompt = self._system_prompt
                 update = _session_update(prompt)
@@ -1243,6 +1265,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     return
             raise asyncio.CancelledError
         except BaseException:
+            if text_ready is not None and self._handshake_ws is not ws:
+                # A concurrent stop detached this unpublished socket and owns its close.
+                raise
             if self._handshake_ws is ws:
                 self._handshake_ws = None
                 if self._ws is None:

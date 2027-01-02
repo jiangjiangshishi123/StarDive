@@ -62,6 +62,7 @@ from ..stardive.adapters.base import ModelSessionAdapter
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
+    TextScopeExpired,
     direct_error,
     fatal_hosted_status,
     fatal_telemetry_status,
@@ -5658,6 +5659,8 @@ class QwenDirectLiveAgent:
             return
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        turn_adapter = self.adapter
+        turn_failed = False
         authority = self._capture_authority()
         cursor = self._cursor_from_pointer(pointer)
         self._cancel_event.clear()
@@ -5717,18 +5720,31 @@ class QwenDirectLiveAgent:
                 text_input=True,
                 skip_fast_lane=True,
             )
+        except BaseException:
+            turn_failed = True
+            raise
         finally:
-            self._busy = False
-            self._active_turn = None
-            if (
-                isinstance(self.adapter, QwenRealtimeAdapter)
-                and not self._cancel_event.is_set()
-                and not self._memory_revoked
-                and not self._closed
-            ):
-                await self.adapter.disconnect_idle()
-            else:
-                await self.adapter.close()
+            # A replacement may already own the adapter or the task slot.
+            if self.turn is asyncio.current_task():
+                self.turn = None
+            if self._active_turn is asyncio.current_task():
+                self._busy = False
+                self._active_turn = None
+                if self.adapter is turn_adapter:
+                    try:
+                        if (
+                            isinstance(turn_adapter, QwenRealtimeAdapter)
+                            and not self._cancel_event.is_set()
+                            and not self._memory_revoked
+                            and not self._closed
+                        ):
+                            await turn_adapter.disconnect_idle()
+                        else:
+                            await turn_adapter.close()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if not turn_failed:
+                            raise
+                        _log.warning("text turn cleanup failed err=%s", type(exc).__name__)
 
     async def _ask_confirmation(self, summary: str, *, text_input: bool) -> None:
         # Neither the spoken question nor a previous list of choices is authority.
@@ -7134,6 +7150,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        prepared_text_epoch = None
         turn_used_slow_brain = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
@@ -8021,6 +8038,23 @@ class QwenDirectLiveAgent:
                                     else None
                                 )
                             )
+                            if (
+                                index == 0
+                                and not ws_retry_count
+                                and text_input
+                                and not spoken_fallback
+                                and not had_pending_confirm
+                                and not pending_options
+                                and not sensitive_intent
+                                and not interrupted
+                                and pending_pcm is None
+                                and not pending_prestreamed
+                                and next_tier == "cruise"
+                                and in_place_ws
+                                and self is getattr(self.s, "_qwen_text_agent", None)
+                                and isinstance(self.duplex, QwenDuplex)
+                            ):
+                                prepared_text_epoch = self.duplex.prepare_text(turn_authority, raw_frame)
                             scaled = await self._run_vision(
                                 scale_frame,
                                 raw_frame.jpeg,
@@ -10373,6 +10407,8 @@ class QwenDirectLiveAgent:
                         query=step_recall_query,
                         frontmost_app=fg_step,
                     )
+                    if prepared_text_epoch is not None and index == 0 and not ws_retry_count:
+                        stream_kwargs["prepared_text_epoch"] = prepared_text_epoch
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -10759,7 +10795,54 @@ class QwenDirectLiveAgent:
                         )
                         _record_step_timing()
                         break
+                except TextScopeExpired:
+                    if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                        self.context._window_turns.pop()
+                    reason = self._turn_block_reason(turn_authority) or "scope_changed"
+                    if (
+                        reason == "cancelled"
+                        or self._active_turn is not asyncio.current_task()
+                        or self.s._qwen_text_agent is not self
+                        or self.s.live is not None
+                        or self.s._closed
+                    ):
+                        outcome = "cancelled"
+                        _record_step_timing()
+                        raise asyncio.CancelledError from None
+                    outcome = "error"
+                    turn_err = self.stats["last_error"] = reason
+                    if reason == "frame_held":
+                        await _reject_frame_held(clear_ink=False)
+                    else:
+                        await self._emit_action_failure(
+                            "共享范围或权限已变化，请确认当前画面后再试一次。", text_input=True
+                        )
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=turn_rec.step_id,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=step_tier,
+                        inspect_src=step_inspect_src,
+                        hires=step_hires,
+                        src=step_src,
+                        sent=step_sent,
+                        tiles=step_tiles,
+                        verbs=["none"],
+                        ctrl="cancelled",
+                        rcpt=[reason],
+                        err=reason,
+                        dur_ms=round((time.monotonic() - step_t0) * 1000),
+                    )
+                    _record_step_timing()
+                    break
                 except asyncio.CancelledError:
+                    if prepared_text_epoch is not None and index == 0:
+                        if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                            self.context._window_turns.pop()
+                        outcome = "cancelled"
                     if _turn_has_discarded_frame() and self.duplex is not None:
                         self.duplex.keep_live_connection = False
                     _log.info(
@@ -11596,6 +11679,10 @@ class QwenDirectLiveAgent:
         finally:
             await self._release_held_keys()
             self.context.steering = prev_steering
+            # Uncommitted handshakes must retire even if the following history writes fail.
+            if prepared_text_epoch is not None and self.duplex is not None:
+                if self.duplex.transport.preparing_text(prepared_text_epoch):
+                    await self.duplex.transport.cancel(prepared_text_epoch, "text_abandoned")
             is_steering_barge = (
                 self._cancel_event.is_set()
                 and self._interrupt_reason == "voice_barge_in"

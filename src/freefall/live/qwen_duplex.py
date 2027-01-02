@@ -20,6 +20,7 @@ from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
+    TextScopeExpired,
     direct_error,
     hosted_error,
     is_fatal_hosted_error,
@@ -1024,6 +1025,63 @@ class QwenDuplex:
             and not a.s.frame_hold()
         )
 
+    def prepare_text(self, authority, frame: Frame) -> int | None:
+        """Reserve one cold, mic-off text turn. Voice prewarm may send session instructions."""
+        a = self.agent
+        adapter = a.adapter
+        if (
+            not self.native_stream
+            or type(adapter) is not QwenRealtimeAdapter
+            or a.stream_audio_live
+            or self.active
+            or self.owner
+            or self.draining
+            or self.cleanup
+            or not isinstance(self.transport, LazyTransport)
+            or self.transport._adapter is not adapter
+            or not self.transport.can_prewarm
+            or adapter._handshake_ws is not None
+            or adapter._session_lock.locked()
+        ):
+            return None
+        owner = asyncio.current_task()
+        session_id = a.s.voice_session_id
+        generation = a.context.revoke_generation
+
+        def allowed():
+            # A retired request can no longer report an error to the current
+            # client. Keep cancellation separate from a real scope change.
+            if (
+                a._active_turn is not owner
+                or a.s._qwen_text_agent is not a
+                or a.s.live is not None
+                or a.adapter is not adapter
+                or a.s._closed
+                or a._closed
+                or a.s.stopping
+                or a._cancel_event.is_set()
+            ):
+                raise asyncio.CancelledError
+            return (
+                a.context.revoke_generation == generation
+                and a.s.voice_session_id == session_id
+                and a.s.owner is True
+                and not a.s._pending_confirms
+                and a._effective_pending_confirm() is None
+                and not a._memory_revoked
+                and not a._last_takeover_scope
+                and not a._turn_block_reason(authority)
+                and a.s.capture_mode == "screen"
+                and a.s._frame_ready(frame, a.s._fresh_cutoff)
+            )
+
+        if not allowed():
+            return None
+        self.authority = authority
+        self.wire_epoch += 1
+        self.transport.prepare_text(self.wire_epoch, allowed)
+        return self.wire_epoch
+
     def _prewarm(self, c):
         # A verified short reply may be handled locally without ever owning a turn.
         if (
@@ -1470,7 +1528,11 @@ class QwenDuplex:
                 a.context.previewing = False
                 self.owner = None
             return
-        if not (c and pcm and self.owner is c):
+        prepared = kwargs.get("prepared_text_epoch")
+        if prepared is not None:
+            if prepared != self.wire_epoch or not self.transport.preparing_text(prepared):
+                raise asyncio.CancelledError("text turn retired")
+        elif not (c and pcm and self.owner is c):
             self.wire_epoch += 1
         self.authority, self.owner = authority, c
         epoch = self.wire_epoch
@@ -1530,6 +1592,8 @@ class QwenDuplex:
                     break
                 yield delta
             await task
+        except TextScopeExpired:
+            raise
         except PermissionError:
             # Let the caller report the precise scope change after the handshake.
             if not a._turn_block_reason(authority):
