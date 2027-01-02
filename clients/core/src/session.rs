@@ -514,12 +514,12 @@ fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool 
             .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
-/// Symmetric Gate 3 continuous-animation re-observation window (`6 s`, `24 px`,
+/// Symmetric Gate 3 continuous-animation re-observation window (`15 s`, `48 px`,
 /// strictly newer `frame_seq`, identical non-risky non-generic native AX/UIA control
 /// or verified harmless browser/canvas surface with unchanged process & top-level
 /// window identity/title/geometry; matches macOS `ClientSession.Gate3AnimatedTargetMemo`).
-const ANIMATED_GATE3_TTL: Duration = Duration::from_secs(6);
-const ANIMATED_GATE3_MAX_DISTANCE_PX: f64 = 24.0;
+const ANIMATED_GATE3_TTL: Duration = Duration::from_secs(15);
+const ANIMATED_GATE3_MAX_DISTANCE_PX: f64 = 48.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate3AnimatedKind {
@@ -569,8 +569,42 @@ fn is_eligible_animated_gate3_target(snap: &ax_guard::AxTargetSnapshot) -> bool 
     true
 }
 
+fn is_completely_unlabeled_gate3(snap: &ax_guard::AxTargetSnapshot) -> bool {
+    let val = if snap.is_text_role() { "" } else { snap.value.as_str() };
+    [snap.title.as_str(), snap.label.as_str(), val, snap.help.as_str()]
+        .iter()
+        .all(|f| f.trim().is_empty())
+}
+
 fn is_web_canvas_gate3_role(role: &str) -> bool {
-    matches!(role, "Document" | "Pane" | "Group" | "Image" | "Custom" | "Control")
+    matches!(
+        role,
+        "Document" | "Pane" | "Group" | "Image" | "Custom" | "Control" | "Unknown" | "Text"
+    )
+}
+
+fn is_unlabeled_control_gate3_role(role: &str) -> bool {
+    matches!(role, "Button" | "Hyperlink" | "CheckBox" | "Slider" | "MenuItem")
+}
+
+fn named_control_snapshot_matches(lhs: &ax_guard::AxTargetSnapshot, rhs: &ax_guard::AxTargetSnapshot) -> bool {
+    if lhs.role != rhs.role
+        || lhs.title != rhs.title
+        || lhs.label != rhs.label
+        || lhs.identifier != rhs.identifier
+        || lhs.dialog != rhs.dialog
+        || lhs.help != rhs.help
+    {
+        return false;
+    }
+    if lhs.title.is_empty() && lhs.label.is_empty() {
+        return lhs.value == rhs.value;
+    }
+    true
+}
+
+fn web_canvas_snapshot_matches(lhs: &ax_guard::AxTargetSnapshot, rhs: &ax_guard::AxTargetSnapshot) -> bool {
+    lhs.dialog.is_empty() && rhs.dialog.is_empty() && lhs.title == rhs.title && lhs.label == rhs.label
 }
 
 fn animated_gate3_kind(snap: &ax_guard::AxTargetSnapshot) -> Option<Gate3AnimatedKind> {
@@ -583,7 +617,19 @@ fn animated_gate3_kind(snap: &ax_guard::AxTargetSnapshot) -> Option<Gate3Animate
     if is_eligible_animated_gate3_target(snap) {
         return Some(Gate3AnimatedKind::NamedControl);
     }
-    if is_web_canvas_gate3_role(snap.role.as_str()) && snap.dialog.trim().is_empty() {
+    if !snap.dialog.trim().is_empty() {
+        return None;
+    }
+    if is_web_canvas_gate3_role(snap.role.as_str()) {
+        let has_generic_confirmation_caption =
+            ax_guard::is_generic_or_empty(Some(snap), false) && !is_completely_unlabeled_gate3(snap);
+        return if has_generic_confirmation_caption {
+            None
+        } else {
+            Some(Gate3AnimatedKind::WebCanvasSurface)
+        };
+    }
+    if is_unlabeled_control_gate3_role(snap.role.as_str()) && is_completely_unlabeled_gate3(snap) {
         return Some(Gate3AnimatedKind::WebCanvasSurface);
     }
     None
@@ -3377,16 +3423,17 @@ impl<T: Transport> Client<T> {
                                         && seq > memo.frame_seq
                                         && memo.recorded_at.elapsed() <= ANIMATED_GATE3_TTL
                                         && points_within_px(Some(pt), Some(memo.point), ANIMATED_GATE3_MAX_DISTANCE_PX)
-                                        && memo.snapshot == snap
                                         && match kind {
                                             Gate3AnimatedKind::NamedControl => {
-                                                !memo.recipient_supported
-                                                    || (rec_supported
-                                                        && cur_recipient.is_some()
-                                                        && cur_recipient == memo.recipient)
+                                                named_control_snapshot_matches(&memo.snapshot, &snap)
+                                                    && (!memo.recipient_supported
+                                                        || (rec_supported
+                                                            && cur_recipient.is_some()
+                                                            && cur_recipient == memo.recipient))
                                             }
                                             Gate3AnimatedKind::WebCanvasSurface => {
-                                                rec_supported
+                                                web_canvas_snapshot_matches(&memo.snapshot, &snap)
+                                                    && rec_supported
                                                     && cur_recipient.is_some()
                                                     && cur_recipient == memo.recipient
                                                     && memo.window_stamp.is_some()

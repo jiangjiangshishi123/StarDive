@@ -237,6 +237,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         watchdog?.cancel()
         trailingTimer?.cancel()
         actionFallbackTimer?.cancel()
+        pendingAfterHoldRecovery?.cancel()
     }
 
     static let stoppedError = NSError(domain: "StarDive", code: 3, userInfo: [NSLocalizedDescriptionKey: "capture stopped"])
@@ -597,6 +598,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [self] in
             rateUpdateGeneration &+= 1
             cancelPending(resetPacer: true)
+            cancelAfterHoldRecovery()
         }
         Task { try? await s?.stopCapture() }
     }
@@ -643,6 +645,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             lastHoldDetail = holdDetail()
             cancelPending()
             cancelActionFallback()
+            cancelAfterHoldRecovery()
             let now = self.now()
             let since = holdSince ?? now
             holdSince = since
@@ -674,6 +677,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             filterGeneration &+= 1
             rateUpdateGeneration &+= 1
             cancelPending(resetPacer: true)
+            cancelAfterHoldRecovery()
         }
         guard !stopped else { return }
         if let reason = ScreenCaptureInterruption.reason(for: error) {
@@ -701,6 +705,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var snapshotPending = false
     private var lastRecovery: Double?
+    private var pendingAfterHoldRecovery: DispatchWorkItem?
+    private var afterHoldSnapshotQueued = false
+    /// Cap for delayed post-hold recovery retries when rate-limited by `lastRecovery`.
+    var afterHoldRecoveryMaxDelay: Double = 0.35
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
@@ -1044,6 +1052,24 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func cancelAfterHoldRecovery() {
+        pendingAfterHoldRecovery?.cancel()
+        pendingAfterHoldRecovery = nil
+        afterHoldSnapshotQueued = false
+    }
+
+    private func scheduleAfterHoldRecovery(after delay: Double) {
+        guard pendingAfterHoldRecovery == nil, !stopped, lastHold == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingAfterHoldRecovery = nil
+            guard !self.stopped, self.lastHold == nil else { return }
+            self.requestSnapshot(.quiet(afterHold: true), bypassRecoveryCooldown: true)
+        }
+        pendingAfterHoldRecovery = work
+        queue.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+    }
+
     /// A quiet stream can go silent or keep delivering empty samples. Only a
     /// frame actually sent satisfies the heartbeat. Take a fresh snapshot
     /// through the same filter, geometry checks and mask on the capture queue.
@@ -1051,7 +1077,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         requestSnapshot(.quiet(afterHold: afterHold))
     }
 
-    private func requestSnapshot(_ kind: SnapshotKind) {
+    private func requestSnapshot(_ kind: SnapshotKind, bypassRecoveryCooldown: Bool = false) {
         guard !stopped, !snapshotPending else {
             if snapshotPending, !stopped {
                 switch kind {
@@ -1071,6 +1097,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 case .actionBoundary:
                     actionSnapshotQueued = pacer.hasActionBoundary
+                case .quiet(let afterHold) where afterHold:
+                    if lastHold == nil {
+                        afterHoldSnapshotQueued = true
+                    }
                 case .quiet, .trailing:
                     break
                 }
@@ -1086,8 +1116,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             inspectMaxEdge = nil
             if afterHold {
                 // The frame that cleared the hold was captured before the new
-                // grant. Request fresh pixels, without a loop on a flapping hold.
-                if let lastRecovery, asked - lastRecovery < max(1, options.heartbeat) { return }
+                // grant. Request fresh pixels, bounding flapping holds with a
+                // single delayed retry so a static screen never stalls Brain's
+                // hold_generation recovery.
+                guard lastHold == nil else { return }
+                let cooldown = max(1.0, options.heartbeat)
+                if !bypassRecoveryCooldown, let lastRecovery, asked - lastRecovery < cooldown {
+                    let remaining = cooldown - (asked - lastRecovery)
+                    scheduleAfterHoldRecovery(after: min(remaining, afterHoldRecoveryMaxDelay))
+                    return
+                }
+                cancelAfterHoldRecovery()
                 lastRecovery = asked
             } else {
                 guard trailing == nil, asked - lastSent >= options.heartbeat else { return }
@@ -1131,10 +1170,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 let retryAction = self.actionSnapshotQueued
                 self.actionSnapshotQueued = false
+                let retryAfterHold = self.afterHoldSnapshotQueued
+                self.afterHoldSnapshotQueued = false
                 defer {
                     if !self.stopped, !self.snapshotPending {
                         if let req = retryInspect, self.lastHold == nil {
                             self.requestSnapshot(.inspect(req))
+                            if self.snapshotPending {
+                                if retryAfterHold, self.lastHold == nil {
+                                    self.afterHoldSnapshotQueued = true
+                                }
+                                if retryAction, self.pacer.hasActionBoundary {
+                                    self.actionSnapshotQueued = true
+                                }
+                                if self.stardiveSampling, retryTrailing, self.trailing != nil {
+                                    self.trailing?.snapshotQueued = true
+                                }
+                            }
+                        } else if retryAfterHold, self.lastHold == nil {
+                            self.requestSnapshot(.quiet(afterHold: true))
                             if self.snapshotPending {
                                 if retryAction, self.pacer.hasActionBoundary {
                                     self.actionSnapshotQueued = true
@@ -1200,7 +1254,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                           self.pacer.actionBoundarySatisfied(by: asked) else { return }
                     self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
                 case .quiet(let afterHold):
-                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
+                    if afterHold {
+                        guard self.lastHold == nil, self.seq == sentSeq, self.completeGeneration == sampleGen else { return }
+                    } else {
+                        guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
+                    }
                     self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold, fromSnapshot: true)
                 case .trailing(let bypassPace):
                     guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
@@ -1661,6 +1719,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
               preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil,
               commitTileDiff: Bool = true) {
+        cancelAfterHoldRecovery()
         seq &+= 1
         let ts = now()
         lastSent = ts

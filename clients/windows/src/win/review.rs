@@ -487,10 +487,13 @@ const CAPTURE_MASK_INITIAL_WAIT: Duration = Duration::from_millis(80);
 /// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture
 /// indefinitely (1:1 with macOS `initialScanGrace`).
 const CAPTURE_MASK_INITIAL_GRACE: Duration = Duration::from_millis(350);
-/// Maximum wait for the focused-element password probe (1:1 with macOS `SecureFieldMask.focusWait = 0.1`).
-pub(super) const CAPTURE_MASK_FOCUS_WAIT_MS: u64 = 100;
-/// Hard OS-level UIA COM connection/transaction timeout (1:1 with macOS `messagingTimeout = 0.08`).
-const CAPTURE_MASK_UIA_TIMEOUT_MS: u32 = 80;
+/// Maximum wait for the focused-element password probe (1:1 with macOS `SecureFieldMask.focusWait = 0.2`).
+pub(super) const CAPTURE_MASK_FOCUS_WAIT_MS: u64 = 200;
+/// Hard OS-level UIA COM connection/transaction timeout (1:1 with macOS `messagingTimeout = 0.12`).
+const CAPTURE_MASK_UIA_TIMEOUT_MS: u32 = 120;
+/// Backoff window to defer redundant background UIA scans for a PID after a focus-probe
+/// timeout (1:1 with macOS `SecureFieldMask.proberScanBackoff = 2.0`).
+const CAPTURE_MASK_PROBER_SCAN_BACKOFF: Duration = Duration::from_secs(2);
 /// Maximum UIA nodes visited per background app scan (1:1 with macOS `scanSecure(maxNodes: 1500)`).
 const CAPTURE_MASK_SCAN_MAX_NODES: usize = 1500;
 /// Maximum wall-clock budget per background app scan (1:1 with macOS `scanSecure(deadline: 0.3)`).
@@ -1071,6 +1074,7 @@ pub(super) struct CaptureSecureMask {
     by_pid: HashMap<u32, (Instant, Vec<[f64; 4]>)>,
     unseen_first_seen: HashMap<u32, Instant>,
     flights: HashMap<u32, CaptureMaskFlight>,
+    prober_backoff_until: HashMap<u32, Instant>,
     active_worker_pids: Arc<Mutex<HashSet<u32>>>,
     last_focused_rect: Option<[f64; 4]>,
     last_sample_refresh: Option<Instant>,
@@ -1082,9 +1086,17 @@ impl CaptureSecureMask {
         self.by_pid.clear();
         self.unseen_first_seen.clear();
         self.flights.clear();
+        self.prober_backoff_until.clear();
         self.last_focused_rect = None;
         self.last_sample_refresh = None;
         self.last_sample_bg_rects.clear();
+    }
+
+    fn note_prober_timeout(&mut self, pid: u32, now: Instant) {
+        if pid != 0 {
+            self.prober_backoff_until
+                .insert(pid, now + CAPTURE_MASK_PROBER_SCAN_BACKOFF);
+        }
     }
 
     fn record_focused_mask(&mut self, focused: FocusedPasswordCheck) {
@@ -1197,6 +1209,7 @@ impl CaptureSecureMask {
         });
         self.unseen_first_seen
             .retain(|pid, _| target_set.contains(pid) && !self.by_pid.contains_key(pid));
+        self.prober_backoff_until.retain(|_, until| *until > now);
 
         let actual_grab = !initial_wait.is_zero();
         let mut unseen_within_grace: Vec<u32> = Vec::new();
@@ -1204,8 +1217,9 @@ impl CaptureSecureMask {
             if pid == 0 || pid == self_pid {
                 continue;
             }
+            let in_prober_backoff = self.prober_backoff_until.get(&pid).is_some_and(|&until| now < until);
             let due = match self.by_pid.get(&pid) {
-                Some((at, _)) => now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL,
+                Some((at, _)) => !in_prober_backoff && now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL,
                 None => {
                     // Only start the 350 ms first-frame hold clock on an actual frame grab
                     // (`grab_planned`), never during 30 FPS `sample_change` pre-warming, so
@@ -1373,11 +1387,15 @@ impl CaptureSecureMask {
             });
             let deadline = Instant::now() + focus_budget;
             let scope = (front_pid != 0).then_some(front_pid);
-            prober
-                .run_scoped(scope, focus_budget, move |(uia, cache)| {
-                    probe_focused_password(uia, cache, target, region, deadline)
-                })
-                .unwrap_or(FocusedPasswordCheck::Hold)
+            match prober.run_scoped(scope, focus_budget, move |(uia, cache)| {
+                probe_focused_password(uia, cache, target, region, deadline)
+            }) {
+                Some(check) => check,
+                None => {
+                    self.note_prober_timeout(front_pid, Instant::now());
+                    FocusedPasswordCheck::Hold
+                }
+            }
         };
         self.record_focused_mask(focused);
         if focused == FocusedPasswordCheck::Hold {
@@ -2030,11 +2048,72 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
 
 #[test]
 fn secure_mask_constants_match_macos_parity_bounds() {
-    assert_eq!(CAPTURE_MASK_FOCUS_WAIT_MS, 100);
-    assert_eq!(CAPTURE_MASK_UIA_TIMEOUT_MS, 80);
+    assert_eq!(CAPTURE_MASK_FOCUS_WAIT_MS, 200);
+    assert_eq!(CAPTURE_MASK_UIA_TIMEOUT_MS, 120);
     assert_eq!(CAPTURE_MASK_SCAN_MAX_NODES, 1500);
     assert_eq!(CAPTURE_MASK_SCAN_DEADLINE, Duration::from_millis(300));
     assert_eq!(CAPTURE_MASK_SAMPLE_MIN_INTERVAL, Duration::from_millis(250));
+    assert_eq!(CAPTURE_MASK_PROBER_SCAN_BACKOFF, Duration::from_secs(2));
+}
+
+#[test]
+fn prober_timeout_backoff_defers_redundant_background_scan_while_preserving_cached_masks() {
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let cached_pw = [100.0, 120.0, 200.0, 28.0];
+
+    // 1. Prime cached scan for browser PID 42.
+    let v1 = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::None,
+        &[42],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![cached_pw]);
+            Some(rx)
+        },
+    );
+    assert_eq!(v1, SecureMaskVerdict::Mask(vec![cached_pw]));
+
+    // 2. Focus probe times out on PID 42 -> arms 2s background scan backoff.
+    mask.note_prober_timeout(42, t0 + Duration::from_millis(100));
+
+    // 3. After TTL (500ms) but inside 2s backoff, redundant background scan is skipped
+    //    while cached password mask rects stay enforced.
+    let mut scans_during_backoff = 0usize;
+    let v2 = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(900),
+        FocusedPasswordCheck::None,
+        &[42],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            scans_during_backoff += 1;
+            None
+        },
+    );
+    assert_eq!(v2, SecureMaskVerdict::Mask(vec![cached_pw]));
+    assert_eq!(scans_during_backoff, 0);
+
+    // 4. After 2s backoff expires, background scan resumes cleanly.
+    let mut scans_after_backoff = 0usize;
+    let v3 = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(2200),
+        FocusedPasswordCheck::None,
+        &[42],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            scans_after_backoff += 1;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![cached_pw]);
+            Some(rx)
+        },
+    );
+    assert_eq!(v3, SecureMaskVerdict::Mask(vec![cached_pw]));
+    assert_eq!(scans_after_backoff, 1);
 }
 
 #[test]

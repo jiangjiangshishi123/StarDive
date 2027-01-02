@@ -161,7 +161,7 @@ public final class ClientSession {
     /// in Settings silences the session that is already open.
     public var speakLive: Bool { didSet { if oldValue, !speakLive { flushVoice() } } }
     public var events = SessionEvents()
-    public let clock = SessionClock()
+    public let clock: SessionClock
     /// Pure-memory five-gate client final-review fence executed before OS input
     /// dispatch and screen annotation rendering.
     public let finalReviewGate = FinalReviewGate()
@@ -431,14 +431,21 @@ public final class ClientSession {
         let snapshot: AXTargetSnapshot
         let recordedAt: Double
     }
-    private static let animatedGate3MaxDistancePt: Double = 24.0
-    private static let animatedGate3TTL: Double = 6.0
+    private static let animatedGate3MaxDistancePt: Double = 48.0
+    private static let animatedGate3TTL: Double = 15.0
     private static let animatedGate3ExcludedRoles: Set<String> = [
         "AXWebArea", "AXScrollArea", "AXWindow", "AXApplication", "Document", "Pane", "Window",
     ]
     private static let animatedGate3WebCanvasRoles: Set<String> = [
-        "AXWebArea", "AXGroup", "AXImage", "AXGenericElement",
+        "AXWebArea", "AXGroup", "AXImage", "AXGenericElement", "AXUnknown", "AXScrollArea", "AXStaticText",
     ]
+    private static let animatedGate3UnlabeledControlRoles: Set<String> = [
+        "AXButton", "AXLink", "AXCheckBox", "AXSlider", "AXMenuButton", "AXPopUpButton",
+    ]
+    private static func isCompletelyUnlabeledGate3(_ snap: AXTargetSnapshot) -> Bool {
+        let fields = [snap.title, snap.label, AXNode.textRoles.contains(snap.role) ? "" : snap.value, snap.help]
+        return fields.allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
     private static func isEligibleAnimatedGate3Target(_ snap: AXTargetSnapshot) -> Bool {
         guard !animatedGate3ExcludedRoles.contains(snap.role) else { return false }
         guard !LocalAXGuard.isGenericOrEmpty(snap, forReturnSubmit: false) else { return false }
@@ -450,8 +457,13 @@ public final class ClientSession {
         if isEligibleAnimatedGate3Target(snap) {
             return .namedControl
         }
-        if animatedGate3WebCanvasRoles.contains(snap.role),
-           snap.dialog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard snap.dialog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if animatedGate3WebCanvasRoles.contains(snap.role) {
+            let hasGenericConfirmationCaption = LocalAXGuard.isGenericOrEmpty(snap, forReturnSubmit: false)
+                && !isCompletelyUnlabeledGate3(snap)
+            return hasGenericConfirmationCaption ? nil : .webCanvasSurface
+        }
+        if animatedGate3UnlabeledControlRoles.contains(snap.role), isCompletelyUnlabeledGate3(snap) {
             return .webCanvasSurface
         }
         return nil
@@ -529,8 +541,9 @@ public final class ClientSession {
         self.init(config: config, overlay: overlay, poster: nil)
     }
 
-    init(config: SessionConfig, overlay: OverlayController?, poster: EventPoster?) {
+    init(config: SessionConfig, overlay: OverlayController?, poster: EventPoster?, clock: SessionClock = SessionClock()) {
         self.config = config
+        self.clock = clock
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
@@ -3201,7 +3214,16 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point {
+        let isSimpleClickForAnimatedGate3: Bool = {
+            switch command {
+            case .click(_, _, let button, _): return button == .left
+            case .double: return true
+            default: return false
+            }
+        }()
+        let actingForDirectReview = directReview && (backend.mode == .drive || backend.mode == .background)
+        let deferStaleCheckToGate3 = actingForDirectReview && isSimpleClickForAnimatedGate3 && cmd.sensitive_intent != true
+        if !readsItsFrame, !deferStaleCheckToGate3, let pt = command.point {
             var checkPoints = [pt]
             if case .drag(_, _, let x2, let y2, let waypoints) = command {
                 for wp in waypoints { checkPoints.append((wp.x, wp.y)) }
@@ -3517,13 +3539,6 @@ public final class ClientSession {
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
             let strictHover = wasApproved || cmd.sensitive_intent == true || failClosedOnAXFailure
-            let isSimpleClickForAnimatedGate3: Bool = {
-                switch command {
-                case .click(_, _, let button, _): return button == .left
-                case .double: return true
-                default: return false
-                }
-            }()
             var checkedSeq: UInt32?
             func evaluatePatchState(afterMove: Bool = false) -> LiveTargetState {
                 guard validatePatch else { return .unchanged }
@@ -3570,12 +3585,28 @@ public final class ClientSession {
                 }
                 return win
             }
-            func webCanvasSnapshotMatches(_ lhs: AXTargetSnapshot, _ rhs: AXTargetSnapshot) -> Bool {
-                lhs.role == rhs.role
-                    && lhs.title == rhs.title
-                    && lhs.label == rhs.label
-                    && lhs.identifier == rhs.identifier
-                    && lhs.dialog == rhs.dialog
+            func namedControlSnapshotMatches(_ lhs: AXTargetSnapshot, _ rhs: AXTargetSnapshot) -> Bool {
+                guard lhs.role == rhs.role,
+                      lhs.title == rhs.title,
+                      lhs.label == rhs.label,
+                      lhs.identifier == rhs.identifier,
+                      lhs.dialog == rhs.dialog,
+                      lhs.help == rhs.help else {
+                    return false
+                }
+                if lhs.title.isEmpty && lhs.label.isEmpty {
+                    return lhs.value == rhs.value
+                }
+                return true
+            }
+            func webCanvasSnapshotMatches(_ lhs: AXTargetSnapshot, _ rhs: AXTargetSnapshot,
+                                          hasVerifiedWindowTitle: Bool) -> Bool {
+                guard lhs.dialog.isEmpty, rhs.dialog.isEmpty else { return false }
+                let titlesCompatible = lhs.title == rhs.title
+                    || (hasVerifiedWindowTitle && (lhs.title.isEmpty || rhs.title.isEmpty))
+                let labelsCompatible = lhs.label == rhs.label
+                    || (hasVerifiedWindowTitle && (lhs.label.isEmpty || rhs.label.isEmpty))
+                return titlesCompatible && labelsCompatible
             }
             var allowAnimatedGate3Retry = false
             var animatedPreMoveKind: Gate3AnimatedKind?
@@ -3620,11 +3651,14 @@ public final class ClientSession {
                 }
                 switch kind {
                 case .namedControl:
-                    return memo.snapshot == snap
+                    return namedControlSnapshotMatches(memo.snapshot, snap)
                 case .webCanvasSurface:
-                    return memo.topWindow != nil
-                        && memo.topWindow == topWindow
-                        && webCanvasSnapshotMatches(memo.snapshot, snap)
+                    guard let curWin = topWindow, memo.topWindow == curWin else { return false }
+                    return webCanvasSnapshotMatches(
+                        memo.snapshot,
+                        snap,
+                        hasVerifiedWindowTitle: !curWin.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
                 }
             }
             func passesPreDispatchGate3() -> Bool {
@@ -3870,12 +3904,16 @@ public final class ClientSession {
                                 let postTopWin: Gate3TopWindowIdentity?
                                 switch expectedKind {
                                 case .namedControl:
-                                    guard postSnap == expectedSnap else { return nil }
+                                    guard namedControlSnapshotMatches(postSnap, expectedSnap) else { return nil }
                                     postTopWin = nil
                                 case .webCanvasSurface:
-                                    guard webCanvasSnapshotMatches(postSnap, expectedSnap),
-                                          let curWin = resolveTopWindowIdentity(at: point, expectedPID: expectedRecipient.pid),
-                                          expectedTopWin == curWin else { return nil }
+                                    guard let curWin = resolveTopWindowIdentity(at: point, expectedPID: expectedRecipient.pid),
+                                          expectedTopWin == curWin,
+                                          webCanvasSnapshotMatches(
+                                              postSnap,
+                                              expectedSnap,
+                                              hasVerifiedWindowTitle: !curWin.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                          ) else { return nil }
                                     postTopWin = curWin
                                 }
                                 guard self.generation == ticket, !self.hasPendingTakeoverStop,

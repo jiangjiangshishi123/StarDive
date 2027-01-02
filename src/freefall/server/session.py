@@ -4079,6 +4079,8 @@ class Session:
         self._observe_epoch += 1
         latest = self.ring.newest()
         self._observe_after = latest.seq if latest is not None else -1
+        if self.coordinator is not None:
+            self.coordinator.invalidate_observations("session_observation_invalidated")
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -4088,6 +4090,11 @@ class Session:
             if self.frames_held is not None:
                 self._invalidate_observations()
             self.frames_held = None
+            live = getattr(self, "live", None)
+            if live is not None:
+                nv = getattr(live, "native_vad", None)
+                if nv is not None and hasattr(nv, "on_frame_hold_cleared"):
+                    nv.on_frame_hold_cleared()
             self.ring.notify()
             if (roi_ring := getattr(self, "roi_ring", None)) is not None:
                 roi_ring.notify()

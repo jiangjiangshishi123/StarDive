@@ -2801,6 +2801,7 @@ class ContextManager:
         self._live_tasks: dict[str, str] = {}
         self._live_notes = ""
         self._live_actions: deque[str] = deque(maxlen=16)
+        self._avoid_toggles_summary: str = ""
         self._dialogue_history: deque[DialogueExchange] = deque(maxlen=MAX_DIALOGUE_TURNS)
         self._dialogue_turn_seq = 0
         self._dialogue_rev = 0
@@ -3322,6 +3323,7 @@ class ContextManager:
         self._live_tasks.clear()
         self._live_notes = ""
         self._live_actions.clear()
+        self._avoid_toggles_summary = ""
         self._dialogue_history.clear()
         self._dialogue_turn_seq = 0
         self._dialogue_rev += 1
@@ -3376,6 +3378,7 @@ class ContextManager:
             self._steering_notes.clear()
             if kind == "new_goal":
                 self._live_actions.clear()
+                self._avoid_toggles_summary = ""
             if kind == "correction" or not is_continuation:
                 self._failures.clear()
             self._goal = (sid, cleaned, audio_wav)
@@ -3471,6 +3474,13 @@ class ContextManager:
         if persist:
             self._persist_checkpoint()
 
+    def set_avoid_toggles_summary(self, summary: str) -> None:
+        """Persist active exhausted toggle-button avoidance across WS pruning and compactions."""
+        clean = redact_memory_text((summary or "").strip(), limit=300) if summary else ""
+        if clean != self._avoid_toggles_summary:
+            self._avoid_toggles_summary = clean
+            self._durable_rev += 1
+
     def history_frame_steps(self) -> list[int]:
         """Step IDs currently recallable via `load_history STEP_ID`."""
         steps: list[int] = []
@@ -3518,6 +3528,7 @@ class ContextManager:
             or self._live_notes
             or self._live_actions
             or visible_failures
+            or self._avoid_toggles_summary
             or frame_steps
         ):
             return ""
@@ -3540,6 +3551,8 @@ class ContextManager:
                 "Failed actions & avoid zones (do not repeat same failed area):\n"
                 + "\n".join(f.format_line() for f in visible_failures.values())
             )
+        if self._avoid_toggles_summary:
+            parts.append(f"Avoid toggles: {self._avoid_toggles_summary}")
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
         if self._live_notes:
@@ -3562,6 +3575,8 @@ class ContextManager:
         visible_failures = self.snapshot_failures()
         if visible_failures:
             durable_parts.append("failures:" + "|".join(sorted(visible_failures)))
+        if self._avoid_toggles_summary:
+            durable_parts.append("avoid_toggles:" + self._avoid_toggles_summary)
         if self._live_notes:
             durable_parts.append("notes:" + self._live_notes)
         if durable_parts:
