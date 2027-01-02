@@ -18,7 +18,7 @@ _PREVIOUS_TASK = re.compile(r"(?:请|好的?[,，\s]*)?(?:接着|继续)(?:做|�
 
 
 def is_short_resume(text: str) -> bool:
-    from .context import is_checkpoint_resume_phrase
+    from freefall.stardive.context import is_checkpoint_resume_phrase
 
     cleaned = text.strip()
     return is_checkpoint_resume_phrase(cleaned) or (

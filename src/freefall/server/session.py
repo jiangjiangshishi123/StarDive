@@ -3108,6 +3108,8 @@ class Session:
                 agent.revoke_memory()
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
+            if self.slow_brain_host is not None and hasattr(self.slow_brain_host, "revoke_active_sync"):
+                self.slow_brain_host.revoke_active_sync()
             if purge and self.coordinator is not None:
                 self.coordinator.purge_all_memory(purge_cold_store=False)
             if purge and not revoked_disk:

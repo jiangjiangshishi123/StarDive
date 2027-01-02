@@ -247,6 +247,40 @@ def test_superseding_owner_or_pending_dialogue_does_not_inherit_the_guard(monkey
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("voice", [False, True])
+@pytest.mark.parametrize("action", [_CLICK, _TYPE])
+def test_preflight_owns_a_short_reply_even_after_a_missing_receipt(monkeypatch, voice, action):
+    from freefall.stardive.engines.native.protocol import PreFlightDecision
+
+    async def run():
+        async with _client(monkeypatch, action=action, live=voice) as (agent, adapter, ws):
+
+            async def submit(text):
+                if voice:
+                    await agent._run_utterance(bytes(640), local_transcript=text)
+                else:
+                    await _submit(agent, text)
+
+            await submit("请点一下蓝色按钮" if action == _CLICK else "请在练习框里输入苹果")
+            (first,) = _commands(ws)
+            assert agent.stats["last_error"] == "no_ack"
+            decision = PreFlightDecision(action="confirm_scope", question="继续现有任务吗？")
+            agent._pending_preflight_decision = decision
+            received = []
+
+            async def handle_reply(query, **kwargs):
+                received.append((query, agent._pending_preflight_decision))
+                return None, "asked"
+
+            monkeypatch.setattr(agent, "_try_codex_slow_brain", handle_reply)
+            await submit(_CASES["preflight_reply"])
+            assert received == [(_CASES["preflight_reply"], decision)]
+            assert _commands(ws) == [first] and len(adapter.turn_texts) == 1
+            assert not agent.s.uncertain_input.pending(agent.s)
+
+    asyncio.run(run())
+
+
 def test_uncertain_input_does_not_cross_sessions(monkeypatch):
     async def run():
         async with _client(monkeypatch) as (old, _, ws), _client(monkeypatch) as (new, adapter, _):

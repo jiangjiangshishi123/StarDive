@@ -83,14 +83,38 @@ class PreFlightAlignment:
         coordinator: ConversationCoordinator,
         current_matter_id: str | None = None,
         is_pure_longform: bool = False,
+        allow_history: bool = True,
     ) -> PreFlightDecision:
         cleaned = (utterance or "").strip()
-        eff_matter = current_matter_id if current_matter_id is not None else coordinator.current_matter_id
-        profile = coordinator.store.get_user_profile()
-        style_hint = "、".join(profile.style_preferences[:2]) if profile.style_preferences else ""
-
         if not cleaned:
             return PreFlightDecision(action="clarify_required", question="请告诉我你想让我做什么内容？", reason="empty")
+
+        if not allow_history:
+            # Session-only / memory-disabled isolation: never read UserProfile, USER.md,
+            # or historical matters/artifacts across sessions.
+            if is_pure_longform:
+                return PreFlightDecision(
+                    action="proceed",
+                    resolved_matter_id=None,
+                    style_hint="",
+                    reason="session_only_pure_longform",
+                )
+            if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=False):
+                return PreFlightDecision(
+                    action="clarify_required",
+                    question="好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。",
+                    reason="bare_topic_missing",
+                )
+            return PreFlightDecision(
+                action="proceed",
+                resolved_matter_id=None,
+                style_hint="",
+                reason="session_only_no_history",
+            )
+
+        eff_matter = current_matter_id if current_matter_id is not None else coordinator.current_matter_id
+        profile = coordinator.store.get_user_profile(allow_history=allow_history)
+        style_hint = "、".join(profile.style_preferences[:2]) if profile.style_preferences else ""
 
         # Pure long-form writing skips deliverable scope prompts unless ambiguous artifact reference.
         if is_pure_longform:
@@ -266,25 +290,79 @@ class PreFlightAlignment:
         )
 
 
+_PREFLIGHT_SELECT_PREFIX_RE = re.compile(
+    r"^(?:(?:请|麻烦你?)?(?:我|帮我)?就?选择?|我?就|(?:i\s+|please\s+)?(?:choose|pick|select)\s+)\s*",
+    re.I,
+)
+_PREFLIGHT_ORDINAL_ZH = "一二三四五六七八九"
+_PREFLIGHT_ORDINAL_EN = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth")
+_PREFLIGHT_LEADING_ORDINAL_RE = re.compile(
+    r"^(?:"
+    r"第?\s*([一二两三四五六七八九]|[0-9]{1,2})\s*(?:个|项)?"
+    r"|(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)(?:\s+one)?"
+    r")(?:\s*[吧啊呀])?(?:\s*[，,。.;；:：\s]+(.*))?$",
+    re.I,
+)
+
+
+def _normalize_option_text(text: str) -> str:
+    return " ".join((text or "").split()).casefold().strip(" ，。！？,.!?…")
+
+
+def _strip_select_prefix_and_particle(text: str) -> str:
+    words = (text or "").strip()
+    if m := _PREFLIGHT_SELECT_PREFIX_RE.match(words):
+        words = words[m.end() :].strip()
+    return words
+
+
+def _parse_spoken_ordinal(token_zh: str | None, token_en: str | None) -> int | None:
+    if token_zh:
+        if token_zh.isdecimal():
+            return int(token_zh)
+        if token_zh == "两":
+            return 2
+        idx = _PREFLIGHT_ORDINAL_ZH.find(token_zh)
+        return idx + 1 if idx >= 0 else None
+    if token_en:
+        low = token_en.casefold()
+        if low in _PREFLIGHT_ORDINAL_EN:
+            return _PREFLIGHT_ORDINAL_EN.index(low) + 1
+    return None
+
+
 def resolve_preflight_reply(
     reply_text: str,
     decision: PreFlightDecision,
 ) -> tuple[PreFlightOption | None, str]:
-    """Match a user's short reply ('1', '更新旧稿', '新开一份，主题是AI') against pre-flight options."""
+    """Match a user's natural reply ('1', '选第一个吧', 'the second one', '更新旧稿', '新开一份，主题是AI')
+    against pre-flight options, returning `(matched_option, trailing_extra_instruction)`."""
     cleaned = (reply_text or "").strip()
     if not cleaned or not decision.options:
         return None, cleaned
 
-    # 1. Ordinal selection ("1", "第1个", "选2", "一", "二", "三")
-    ord_map = {"1": 0, "一": 0, "2": 1, "二": 1, "两": 1, "3": 2, "三": 2}
-    m = re.match(r"^(?:选|第)?\s*([123一二两三])(?:个|项)?(?:[，,。.\s]+(.*))?$", cleaned)
-    if m:
-        idx = ord_map.get(m.group(1), -1)
-        if 0 <= idx < len(decision.options):
-            extra = (m.group(2) or "").strip()
-            return decision.options[idx], extra
+    # 1. Exact/spoken label match (after stripping optional polite prefix / trailing particle)
+    stripped = _strip_select_prefix_and_particle(cleaned)
+    norm_candidates = {_normalize_option_text(cleaned), _normalize_option_text(stripped)}
+    for cand in tuple(norm_candidates):
+        if cand.endswith(("吧", "啊", "呀")):
+            norm_candidates.add(cand[:-1].rstrip())
+    norm_candidates.discard("")
+    for opt in decision.options:
+        if _normalize_option_text(opt.label) in norm_candidates or opt.option_id.casefold() in norm_candidates:
+            return opt, ""
 
-    # 2. Keyword intent match
+    # 2. Spoken Chinese/Arabic/English ordinal selection with optional trailing instructions
+    for probe in (stripped, cleaned):
+        m = _PREFLIGHT_LEADING_ORDINAL_RE.match(probe)
+        if not m:
+            continue
+        ord_num = _parse_spoken_ordinal(m.group(1), m.group(2))
+        if ord_num is not None and 1 <= ord_num <= len(decision.options):
+            extra = (m.group(3) or "").strip()
+            return decision.options[ord_num - 1], extra
+
+    # 3. Keyword intent match
     low = cleaned.lower()
     if any(k in low for k in ("旧稿", "更新", "原来", "接着改", "结合")):
         for opt in decision.options:

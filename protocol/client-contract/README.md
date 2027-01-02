@@ -17,14 +17,17 @@ Run the three contract test suites directly from the repo root:
 | File | Purpose | Runners |
 | --- | --- | --- |
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
+| `live_step_cause_cases.json` | Optional Live timing causes and rejected private or unallowlisted fields (`CAP-DIAG-01` / `R-TIME-12`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `realtime_connection_cases.json` | Local connection timing records and rejected fields (`CAP-DIAG-02` / `R-TIME-13`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `live_longform_cases.json` | Long-form interruption, hold and scope notices before a visible draft, then a draft and one final answer across a delayed duplex handshake (`CAP-PROTO-03`) | Python (routing and cleanup), Swift, Rust and Windows UI (draft replacement and next answer) |
+| `voice_steering_cases.json` | Spoken directions, matched options, retained constraints and task corrections (`CAP-PROTO-03` / `R-SESS-13`) | Shared Python Live brain with simulated macOS and Windows clients |
 | `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json`), `CommandResult` schema cases, `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |
 | `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust (`client_contract.rs` wire decode + `session_host.rs` routing) |
 | `unsupported_ui_cases.json` | Recovering an answer after an unsupported component, shared attempt limits and truthful terminal feedback (CAP-UX-02) | Python Live tests for both clients |
 | `file_fallback_cases.json` | No-action file claim after the existing correction budget, standalone task error and non-final Live notice (`CAP-FILE-01`) | Python (`test_qwen_file_fallback.py`), Swift and Rust (wire decode), macOS and Windows (completion counters and next answer) |
+| `no_change_completion_cases.json` | Evidence after cropped clicks or repeated unchanged inputs, one additional observation per turn and no unverified success (`CAP-AX-INSPECT-01`) | Shared Python brain (`test_qwen_no_change_recovery.py`), simulated macOS and Windows hosts |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
 | `uncertain_input_cases.json` | Standalone resume phrases and questions after an unacknowledged Live click or text input (`R-RCPT-10`) | Python (session and wire events), Swift and Rust (question decoding) |

@@ -66,6 +66,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/qwen_native_vad.py",
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/action_barrier.py",
+        "src/freefall/stardive/arbiter.py",  # R-SESS-13 spoken option matching
         "src/freefall/stardive/uncertain_input.py",  # R-RCPT-10: missing Live receipt and ambiguous resume
         "src/freefall/stardive/ax_inspect.py",
         "src/freefall/stardive/roi_guard.py",
@@ -73,6 +74,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/no_change.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
@@ -85,6 +87,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/engines/base.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/stardive/engines/desktop_mcp.py",
+        "src/freefall/stardive/engines/document_evidence.py",
         "src/freefall/stardive/engines/host.py",
         "src/freefall/providers/tool_stream.py",
         "src/freefall/raixis_auth.py",

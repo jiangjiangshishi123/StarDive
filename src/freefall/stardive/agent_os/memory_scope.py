@@ -383,6 +383,23 @@ class MemoryScopeManager:
         return ev is not None
 
 
+_LOCAL_DIGEST = "本地事件摘录（按时间顺序）：\n"
+
+
+def summary_excerpt(summary: str, limit: int) -> str:
+    """Keep the first constraint and newest revisions in a long chronological local digest."""
+    gap = "\n…\n"
+    budget = limit - len(_LOCAL_DIGEST) - len(gap)
+    if budget <= 0 or len(summary) <= limit or not summary.startswith(_LOCAL_DIGEST):
+        return summary[: max(0, limit)]
+    body = summary.removeprefix(_LOCAL_DIGEST).replace(gap, "\n")
+    head = body.partition("\n")[0][: budget // 3]
+    tail = body[-(budget - len(head)) :]
+    if "\n" in tail:
+        tail = tail.partition("\n")[2]
+    return _LOCAL_DIGEST + head + gap + tail
+
+
 class DeepSeekMemoryConsolidator:
     """Async DeepSeek sidecar that summarizes matter history with `covered_seq` + `privacy_epoch` fencing.
 
@@ -518,8 +535,11 @@ class DeepSeekMemoryConsolidator:
         except Exception as exc:
             _log.debug("deepseek_consolidate_fallback err=%s", type(exc).__name__)
 
-        # Deterministic offline fallback digest
-        lines: list[str] = [existing_summary.strip()] if existing_summary.strip() else []
+        # Deterministic offline fallback digest preserving original leading constraint + newest revisions
+        existing_body = existing_summary.strip()
+        if existing_body.startswith(_LOCAL_DIGEST.strip()):
+            existing_body = existing_body.removeprefix(_LOCAL_DIGEST.strip()).strip()
+        lines: list[str] = [existing_body] if existing_body else []
         for ev in events:
             kind = ev["kind"]
             payload = ev["payload"]
@@ -529,7 +549,10 @@ class DeepSeekMemoryConsolidator:
                 lines.append(f"- 已验证改动（{payload.get('before_ref', '')}→{payload.get('after_ref', '')}）：{payload['summary']}")
             elif kind == "artifact_registered" and payload.get("ref"):
                 lines.append(f"- 产出物 `{payload['ref']}`：{payload.get('title', '')}")
-        return "\n".join(lines[-40:]).strip()
+        if not lines:
+            return ""
+        digest = _LOCAL_DIGEST + "\n".join(lines).strip()
+        return summary_excerpt(digest, 4000).strip()
 
 
 class AgentOSConsolidationScheduler:
