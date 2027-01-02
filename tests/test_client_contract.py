@@ -286,11 +286,13 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "error_codes.json",
         "error_feedback_cases.json",
         "file_fallback_cases.json",
+        "no_change_completion_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "live_step_cause_cases.json",
         "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
@@ -690,6 +692,23 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     win_dialog_ttl_ms = int(round(adapt["dialog_hint_ttl_s"]["windows_dialog_ttl_s"] * 1000))
     assert f"Duration::from_millis({win_dialog_ttl_ms})" in rust_session
     return accessed
+
+
+def test_live_step_causes_are_optional_closed_and_content_free():
+    from freefall.agent_trace import STEP_CAUSES, format_agent_trace, sanitize_agent_trace_line
+
+    fixture = _load_json("live_step_cause_cases.json")
+    assert fixture["rule"] == "R-TIME-12"
+    assert "live_step_cause_cases.json" in (CONTRACT_DIR / "README.md").read_text(encoding="utf-8")
+    allowed = fixture["accepted"]
+    assert STEP_CAUSES == {line.split("step_cause=")[1] for line in allowed if "step_cause=" in line}
+    for line in allowed:
+        assert sanitize_agent_trace_line(line) == line
+    for line in fixture["rejected"]:
+        assert sanitize_agent_trace_line(line) is None
+    for value in ("private_label", "10,20", {"args": "private_label"}):
+        line = format_agent_trace(agent="stardive", ev="timing", step_cause=value)
+        assert "private_label" not in line and "10,20" not in line and "step_cause=" not in line
 
 
 def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
@@ -2518,6 +2537,9 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     assert "clients/windows/src/win/ax.rs" in cap["windows"]["code"]
     assert "clients/windows/src/uia.rs" in cap["windows"]["code"]
     assert "src/freefall/stardive/ax_inspect.py" in cap["brain"]["code"]
+    assert "src/freefall/stardive/no_change.py" in cap["brain"]["code"]
+    assert "tests/test_qwen_no_change_recovery.py" in cap["brain"]["tests"]
+    assert _load_json("no_change_completion_cases.json")["rule"] == cap["rule"]
     assert "src/freefall/live/qwen_direct.py" in cap["brain"]["code"]
     assert "raixis:qwen4-35b-a3b" in cap["summary"]
     assert "advisor_provider" in cap["summary"]
@@ -2537,7 +2559,7 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     ):
         assert token in doc, f"{DOC_REL} missing {token!r}"
 
-    # 6. scripts/ci/check_contract_guard.py protects all 4 AX inspect surfaces in CONTRACTED_EXACT
+    # 6. scripts/ci/check_contract_guard.py protects the inspect and recovery surfaces.
     guard_path = ROOT / "scripts/ci/check_contract_guard.py"
     spec = importlib.util.spec_from_file_location("check_contract_guard_ax_inspect", guard_path)
     assert spec is not None and spec.loader is not None
@@ -2545,6 +2567,7 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     spec.loader.exec_module(guard)
     for rel in (
         "src/freefall/stardive/ax_inspect.py",
+        "src/freefall/stardive/no_change.py",
         "app/Sources/FreefallClient/LiveSupport.swift",
         "clients/windows/src/win/ax.rs",
         "clients/windows/src/uia.rs",
@@ -2574,6 +2597,7 @@ def test_cap_agentos_03_native_slow_brain_contract_and_config_guards():
     assert cap["windows"]["status"] == "implemented"
     for rel in (
         "src/freefall/providers/tool_stream.py",
+        "src/freefall/stardive/engines/document_evidence.py",
         "src/freefall/stardive/engines/host.py",
         "src/freefall/stardive/engines/native/engine.py",
     ):
@@ -2597,6 +2621,7 @@ def test_cap_agentos_03_native_slow_brain_contract_and_config_guards():
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
     assert "src/freefall/providers/tool_stream.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/document_evidence.py" in guard.CONTRACTED_EXACT
     assert "src/freefall/stardive/engines/host.py" in guard.CONTRACTED_EXACT
     assert "src/freefall/stardive/engines/native/" in guard.CONTRACTED_PREFIXES
 
