@@ -4063,6 +4063,7 @@ function island(){
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
+      const task=call.taskId, running=Boolean(call.working||call.planning);
       try{
       if(m.kind==="route"){
         gateway=m.hosted!==true;
@@ -4231,6 +4232,11 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
       }finally{
+        // A running task can receive a typed correction. Invalidate only submissions
+        // that straddle a task boundary or another utterance during native handback.
+        if(call.taskId!==task||Boolean(call.working||call.planning)!==running||
+           m.kind==="user_turn"||m.kind==="interrupted"||!call.connected||
+           (m.kind==="transcript"&&m.role==="user"&&m.final&&!m.after_reply))replySubmission++;
         syncTaskTokenLimitBusy();
       }
     }
@@ -4543,10 +4549,10 @@ function island(){
         input.reportValidity();
         return;
       }
-      const call=live, turn=generation, revision=answerRevision, submission=++replySubmission;
+      const call=live, turn=generation, revision=answerRevision, choice=choiceHandler, submission=++replySubmission;
       // Native focus handback must finish before the session checks the original target.
       const handedBack=await edit(false);
-      if(call!==live||!call.connected||call.closing||call.working||call.planning||editing||activeConfirmId||
+      if(call!==live||!call.connected||call.closing||choice!==choiceHandler||editing||activeConfirmId||
          generation!==turn||answerRevision!==revision||replySubmission!==submission||input.value.trim()!==text)return;
       if(!handedBack){
         edit(true);
@@ -4600,7 +4606,10 @@ function island(){
     }
     if(m.event==="step"){
       clearChoices();
-      if(live?.connected)live.working=true;
+      if(live?.connected){
+        if(!live.working&&!live.planning)replySubmission++;
+        live.working=true;
+      }
       syncTaskTokenLimitBusy();
       // Per #819 parity: never display in-flight failed single steps on the pill while the task continues.
       const rawStepText=String(m.text||"");

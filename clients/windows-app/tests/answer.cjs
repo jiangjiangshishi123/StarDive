@@ -395,6 +395,45 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"继续");
     await island.evaluate(()=>{window.delayHandback=false;finishHandback();});
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"请补充说明");
+    // Opening the keyboard is disabled during work. An already-open editor still
+    // accepts a correction for the current task via Enter or the send button.
+    const lastTyped=()=>island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text);
+    await island.click("#keyboard");
+    await island.fill("#prompt","修改正在处理的指令");
+    await voice({kind:"status",label:"Working"});
+    assert.equal(await island.isDisabled("#keyboard"),true);
+    await island.press("#prompt","Enter");
+    assert.equal(await lastTyped(),"修改正在处理的指令");
+    await voice({kind:"status",label:"Listening"});
+    await island.click("#keyboard");
+    await island.fill("#prompt","更正当前计划");
+    await voice({kind:"task",state:"active",taskId:"same"});
+    await island.evaluate(()=>{window.delayHandback=true;});
+    await island.click("#sendCommand");
+    await voice({kind:"status",label:"Working"});
+    await island.evaluate(()=>{window.delayHandback=false;finishHandback();});
+    assert.equal(await lastTyped(),"更正当前计划");
+    await voice({kind:"task",state:"done",taskId:"same"});
+    for(const replacement of ["new-task","other-task","user-turn"]){
+      await island.click("#keyboard");
+      await island.fill("#prompt","过期更正");
+      if(replacement==="other-task")await voice({kind:"task",state:"active",taskId:"first"});
+      await island.evaluate(()=>{window.delayHandback=true;});
+      await island.click("#sendCommand");
+      if(replacement==="user-turn")await voice({kind:"user_turn"});
+      else await voice({kind:"task",state:"active",taskId:"second"});
+      await island.evaluate(()=>{window.delayHandback=false;finishHandback();});
+      assert.equal(await lastTyped(),"更正当前计划",replacement);
+      if(replacement!=="user-turn")await voice({kind:"task",state:"done",taskId:"second"});
+    }
+    await voice({kind:"transcript",role:"agent",text:"选择原窗口",final:true,question:true,options:["甲","乙"]});
+    await island.click("#keyboard");
+    await island.fill("#prompt","甲");
+    await island.evaluate(()=>{window.delayHandback=true;});
+    await island.click("#sendCommand");
+    await voice({kind:"transcript",role:"agent",text:"选择新窗口",final:true,question:true,options:["甲","丙"]});
+    await island.evaluate(()=>{window.delayHandback=false;finishHandback();});
+    assert.equal(await lastTyped(),"更正当前计划","a replaced question must not receive the pending choice");
     await voice({kind:"transcript",role:"agent",text:"这是补充说明",final:true});
     await display("reply");
     await answer.click("#dismiss");await send("answer_action",await action("dismiss"));
