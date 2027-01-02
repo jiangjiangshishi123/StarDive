@@ -257,6 +257,83 @@ _VIRTUAL_CURRENCY_PRICE = re.compile(
     re.I,
 )
 
+# Shared live-streaming room context and colloquial tipping/gifting intent rules.
+# Bounded non-backtracking patterns reused by `freefall.server.action_approval`.
+_LIVE_ROOM_TERM = r"(?:直播[间間厅廳]?|主播)"
+
+LIVE_ROOM_CONTEXT = re.compile(
+    rf"{_LIVE_ROOM_TERM}|\b(?:live[\s-]+stream(?:ing|er)?|livestream(?:ing|er)?|live[\s-]+room|streamer)\b",
+    re.I,
+)
+
+# Excludes passive/non-gifting prefixes of 送/刷 (and 赠/贈, which has its own
+# 免费/记录-aware rule so "免费赠送" cannot bypass via bare 送).
+_LIVE_GIFT_VERB_LOOKBEHIND = (
+    r"(?<!免费)(?<!免費)(?<!已)(?<!配)(?<!推)(?<!发)(?<!發)(?<!传)(?<!傳)(?<!欢)(?<!歡)(?<!护)(?<!護)(?<![赠贈])"
+)
+_LIVE_CONTEXT_SEND_VERB = (
+    rf"{_LIVE_GIFT_VERB_LOOKBEHIND}送"
+    r"(?!达|達|货|貨|餐|水|快递|快遞|审|審|检|檢|医|醫|行|别|別|客|走|回|去|上门|上門|"
+    r"的?(?:福利|优惠|優惠|券)|出?(?:[记記][录錄]|明[细細]|规则|規則|[说說]明)|"
+    r"[礼禮]物?(?:[记記][录錄]|明[细細]|规则|規則|攻略|清[单單]))"
+)
+_LIVE_CONTEXT_BRUSH_VERB = (
+    r"(?<!已)刷"
+    r"(?!新|屏|[弹彈]幕|[评評][论論]|[视視][频頻]|抖音|快手|小红[书書]|小紅[書]|微博|b站|bilibili|"
+    r"(?:[一二两兩三四五六七八九十\d]*[个個下]?|一下)?(?:直播|主播)|到|出来|出來|过|過|着|著|"
+    r"牙|[题題]|[脸臉]|剧|劇|番|副本|[图圖]|怪|野|榜|单|單|"
+    r"[礼禮]物?(?:[记記][录錄]|榜|明[细細]))"
+)
+_LIVE_CONTEXT_GIFT_VERB = rf"(?:{_LIVE_CONTEXT_SEND_VERB}|{_LIVE_CONTEXT_BRUSH_VERB})"
+_LIVE_CLAUSE_GAP = r"[^。！？!?;\n]{0,24}"
+
+# Rule A: Live-room context + 送/刷 in either order within the same clause (SC/TC).
+LIVE_GIFT_CONTEXT_ZH = re.compile(
+    rf"(?:{_LIVE_ROOM_TERM}{_LIVE_CLAUSE_GAP}{_LIVE_CONTEXT_GIFT_VERB}"
+    rf"|{_LIVE_CONTEXT_GIFT_VERB}{_LIVE_CLAUSE_GAP}{_LIVE_ROOM_TERM})",
+    re.I,
+)
+
+# Rule B: Without live-room words, explicit 送/刷 + optional receiver + optional quantifier + high-confidence gift item.
+_LIVE_GIFT_RECEIVER = r"(?:[给給][^\s，,。！？!?；;\n]{1,6}|[她他你])?"
+_LIVE_GIFT_MEASURE = r"[个個份件艘架辆輛支朵颗顆束杯瓶根张張块塊枚顶頂座只隻波发發套组組对對盒袋]"
+_LIVE_GIFT_QUANTIFIER = (
+    rf"(?:一下|[点點些下]|(?:(?:[一二两兩三四五六七八九十百千万萬]+|\d+)[ \t]*)?{_LIVE_GIFT_MEASURE}|"
+    r"(?:[一二两兩三四五六七八九十百千万萬]+|\d+)[ \t]*)?"
+)
+_LIVE_GIFT_ITEMS = (
+    r"[礼禮]物|[亲親]吻|[飞飛]吻|[么麼][么麼][哒噠]|比心|小心心|[爱愛]心|玫瑰|[鲜鮮]花|花束|"
+    r"棒棒糖|墨[镜鏡]|啤酒|奶茶|[荧螢]光棒|[灯燈]牌|跑[车車]|超[级級]火箭|火箭|超火|"
+    r"嘉年[华華]|[游遊]艇|[飞飛][机機]|城堡|穿[云雲]箭|保[时時]捷|摩天[轮輪]|[热熱][气氣]球|"
+    r"[钻鑽]戒|皇冠|[礼禮]花|[礼禮]炮|[烟煙]花|告白[气氣]球|浪漫[马馬][车車]|盲盒|福袋|"
+    r"小花花|大啤酒|人[气氣]票"
+)
+_LIVE_GIFT_EXCLUDE_SUFFIX = (
+    r"(?!(?:花)?(?:[记記][录錄]|榜|明[细細]|规则|規則|攻略|清[单單]|[图圖]|表|表情|[贴貼][纸紙]|[ \t]*emoji))"
+)
+LIVE_GIFT_EXPLICIT_ZH = re.compile(
+    rf"{_LIVE_GIFT_VERB_LOOKBEHIND}[送刷]{_LIVE_GIFT_RECEIVER}{_LIVE_GIFT_QUANTIFIER}[大小]?"
+    rf"(?:{_LIVE_GIFT_ITEMS}){_LIVE_GIFT_EXCLUDE_SUFFIX}",
+    re.I,
+)
+
+# Rule C: English colloquial tipping/gifting intent targeting a streamer/host/creator/person.
+LIVE_GIFT_INTENT_EN = re.compile(
+    r"\b(?:tip(?:s|ping)?|gift(?:s|ing)?)[\s-]+(?:(?:the|this|that)[\s-]+)?(?:streamer|host|creator|her|him)\b",
+    re.I,
+)
+
+
+def has_live_gift_intent(text: str) -> bool:
+    """True when `text` expresses colloquial live-streaming tipping/gifting intent."""
+    if not text:
+        return False
+    return bool(
+        LIVE_GIFT_CONTEXT_ZH.search(text)
+        or LIVE_GIFT_EXPLICIT_ZH.search(text)
+        or LIVE_GIFT_INTENT_EN.search(text)
+    )
+
 
 def has_virtual_currency_price(text: str) -> bool:
     """True when `text` contains a virtual-currency price tag (e.g. '99钻', '1888钻', '100电池'),
@@ -273,6 +350,7 @@ def _match(text: str) -> bool:
         or RISKY_I18N.search(text)
         or RISKY_I18N_PLAIN.search(text)
         or has_virtual_currency_price(text)
+        or has_live_gift_intent(text)
     )
 
 
@@ -348,6 +426,7 @@ def _match_payment(text: str) -> bool:
         or PAYMENT_RISKY_I18N.search(text)
         or PAYMENT_RISKY_I18N_PLAIN.search(text)
         or has_virtual_currency_price(text)
+        or has_live_gift_intent(text)
     )
 
 

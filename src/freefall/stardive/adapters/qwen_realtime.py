@@ -84,6 +84,7 @@ class _WsTurn:
     live_context_key: str | None = None
     dialogue_key: str | None = None
     ltm_key: str | None = None
+    constraints_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
     preserve_audio_order: bool = False
@@ -114,6 +115,7 @@ def _sanitize_snapshot_for_roi(snapshot: str) -> str:
                 "Prior actions and receipts",
                 "Current task (reference only)",
                 "Failed actions & avoid zones",
+                "Avoid toggles",
                 "Compacted summary",
             )
         ):
@@ -1619,6 +1621,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             sent_live_key: str | None = None
             sent_dialogue_key: str | None = None
             sent_ltm_key: str | None = None
+            sent_constraints_key: str | None = None
             urgent_keys: frozenset[str] = frozenset()
             preamble_parts: list[str] = []
             if window_enabled:
@@ -1723,6 +1726,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     sent_ltm_key = lkey
                     preamble_parts.append(ltm_block)
 
+            if hasattr(context, "session_constraints_block"):
+                constraints_block = context.session_constraints_block()
+                ckey = hashlib.sha256(constraints_block.encode()).hexdigest() if constraints_block else ""
+                last_ckey = next(
+                    (t.constraints_key for t in reversed(self._ws_turn_items) if t.constraints_key is not None), ""
+                )
+                if ckey and (reopened or not self._ws_turn_items or ckey != last_ckey):
+                    sent_constraints_key = ckey
+                    preamble_parts.append(constraints_block)
+
             if (
                 reopened
                 and (steering or preserve_paused_goal)
@@ -1750,6 +1763,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 "sent_live_key": sent_live_key,
                 "sent_dialogue_key": sent_dialogue_key,
                 "sent_ltm_key": sent_ltm_key,
+                "sent_constraints_key": sent_constraints_key,
                 "urgent_keys": urgent_keys,
                 "hydrated_recover": hydrated_recover,
                 "steering": steering,
@@ -1801,6 +1815,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         sent_live_key: str | None = prep["sent_live_key"]  # type: ignore[assignment]
         sent_dialogue_key: str | None = prep.get("sent_dialogue_key")  # type: ignore[assignment]
         sent_ltm_key: str | None = prep.get("sent_ltm_key")  # type: ignore[assignment]
+        sent_constraints_key: str | None = prep.get("sent_constraints_key")  # type: ignore[assignment]
         urgent_keys: frozenset[str] = prep["urgent_keys"]  # type: ignore[assignment]
         hydrated_recover: bool = bool(prep["hydrated_recover"])
         steering: bool = bool(prep["steering"])
@@ -2143,6 +2158,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             live_context_key=sent_live_key,
                             dialogue_key=sent_dialogue_key,
                             ltm_key=sent_ltm_key,
+                            constraints_key=sent_constraints_key,
                             is_voice_source=is_primary_voice,
                             audio_item_id=audio_item if is_primary_voice else "",
                         )
@@ -2579,6 +2595,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 base = user_text or ("" if has_audio else context.latest_turn_text())
                 user_text = "\n".join(filter(None, (ltm_block, base)))
 
+        sent_constraints_key: str | None = None
+        if hasattr(context, "session_constraints_block"):
+            constraints_block = context.session_constraints_block()
+            ckey = hashlib.sha256(constraints_block.encode()).hexdigest() if constraints_block else ""
+            last_ckey = next(
+                (t.constraints_key for t in reversed(self._ws_turn_items) if t.constraints_key is not None), ""
+            )
+            if ckey and (reopened or not self._ws_turn_items or ckey != last_ckey):
+                sent_constraints_key = ckey
+                base = user_text or ("" if has_audio else context.latest_turn_text())
+                if constraints_block not in base:
+                    user_text = "\n".join(filter(None, (constraints_block, base)))
+
         if recalled_frame is not None:
             recall_anchor = (
                 f"[Recalled history frame step={recalled_frame.seq}] "
@@ -2930,6 +2959,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         live_context_key=sent_live_key,
                         dialogue_key=sent_dialogue_key,
                         ltm_key=sent_ltm_key,
+                        constraints_key=sent_constraints_key,
                         is_voice_source=is_primary_voice,
                         audio_item_id=audio_item if is_primary_voice else "",
                     )

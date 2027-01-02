@@ -1282,3 +1282,241 @@ def test_case1_note_vfs_and_case3_page_change_clear_small_click_trail_and_locali
     )
     assert v_wait.progressed
     assert len(prog._small_click_trail) == 0 and prog.consecutive_localized_clicks == 0
+
+
+def test_remote_periodic_tile_learning_and_continuous_animation_with_roi_guard():
+    """Mid-page periodic ticking tiles (e.g. minesweeper stopwatch) promote into `_ambient`
+    after >=3 consecutive non-local small mutations even inside 0.8s cooldown, while
+    `continuous_animation_active` tracks >=3 overflow observations and never relaxes high_risk."""
+    from freefall.stardive.roi_guard import check_tile_grid_roi_mutation
+    from freefall.stardive.vision import PixelDiffTracker
+    from freefall.types import Frame
+
+    def _diff_frame(seq: int, *, tiles: list[tuple[int, int, int, int, int]] | None = None, overflow: bool = False):
+        meta = {"captured": float(seq), "meta_received": True, "diff_tile_overflow": overflow}
+        if tiles is not None:
+            meta["diff_tiles"] = tiles
+        return Frame(b"jpg", 1920, 1080, float(seq), changed=bool(tiles or overflow), seq=seq, meta=meta)
+
+    tracker = PixelDiffTracker(ambient_ttl_s=20.0, ambient_cooldown_s=0.8)
+    stopwatch_tile = 6 * 32 + 15  # interior mid-page tile, outside 3x3 of (500, 700)
+
+    # Active rapid loop: every step resets 0.8s cooldown, yet >=3 remote small hits still promote!
+    tracker.note_action_finished(now=10.0)
+    assert tracker.classify_change(
+        [_diff_frame(1, tiles=[(stopwatch_tile, 84, 210, 24, 14)])],
+        now=10.2,
+        click_norm=(500, 700),
+    ) == (True, False)
+    # Re-evaluating the exact same frame seq must not double-count as step 2.
+    assert tracker.classify_change(
+        [_diff_frame(1, tiles=[(stopwatch_tile, 84, 210, 24, 14)])],
+        now=10.25,
+        click_norm=(500, 700),
+    ) == (True, False)
+
+    tracker.note_action_finished(now=10.3)
+    assert tracker.classify_change(
+        [_diff_frame(2, tiles=[(stopwatch_tile, 88, 210, 24, 14)])],
+        now=10.5,
+        click_norm=(500, 700),
+    ) == (True, False)
+
+    tracker.note_action_finished(now=10.6)
+    assert tracker.classify_change(
+        [_diff_frame(3, tiles=[(stopwatch_tile, 82, 210, 24, 14)])],
+        now=10.8,
+        click_norm=(500, 700),
+    ) == (False, False)
+    assert stopwatch_tile in tracker._ambient
+
+    # Clicking directly on the stopwatch tile itself still produces strong evidence.
+    assert tracker.classify_change(
+        [_diff_frame(4, tiles=[(stopwatch_tile, 82, 210, 24, 14)])],
+        now=11.0,
+        click_norm=(480, 200),
+    ) == (True, True)
+
+    # Tiles inside click's 3x3 neighborhood must NEVER be promoted as remote ambient noise.
+    tracker_local = PixelDiffTracker(ambient_ttl_s=20.0, ambient_cooldown_s=0.8)
+    neighbor_tile = 21 * 32 + 15  # inside 3x3 of (500, 700) -> (col=16, row=22)
+    for seq in (10, 11, 12, 13):
+        res = tracker_local.classify_change(
+            [_diff_frame(seq, tiles=[(neighbor_tile, 90, 200, 20, 16)])],
+            now=20.0 + seq * 0.2,
+            click_norm=(500, 700),
+        )
+        assert res == (True, False)
+    assert neighbor_tile not in tracker_local._ambient
+
+    # Large page change clears pre-promotion remote candidates.
+    tracker_large = PixelDiffTracker(ambient_ttl_s=20.0, ambient_cooldown_s=0.8)
+    assert tracker_large.classify_change(
+        [_diff_frame(20, tiles=[(stopwatch_tile, 84, 210, 24, 14)])], now=30.0, click_norm=(500, 700)
+    ) == (True, False)
+    assert tracker_large.classify_change(
+        [_diff_frame(21, tiles=[(stopwatch_tile, 84, 210, 24, 14)])], now=30.2, click_norm=(500, 700)
+    ) == (True, False)
+    assert tracker_large.classify_change(
+        [_diff_frame(22, tiles=[], overflow=True)], now=30.4, click_norm=(500, 700)
+    ) == (True, True)
+    assert tracker_large.classify_change(
+        [_diff_frame(23, tiles=[(stopwatch_tile, 84, 210, 24, 14)])], now=30.6, click_norm=(500, 700)
+    ) == (True, False)
+    assert stopwatch_tile not in tracker_large._ambient
+
+    # `continuous_animation_active`: activates after >=3 consecutive overflow frames (even in cooldown)
+    # and clears on non-overflow frame or reset.
+    tracker_anim = PixelDiffTracker(ambient_cooldown_s=0.8)
+    tracker_anim.note_action_finished(now=40.0)
+    tracker_anim.record_ambient(_diff_frame(30, tiles=[], overflow=True), now=40.1)
+    tracker_anim.record_ambient(_diff_frame(31, tiles=[], overflow=True), now=40.2)
+    assert tracker_anim.continuous_animation_active is False
+    tracker_anim.record_ambient(_diff_frame(32, tiles=[], overflow=True), now=40.3)
+    assert tracker_anim.continuous_animation_active is True
+    assert tracker_anim.is_continuous_animation_active(now=40.4) is True
+    tracker_anim.record_ambient(_diff_frame(33, tiles=[], overflow=False), now=40.5)
+    assert tracker_anim.continuous_animation_active is False
+
+    # ROI guard: dampens mild sway under `continuous_animation=True`, keeps popups/chroma swaps & high_risk guarded.
+    gb = bytearray([120] * TILE_GRID_RGB_BYTES)
+    ga_mild = bytearray(gb)
+    center_idx = 16 * 32 + 16
+    for dy in (-1, 0):
+        for dx in (-1, 0):
+            o = ((16 + dy) * 32 + (16 + dx)) * 3
+            ga_mild[o] = 131
+            ga_mild[o + 1] = 131
+            ga_mild[o + 2] = 131
+    # Static mode catches mild 4-tile +11 luma shift (sum=44 >= 26, changed_tiles=4 >= 3);
+    # continuous_animation dampens it while preserving high_risk.
+    assert check_tile_grid_roi_mutation(gb, ga_mild, 500, 500).mutated is True
+    res_anim = check_tile_grid_roi_mutation(gb, ga_mild, 500, 500, continuous_animation=True)
+    assert res_anim.mutated is False and res_anim.continuous_animation is True
+    res_high_risk = check_tile_grid_roi_mutation(gb, ga_mild, 500, 500, continuous_animation=True, high_risk=True)
+    assert res_high_risk.mutated is True and res_high_risk.continuous_animation is True
+
+    # Major blue->red dangerous icon swap STILL triggers even under `continuous_animation=True`.
+    ga_swap = bytearray(gb)
+    o_ctr = center_idx * 3
+    ga_swap[o_ctr : o_ctr + 3] = bytes((230, 50, 50))
+    res_swap = check_tile_grid_roi_mutation(gb, ga_swap, 500, 500, continuous_animation=True)
+    assert res_swap.mutated is True and res_swap.continuous_animation is True
+
+
+def test_weak_visual_evidence_prevents_minesweeper_18_click_loop_and_drift_reset():
+    """When only a distant timer ticks (`strong_visual_evidence=False`), repeated clicks must:
+    1) keep `click_zones` intact in `observe_click`,
+    2) block `progressive_click_step` so `consecutive_stalled_same_action` increments,
+    3) fire `click_cycle` (k=1) Watchdog by click #3 (not #4),
+    4) refuse to zero `stall_score` on post-Watchdog slight coordinate drift without strong evidence,
+    5) still recover cleanly once a real click produces `strong_visual_evidence=True`."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(64)
+    prog = TaskProgress(stall_limit=5.0)
+    prog.seed_initial_state(b"ms_t0", frame_luma=luma, frame_rgb=rgb, page_key=("Browser", "Minesweeper"))
+
+    # 3 clicks on same opened cell while remote stopwatch changes JPEG each step (`strong_visual_evidence=False`):
+    verdicts = []
+    for i in range(3):
+        before_j = f"ms_t{i}".encode()
+        after_j = f"ms_t{i + 1}".encode()
+        zone = prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=before_j,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_check_new_frame",
+            failed=False,
+            after_jpeg=after_j,
+            frame_luma=luma,
+            after_luma=luma,
+            verified_pixel_change=True,
+            strong_visual_evidence=False,
+        )
+        assert zone is not None and zone.hits == i + 1 and len(prog.click_zones) == 1
+        verdicts.append(
+            prog.evaluate_step(
+                verbs=["click"],
+                receipts=["click->dispatched_check_new_frame"],
+                action_signatures=["click@31,31"],
+                before_jpeg=before_j,
+                after_jpeg=after_j,
+                before_luma=luma,
+                after_luma=luma,
+                before_rgb=rgb,
+                after_rgb=rgb,
+                page_key=("Browser", "Minesweeper"),
+                verified_pixel_change=True,
+                strong_visual_evidence=False,
+                click_points=[(500, 500)],
+                click_frame_size=(1088, 704),
+            )
+        )
+
+    # `progressive_click_step` was blocked -> stalled repeat counter incremented and click #3 fired click_cycle Watchdog!
+    assert prog.consecutive_stalled_same_action == 3
+    assert verdicts[2].is_cycle is True and verdicts[2].stall_reason == "click_cycle"
+    assert verdicts[2].watchdog_hint and verdicts[2].stall_score == 2.0
+    assert prog.consume_inspect_flag() == ("watchdog", None)
+
+    # Post-Watchdog slight coordinate drift with `strong_visual_evidence=False` MUST NOT zero `stall_score`
+    # and MUST halt promptly (well before 18 clicks)!
+    drift_pts = [(522, 506), (540, 512), (518, 494), (535, 502)]
+    halted = None
+    for idx, pt in enumerate(drift_pts, start=3):
+        v = prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=[f"click@{pt[0] // 16},{pt[1] // 16}"],
+            before_jpeg=f"ms_t{idx}".encode(),
+            after_jpeg=f"ms_t{idx + 1}".encode(),
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            page_key=("Browser", "Minesweeper"),
+            verified_pixel_change=True,
+            strong_visual_evidence=False,
+            click_points=[pt],
+            click_frame_size=(1088, 704),
+        )
+        assert v.stall_score > 0.0 and v.progressed is False
+        if v.should_halt:
+            halted = v
+            break
+    assert halted is not None and halted.should_halt is True
+
+    # Conversely, when a click HAS `strong_visual_evidence=True` after Watchdog, it recovers cleanly!
+    prog_rec = TaskProgress(stall_limit=5.0)
+    prog_rec.seed_initial_state(b"rec_0", frame_luma=luma, frame_rgb=rgb)
+    for i in range(3):
+        prog_rec.evaluate_step(
+            verbs=["click"],
+            before_jpeg=f"rec_{i}".encode(),
+            after_jpeg=f"rec_{i + 1}".encode(),
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            verified_pixel_change=True,
+            strong_visual_evidence=False,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+    assert prog_rec.stall_score == 2.0
+    v_strong = prog_rec.evaluate_step(
+        verbs=["click"],
+        before_jpeg=b"rec_3",
+        after_jpeg=b"rec_4",
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        verified_pixel_change=True,
+        strong_visual_evidence=True,
+        click_points=[(524, 506)],
+        click_frame_size=(1088, 704),
+    )
+    assert v_strong.progressed is True and v_strong.stall_score == 0.0

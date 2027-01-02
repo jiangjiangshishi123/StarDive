@@ -202,7 +202,9 @@ struct CornerAnswer: View {
                 Spacer(minLength: 0)
             } else {
                 if state.offersReconnect {
-                    Button(tr("重新连接", "Reconnect")) { state.retryArkAccess() }
+                    Button(state.isSharingStopped
+                           ? tr("恢复屏幕共享", "Resume screen sharing")
+                           : tr("重新连接", "Reconnect")) { state.retryArkAccess() }
                         .buttonStyle(SeedPrimaryButton())
                 } else if state.canRetryLastRequest {
                     Button(tr("重试上次指令", "Retry request")) { state.retryLastFailedRequest() }

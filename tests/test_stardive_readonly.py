@@ -354,6 +354,10 @@ def test_readonly_intent_classification_boundaries():
         "按发送人筛选后框出前三条",
         "不要点保存，把发送人清空",
         "按发送人事通知，框出标题",
+        "帮我玩斗地主出牌，不要按提示",
+        "玩扫雷不要点提示",
+        "继续打牌，别按提示",
+        "去帮我订去云南的机票，不要选晚上的",
     ],
 )
 def test_transcript_does_not_imply_readonly(transcript):

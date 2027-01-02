@@ -107,6 +107,7 @@ struct ClientContractClientTests {
             let identifier: String?
             let dialog: String?
             let default_button: String?
+            let card_context: String?
         }
         struct Case: Decodable {
             let id: String
@@ -482,7 +483,8 @@ struct ClientContractClientTests {
                     help: s.help ?? "",
                     identifier: s.identifier ?? "",
                     dialog: s.dialog ?? "",
-                    defaultButton: s.default_button ?? ""
+                    defaultButton: s.default_button ?? "",
+                    cardContext: s.card_context ?? ""
                 )
                 let matched = guardImpl.matchRiskKeyword(in: snap, forReturnSubmit: c.for_return_submit ?? false)
                 let actualRisk = matched != nil

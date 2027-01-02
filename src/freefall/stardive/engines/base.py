@@ -9,11 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from freefall.commands import parse_line
-from freefall.safety.gate import SafetyGate
+from freefall.commands import MUTATING, Command, parse_line
+from freefall.safety.gate import SafetyGate, Verdict
 from freefall.stardive.agent_os.context_view import SlowBrainContextView
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
-from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState, TaskRecord
+from freefall.stardive.agent_os.models import ArtifactRecord, EvidenceState, TaskRecord, evidence_from_receipt
 
 
 @dataclass(frozen=True)
@@ -106,6 +106,8 @@ class ObservedDesktopToolGate:
         under: str = "",
         idempotent: bool = False,
         executor: Callable[[str], Awaitable[tuple[bool, str]]],
+        confirm_override: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
+        consume_on_mutation: bool = False,
     ) -> tuple[EvidenceState, str]:
         """Validate observation lease, write lock, replay fence, and payment_only safety before acting."""
         if self.is_run_revoked(run_id):
@@ -144,7 +146,8 @@ class ObservedDesktopToolGate:
                 )
                 return EvidenceState.DENIED, verdict.reason
             if verdict.action == "confirm":
-                if self.safety_gate.confirm is None:
+                confirm_fn = confirm_override if confirm_override is not None else self.safety_gate.confirm
+                if confirm_fn is None:
                     self.coord.record_action_evidence(
                         task_id=task_id,
                         action_key=action_key,
@@ -153,7 +156,9 @@ class ObservedDesktopToolGate:
                         detail=verdict.reason,
                     )
                     return EvidenceState.DENIED, f"confirm_required:{verdict.reason}"
-                approved = await self.safety_gate.confirm(cmd, verdict)
+                approved = await confirm_fn(cmd, verdict)
+                if self.is_run_revoked(run_id):
+                    return EvidenceState.NOT_EXECUTED, "run_revoked"
                 if not approved:
                     self.coord.record_action_evidence(
                         task_id=task_id,
@@ -163,11 +168,25 @@ class ObservedDesktopToolGate:
                         detail="denied_by_user",
                     )
                     return EvidenceState.DENIED, "denied_by_user"
+                recheck_ok, recheck_reason = self.coord.validate_observation(
+                    observation_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    target_id=target_id,
+                    current_window_identity=current_window_identity,
+                    max_age_s=75.0,
+                )
+                if not recheck_ok:
+                    return EvidenceState.NOT_EXECUTED, recheck_reason
+
+            if self.is_run_revoked(run_id):
+                return EvidenceState.NOT_EXECUTED, "run_revoked"
 
             ok, receipt = await executor(dsl_line)
-            from freefall.stardive.agent_os.models import evidence_from_receipt
+            if consume_on_mutation and cmd.verb in MUTATING:
+                self.coord.consume_observation(observation_id)
 
-            state = evidence_from_receipt(ok=ok, receipt=receipt)
+            state = evidence_from_receipt(ok=ok, receipt=receipt, error=("" if ok else receipt))
             self.coord.record_action_evidence(
                 task_id=task_id,
                 action_key=action_key,

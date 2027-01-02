@@ -275,7 +275,7 @@ def test_raw_receipts_distinguish_replans_from_unverified_delivery():
     [
         ("200 200", True, "800 800", True),
         ("200 200", False, "800 800", True),
-        ("200 200", True, "200 200", True),
+        ("200 200", True, "200 200", False),  # wait preserves same-spot animated re-observation anchor within TTL
         ("640 400", False, "642 401", False),
         ("200 200", False, "250 280", False),  # 32px per axis
         ("200 200", False, "252 200", True),

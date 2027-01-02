@@ -7,6 +7,8 @@
 //! destructive key-chord rules. Native UIA/AX probes stay strictly local and are
 //! never serialized or uploaded to any model.
 
+use std::collections::VecDeque;
+
 use crate::lines::Line;
 
 /// Default manual confirmation countdown (seconds) when a high-risk target matches.
@@ -17,6 +19,18 @@ pub const QUERY_BUDGET_MS: u64 = 50;
 /// and post-approval `confirm_token` re-verification so slow Windows Electron/Office/UWP
 /// UIA providers do not falsely time out right after the user verbally approves.
 pub const APPROVED_QUERY_BUDGET_MS: u64 = 200;
+
+/// Bounded card-context traversal limits (1:1 with macOS `LocalAXGuard`).
+pub const CARD_MAX_DEPTH: usize = 3;
+pub const CARD_MAX_VISITED: usize = 16;
+pub const CARD_MAX_CHILDREN_PER_LEVEL: usize = 8;
+pub const CARD_MAX_ANCESTOR_HOPS: usize = 2;
+pub const CARD_CONTAINER_MAX_WIDTH: f64 = 320.0;
+pub const CARD_CONTAINER_MAX_HEIGHT: f64 = 240.0;
+pub const CARD_CONTAINER_MAX_AREA: f64 = 55_000.0;
+pub const CARD_BUTTON_MAX_HEIGHT: f64 = 120.0;
+pub const CARD_BUTTON_MAX_AREA: f64 = 80_000.0;
+pub const CARD_MAX_CHARS: usize = 120;
 
 /// Lightweight local snapshot of the native accessibility control under a click point
 /// or keyboard focus. Never serialized or transmitted over the wire.
@@ -31,6 +45,9 @@ pub struct AxTargetSnapshot {
     pub dialog: String,
     /// Title/label of the enclosing dialog/window default button activated on Enter/Return.
     pub default_button: String,
+    /// Bounded semantic text collected from the target's own subtree or small enclosing
+    /// card container (<= 320x240 DIP, <= 55,000 DIP^2) for unlabeled web/Electron tiles.
+    pub card_context: String,
 }
 
 impl AxTargetSnapshot {
@@ -1253,6 +1270,15 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
     if !is_passive_send_nav && let Some(m) = match_virtual_currency_price(&own_text) {
         return Some(m);
     }
+    if !snap.card_context.is_empty() {
+        let card_include_send = include_send && !is_safe_send_navigation_label(&snap.card_context);
+        if let Some(m) = match_keyword_in_text(&snap.card_context, &snap.card_context, "", "", card_include_send) {
+            return Some(m);
+        }
+        if !is_passive_send_nav && let Some(m) = match_virtual_currency_price(&snap.card_context) {
+            return Some(m);
+        }
+    }
     if !snap.dialog.is_empty() {
         if let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true) {
             return Some(m);
@@ -1400,6 +1426,392 @@ pub fn needs_focus_review(line: &Line, held: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+/// DPI-normalized rectangle (logical points / DIP) used by bounded card-context geometry checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl CardRect {
+    pub fn contains(&self, point: (f64, f64)) -> bool {
+        point.0 >= self.x && point.0 <= self.x + self.width && point.1 >= self.y && point.1 <= self.y + self.height
+    }
+}
+
+/// OS-neutral node metadata inspected by the bounded card-context collector.
+#[derive(Debug, Clone, Default)]
+pub struct CardNodeInfo {
+    pub role: String,
+    pub title: String,
+    pub label: String,
+    pub value: String,
+    pub help: String,
+    pub is_password: bool,
+    pub frame: Option<CardRect>,
+}
+
+impl CardNodeInfo {
+    pub fn is_text_input(&self) -> bool {
+        self.is_password
+            || matches!(
+                self.role.as_str(),
+                "AXTextField"
+                    | "AXTextArea"
+                    | "AXSecureTextField"
+                    | "AXComboBox"
+                    | "AXSearchField"
+                    | "Edit"
+                    | "Document"
+                    | "ComboBox"
+            )
+    }
+
+    pub fn is_display_leaf(&self) -> bool {
+        matches!(self.role.as_str(), "AXStaticText" | "AXImage" | "Text" | "Image")
+    }
+
+    pub fn is_explicit_button_or_link(&self) -> bool {
+        matches!(
+            self.role.as_str(),
+            "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "Button" | "Link" | "MenuItem"
+        )
+    }
+
+    pub fn is_standalone_semantic_control(&self) -> bool {
+        self.is_explicit_button_or_link()
+            || matches!(
+                self.role.as_str(),
+                "AXCheckBox" | "AXRadioButton" | "AXTab" | "CheckBox" | "RadioButton" | "TabItem"
+            )
+    }
+
+    pub fn is_card_container(&self) -> bool {
+        matches!(
+            self.role.as_str(),
+            "AXGroup"
+                | "AXGenericElement"
+                | "AXListItem"
+                | "AXRow"
+                | "AXCell"
+                | "Group"
+                | "ListItem"
+                | "DataItem"
+                | "Pane"
+                | "Custom"
+                | "Control"
+        )
+    }
+
+    pub fn has_own_name(&self) -> bool {
+        !self.title.trim().is_empty() || !self.label.trim().is_empty() || !self.help.trim().is_empty()
+    }
+
+    fn leaf_texts(&self) -> Vec<&str> {
+        let candidates: [&str; 4] = if matches!(self.role.as_str(), "AXStaticText" | "Text") {
+            [&self.title, &self.value, &self.label, &self.help]
+        } else {
+            [&self.title, &self.label, &self.help, ""]
+        };
+        candidates
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn container_labels(&self) -> Vec<&str> {
+        [&self.title, &self.label, &self.help]
+            .into_iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+fn rect_contains_opt(rect: CardRect, point: Option<(f64, f64)>) -> bool {
+    match point {
+        Some(p) => rect.contains(p),
+        None => true,
+    }
+}
+
+fn fits_normal_card_container(rect: Option<CardRect>, point: Option<(f64, f64)>) -> bool {
+    let Some(r) = rect else {
+        return false;
+    };
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return false;
+    }
+    let area = r.width * r.height;
+    r.width <= CARD_CONTAINER_MAX_WIDTH
+        && r.height <= CARD_CONTAINER_MAX_HEIGHT
+        && area <= CARD_CONTAINER_MAX_AREA
+        && rect_contains_opt(r, point)
+}
+
+fn fits_explicit_button_container(rect: Option<CardRect>, point: Option<(f64, f64)>) -> bool {
+    let Some(r) = rect else {
+        return false;
+    };
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return false;
+    }
+    let area = r.width * r.height;
+    r.height <= CARD_BUTTON_MAX_HEIGHT && area <= CARD_BUTTON_MAX_AREA && rect_contains_opt(r, point)
+}
+
+/// Bounded card-context collector (1:1 symmetric with macOS `LocalAXGuard.collectCardContext`):
+/// 1) Bails out immediately on text inputs (`is_text_input`) or cancel/close controls (`is_backs_out`);
+/// 2) Named standalone controls (`Button("编辑")`) scan own subtree only, never climbing;
+/// 3) Display leaves (`Image`/`Text`) and small containers (`Group`/`ListItem`/`DataItem`/`Pane`/`Custom`)
+///    scan own bounded subtree and up to 2 geometrically bounded ancestors (`<= 320x240 DIP`,
+///    `<= 55,000 DIP^2`; explicit button/link `height <= 120`, `area <= 80,000`, stopping once scanned);
+/// 4) Skips password fields, text inputs, and sibling standalone buttons not containing the click point;
+/// 5) Deduplicates and truncates joined text to `<= 120` characters.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_card_context<N, FTime, FInspect, FParent, FChildren, FSame>(
+    root: N,
+    root_info: &CardNodeInfo,
+    root_snap: &AxTargetSnapshot,
+    point: Option<(f64, f64)>,
+    mut time_left: FTime,
+    mut inspect: FInspect,
+    mut parent: FParent,
+    mut children: FChildren,
+    mut same_node: FSame,
+) -> String
+where
+    N: Clone,
+    FTime: FnMut() -> bool,
+    FInspect: FnMut(&N) -> Option<CardNodeInfo>,
+    FParent: FnMut(&N) -> Option<N>,
+    FChildren: FnMut(&N, usize) -> Vec<N>,
+    FSame: FnMut(&N, &N) -> bool,
+{
+    if root_info.is_text_input() || is_backs_out(root_snap) {
+        return String::new();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut visited: usize = 0;
+
+    let append_text = |parts: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+            parts.push(trimmed.to_string());
+        }
+    };
+
+    let scan_subtree = |container: &N,
+                        allow_skip_sibling_buttons: bool,
+                        skip_container: Option<&N>,
+                        parts: &mut Vec<String>,
+                        visited: &mut usize,
+                        time_left: &mut FTime,
+                        inspect: &mut FInspect,
+                        children: &mut FChildren,
+                        same_node: &mut FSame| {
+        if *visited >= CARD_MAX_VISITED || !time_left() {
+            return;
+        }
+        let mut queue: VecDeque<(N, usize)> = VecDeque::new();
+        for child in children(container, CARD_MAX_CHILDREN_PER_LEVEL)
+            .into_iter()
+            .take(CARD_MAX_CHILDREN_PER_LEVEL)
+        {
+            if let Some(skip) = skip_container
+                && same_node(&child, skip)
+            {
+                continue;
+            }
+            queue.push_back((child, 1));
+        }
+        while let Some((node, depth)) = queue.pop_front() {
+            if *visited >= CARD_MAX_VISITED || !time_left() {
+                break;
+            }
+            *visited += 1;
+            let Some(info) = inspect(&node) else {
+                continue;
+            };
+            if info.is_text_input() {
+                continue;
+            }
+            if allow_skip_sibling_buttons && info.is_standalone_semantic_control() {
+                let is_hit = same_node(&node, &root);
+                let hits_point = match point {
+                    Some(p) => info.frame.is_some_and(|r| r.contains(p)),
+                    None => is_hit,
+                };
+                if !is_hit && !hits_point {
+                    continue;
+                }
+            }
+            if info.is_display_leaf() {
+                for text in info.leaf_texts() {
+                    append_text(parts, text);
+                }
+            } else if info.is_standalone_semantic_control() {
+                for text in info.container_labels() {
+                    append_text(parts, text);
+                }
+            }
+            if depth < CARD_MAX_DEPTH && *visited < CARD_MAX_VISITED && time_left() && !info.is_display_leaf() {
+                for child in children(&node, CARD_MAX_CHILDREN_PER_LEVEL)
+                    .into_iter()
+                    .take(CARD_MAX_CHILDREN_PER_LEVEL)
+                {
+                    if let Some(skip) = skip_container
+                        && same_node(&child, skip)
+                    {
+                        continue;
+                    }
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+    };
+
+    let climb_ancestors = |initial_scanned: Option<N>,
+                           parts: &mut Vec<String>,
+                           visited: &mut usize,
+                           time_left: &mut FTime,
+                           inspect: &mut FInspect,
+                           parent: &mut FParent,
+                           children: &mut FChildren,
+                           same_node: &mut FSame| {
+        let mut cursor = root.clone();
+        let mut prev_scanned = initial_scanned;
+        for _ in 0..CARD_MAX_ANCESTOR_HOPS {
+            if *visited >= CARD_MAX_VISITED || !time_left() {
+                break;
+            }
+            let Some(anc) = parent(&cursor) else {
+                break;
+            };
+            let Some(anc_info) = inspect(&anc) else {
+                break;
+            };
+            if anc_info.is_text_input() {
+                break;
+            }
+            if anc_info.is_explicit_button_or_link() {
+                if !fits_explicit_button_container(anc_info.frame, point) {
+                    break;
+                }
+                for text in anc_info.container_labels() {
+                    append_text(parts, text);
+                }
+                scan_subtree(
+                    &anc,
+                    true,
+                    prev_scanned.as_ref(),
+                    parts,
+                    visited,
+                    time_left,
+                    inspect,
+                    children,
+                    same_node,
+                );
+                break;
+            }
+            if anc_info.is_card_container() {
+                if !fits_normal_card_container(anc_info.frame, point) {
+                    break;
+                }
+                for text in anc_info.container_labels() {
+                    append_text(parts, text);
+                }
+                scan_subtree(
+                    &anc,
+                    true,
+                    prev_scanned.as_ref(),
+                    parts,
+                    visited,
+                    time_left,
+                    inspect,
+                    children,
+                    same_node,
+                );
+                prev_scanned = Some(anc.clone());
+                cursor = anc;
+                continue;
+            }
+            break;
+        }
+    };
+
+    if root_info.is_standalone_semantic_control() {
+        let can_scan_self = root_info.frame.is_none() || fits_explicit_button_container(root_info.frame, point);
+        if can_scan_self {
+            scan_subtree(
+                &root,
+                false,
+                None,
+                &mut parts,
+                &mut visited,
+                &mut time_left,
+                &mut inspect,
+                &mut children,
+                &mut same_node,
+            );
+        }
+        if !root_info.has_own_name() && parts.is_empty() {
+            climb_ancestors(
+                can_scan_self.then(|| root.clone()),
+                &mut parts,
+                &mut visited,
+                &mut time_left,
+                &mut inspect,
+                &mut parent,
+                &mut children,
+                &mut same_node,
+            );
+        }
+    } else if root_info.is_display_leaf() {
+        climb_ancestors(
+            None,
+            &mut parts,
+            &mut visited,
+            &mut time_left,
+            &mut inspect,
+            &mut parent,
+            &mut children,
+            &mut same_node,
+        );
+    } else if root_info.is_card_container() {
+        if !fits_normal_card_container(root_info.frame, point) {
+            return String::new();
+        }
+        scan_subtree(
+            &root,
+            true,
+            None,
+            &mut parts,
+            &mut visited,
+            &mut time_left,
+            &mut inspect,
+            &mut children,
+            &mut same_node,
+        );
+        climb_ancestors(
+            Some(root.clone()),
+            &mut parts,
+            &mut visited,
+            &mut time_left,
+            &mut inspect,
+            &mut parent,
+            &mut children,
+            &mut same_node,
+        );
+    }
+
+    parts.join(" ").trim().chars().take(CARD_MAX_CHARS).collect()
 }
 
 /// Evaluate a local accessibility read outcome against Gate 4 rules.
@@ -1990,5 +2402,355 @@ mod tests {
                 "expected confirm review for unlabeled {role} under sensitive_intent=true, got {dec:?}"
             );
         }
+    }
+
+    #[test]
+    fn card_context_semantic_isolation_and_bounded_collector_invariants() {
+        // AXG-29..31: card_context catches unlabeled gift tiles & nested Semi send groups.
+        let img = AxTargetSnapshot {
+            role: "AXImage".into(),
+            card_context: "亲吻 99钻".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&img, false), Some("虚拟币消费"));
+
+        let text = AxTargetSnapshot {
+            role: "AXStaticText".into(),
+            title: "亲吻".into(),
+            card_context: "亲吻 99钻".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&text, false), Some("虚拟币消费"));
+
+        let semi = AxTargetSnapshot {
+            role: "AXGroup".into(),
+            identifier: "semi-btn-content".into(),
+            card_context: "赠送".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&semi, false), Some("赠送"));
+
+        // AXG-32..35: Cancel/Close, text inputs, balance/disclaimers, and plain named buttons stay safe.
+        let cancel = AxTargetSnapshot {
+            role: "AXButton".into(),
+            title: "取消".into(),
+            card_context: "亲吻 99钻 赠送".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&cancel, false), None);
+
+        let field = AxTargetSnapshot {
+            role: "AXTextField".into(),
+            card_context: "亲吻 99钻 赠送".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&field, false), None);
+
+        let balance = AxTargetSnapshot {
+            role: "AXGroup".into(),
+            card_context: "余额 450 钻石 理性消费".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&balance, false), None);
+
+        let safe_card = AxTargetSnapshot {
+            role: "AXGroup".into(),
+            card_context: "免费赠送 打赏记录".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&safe_card, false), None);
+
+        let edit = AxTargetSnapshot {
+            role: "AXButton".into(),
+            title: "编辑".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&edit, false), None);
+
+        // PartialEq includes card_context.
+        let swapped = AxTargetSnapshot {
+            role: "AXImage".into(),
+            card_context: "嘉年华 30000钻".into(),
+            ..Default::default()
+        };
+        assert_ne!(img, swapped);
+
+        // Bounded card collector invariants (Windows UIA role names).
+        struct FakeNode {
+            info: CardNodeInfo,
+            parent: Option<usize>,
+            children: Vec<usize>,
+        }
+        let run = |nodes: &[FakeNode], hit: usize, snap: &AxTargetSnapshot, pt: Option<(f64, f64)>| {
+            collect_card_context(
+                hit,
+                &nodes[hit].info,
+                snap,
+                pt,
+                || true,
+                |id| Some(nodes[*id].info.clone()),
+                |id| nodes[*id].parent,
+                |id, limit| nodes[*id].children.iter().copied().take(limit).collect(),
+                |a, b| a == b,
+            )
+        };
+
+        // 1. Gift tile Group(88x104) wrapping {Image, Text("亲吻"), Text("99钻")}.
+        let gift_tile = vec![
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Group".into(),
+                    frame: Some(CardRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 600.0,
+                        height: 320.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: None,
+                children: vec![1],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Group".into(),
+                    frame: Some(CardRect {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 88.0,
+                        height: 104.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![2, 3, 4],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Image".into(),
+                    frame: Some(CardRect {
+                        x: 20.0,
+                        y: 16.0,
+                        width: 48.0,
+                        height: 48.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(1),
+                children: vec![],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Text".into(),
+                    title: "亲吻".into(),
+                    frame: Some(CardRect {
+                        x: 20.0,
+                        y: 68.0,
+                        width: 48.0,
+                        height: 18.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(1),
+                children: vec![],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Text".into(),
+                    title: "99钻".into(),
+                    frame: Some(CardRect {
+                        x: 20.0,
+                        y: 88.0,
+                        width: 48.0,
+                        height: 16.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(1),
+                children: vec![],
+            },
+        ];
+        let img_snap = AxTargetSnapshot {
+            role: "Image".into(),
+            ..Default::default()
+        };
+        assert_eq!(run(&gift_tile, 2, &img_snap, Some((40.0, 40.0))), "亲吻 99钻");
+        let text_snap = AxTargetSnapshot {
+            role: "Text".into(),
+            title: "亲吻".into(),
+            ..Default::default()
+        };
+        assert_eq!(run(&gift_tile, 3, &text_snap, Some((40.0, 74.0))), "亲吻 99钻");
+
+        // 2. Large container (> 320x240) never pollutes unrelated leaf.
+        let large_panel = vec![
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Pane".into(),
+                    frame: Some(CardRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: None,
+                children: vec![1, 2],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Text".into(),
+                    title: "普通标题".into(),
+                    frame: Some(CardRect {
+                        x: 20.0,
+                        y: 20.0,
+                        width: 100.0,
+                        height: 24.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Text".into(),
+                    title: "99钻".into(),
+                    frame: Some(CardRect {
+                        x: 400.0,
+                        y: 500.0,
+                        width: 60.0,
+                        height: 20.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+        ];
+        assert_eq!(
+            run(
+                &large_panel,
+                1,
+                &AxTargetSnapshot {
+                    role: "Text".into(),
+                    title: "普通标题".into(),
+                    ..Default::default()
+                },
+                Some((40.0, 30.0))
+            ),
+            ""
+        );
+
+        // 3. Named standalone Button("编辑") never scans sibling Button("删除") in small toolbar.
+        let toolbar = vec![
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Group".into(),
+                    frame: Some(CardRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 180.0,
+                        height: 44.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: None,
+                children: vec![1, 2],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Button".into(),
+                    title: "编辑".into(),
+                    frame: Some(CardRect {
+                        x: 8.0,
+                        y: 6.0,
+                        width: 64.0,
+                        height: 32.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Button".into(),
+                    title: "删除".into(),
+                    frame: Some(CardRect {
+                        x: 96.0,
+                        y: 6.0,
+                        width: 64.0,
+                        height: 32.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+        ];
+        assert_eq!(run(&toolbar, 1, &edit, Some((30.0, 20.0))), "");
+
+        // 4. Small ListItem row skips sibling Button("删除") that does not contain the click point.
+        let row = vec![
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "ListItem".into(),
+                    frame: Some(CardRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 240.0,
+                        height: 48.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: None,
+                children: vec![1, 2],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Text".into(),
+                    title: "笔记草稿".into(),
+                    frame: Some(CardRect {
+                        x: 10.0,
+                        y: 12.0,
+                        width: 100.0,
+                        height: 24.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+            FakeNode {
+                info: CardNodeInfo {
+                    role: "Button".into(),
+                    title: "删除".into(),
+                    frame: Some(CardRect {
+                        x: 170.0,
+                        y: 8.0,
+                        width: 60.0,
+                        height: 32.0,
+                    }),
+                    ..Default::default()
+                },
+                parent: Some(0),
+                children: vec![],
+            },
+        ];
+        assert_eq!(
+            run(
+                &row,
+                1,
+                &AxTargetSnapshot {
+                    role: "Text".into(),
+                    title: "笔记草稿".into(),
+                    ..Default::default()
+                },
+                Some((40.0, 24.0))
+            ),
+            "笔记草稿"
+        );
     }
 }

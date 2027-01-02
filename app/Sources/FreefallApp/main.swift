@@ -613,6 +613,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wake = m.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "")
         wake.target = self
         wake.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+        if state.onboarded && (state.status == .off || state.arkCaptureIssue != nil) {
+            let reconnectTitle = state.isSharingStopped
+                ? tr("恢复屏幕共享", "Resume screen sharing")
+                : tr("重新连接 / 恢复屏幕共享", "Reconnect / Resume screen sharing")
+            let reconnect = m.addItem(withTitle: reconnectTitle, action: #selector(reconnectOrResumeSharing), keyEquivalent: "")
+            reconnect.target = self
+            reconnect.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+            reconnect.isEnabled = !state.resettingPermission && !state.canStop
+        }
         if state.testRun != nil {
             let record = m.addItem(withTitle: tr("停止录制", "Stop recording"), action: #selector(stopRecording), keyEquivalent: "")
             record.target = self
@@ -673,6 +682,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     @objc func wakeIsland() { openCommandBox() }
+    @objc func reconnectOrResumeSharing() {
+        guard state.onboarded else { show("onboarding"); return }
+        if state.arkCaptureIssue != nil {
+            state.retryArkAccess()
+        } else {
+            state.connect()
+        }
+    }
     @objc func stopListening() {
         if state.live { island.wakeOrToggleVoice() }
     }
