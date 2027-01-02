@@ -19,6 +19,7 @@ Run the three contract test suites directly from the repo root:
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
 | `live_step_cause_cases.json` | Optional Live timing causes and rejected private or unallowlisted fields (`CAP-DIAG-01` / `R-TIME-12`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
 | `realtime_connection_cases.json` | Local connection timing records and rejected fields (`CAP-DIAG-02` / `R-TIME-13`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
+| `planner_completion_cases.json` | Ordinary planner judgments, unverified claims and repeated input after a client receipt (`CAP-AGENTOS-04`) | Shared Python brain with simulated macOS and Windows clients |
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `live_longform_cases.json` | Long-form interruption, hold and scope notices before a visible draft, then a draft and one final answer across a delayed duplex handshake (`CAP-PROTO-03`) | Python (routing and cleanup), Swift, Rust and Windows UI (draft replacement and next answer) |

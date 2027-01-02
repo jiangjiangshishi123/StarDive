@@ -51,6 +51,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",
         "src/freefall/config.py",
+        "src/freefall/brain/loop.py",  # CAP-AGENTOS-04: ordinary planner completion evidence
         "src/freefall/act/events.py",
         "src/freefall/act/keys.py",
         "src/freefall/server/dispatch.py",

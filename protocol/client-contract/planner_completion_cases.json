@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "description": "CAP-AGENTOS-04. The ordinary planner separates input permission from evidence about the requested outcome. A client acknowledgment alone proves delivery only.",
+  "cases": [
+    {"id": "unscored-click", "decider": "local", "turns": ["click 10 10\ndone checked"], "posted": ["click 10 10"], "status": "unverified"},
+    {"id": "unscored-final", "decider": "heuristic", "turns": ["click 10 10", "done checked"], "posted": ["click 10 10"], "status": "unverified"},
+    {"id": "unscored-last-turn", "decider": "none", "turns": ["click 10 10"], "posted": ["click 10 10"], "status": "unverified"},
+    {"id": "unscored-repeat", "decider": "local", "turns": ["click 10 10", "click 10 10\nclick 20 20\ndone checked"], "posted": ["click 10 10"], "status": "unverified"},
+    {"id": "unscored-new-step", "decider": "local", "turns": ["click 10 10", "click 20 20\ndone checked"], "posted": ["click 10 10", "click 20 20"], "status": "unverified"},
+    {"id": "judged-midpoint", "decider": "fake", "score": 0.5, "turns": ["click 10 10\ndone checked"], "posted": ["click 10 10"], "status": "done"},
+    {"id": "judged-complete", "decider": "fake", "score": 0.95, "turns": ["click 10 10", "click 20 20\ndone checked"], "posted": ["click 10 10"], "status": "done"},
+    {"id": "no-new-plan-after-claim", "decider": "fake", "score": 0.05, "turns": ["click 10 10\ndone checked", "click 20 20\ndone checked"], "posted": ["click 10 10"], "status": "unverified"},
+    {"id": "judged-incomplete", "decider": "fake", "score": 0.05, "turns": ["click 10 10", "click 20 20\ndone checked"], "posted": ["click 10 10", "click 20 20"], "status": "unverified"}
+  ]
+}

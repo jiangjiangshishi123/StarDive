@@ -2625,7 +2625,7 @@ class SessionBrain(Brain):
         if not (
             self._check_workflow
             and self.executor.open_receipt
-            and p == 0.5
+            and self._local_unscored
             and getattr(self.decider, "name", None) == "local"
         ):
             return p

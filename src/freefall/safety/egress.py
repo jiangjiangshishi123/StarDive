@@ -46,6 +46,12 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
     return _is_loopback(urlsplit(url).hostname)
 
 
+def is_offline_decider(spec: str) -> bool:
+    """Only in-process rules or scripts. Even loopback servers require a new request."""
+    vendor, rest = split_spec(spec)
+    return vendor in OFFLINE_DECIDERS or (vendor == "structured" and split_spec(rest)[0] in OFFLINE_PROVIDERS)
+
+
 def is_local(kind: str, spec: str, cfg: Config) -> bool:
     """True when `spec` keeps everything on this computer."""
     vendor, rest = split_spec(spec)

@@ -45,6 +45,8 @@ from ..commands import (
 from ..modes import DEFAULT_MODE, ExecutionMode, parse_mode
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..decide.local import UnscoredPredicate
+from ..elements import MAX_TEXT
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from freefall.act.keys import normalize_key
@@ -374,6 +376,22 @@ def same_app(opened: str, front: str) -> bool:
     return bool(a and b) and (a in b or b in a or b == "finder")
 
 
+@dataclass(frozen=True, repr=False)
+class _PendingInput:
+    """Transient comparison data for a delivered gesture. Never add this to history or traces."""
+
+    gesture: tuple
+    target: tuple[str, str, str] | None = None
+    point: tuple | None = None
+
+    def repeats(self, previous: _PendingInput) -> bool:
+        if self.gesture != previous.gesture:
+            return False
+        if self.target and previous.target and self.target[1] == previous.target[1]:
+            return self.target == previous.target
+        return self.point == previous.point
+
+
 @dataclass
 class RunResult:
     status: str  # done | asked | unverified | max_turns | timeout | stopped | stuck | error
@@ -441,6 +459,7 @@ class Brain:
         *,
         provider: Provider,
         decider: Decider | None,
+        planning_decider: Decider | None = None,
         ring: FrameSource,
         executor: CommandSink,
         gate: SafetyGate,
@@ -529,6 +548,11 @@ class Brain:
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
         self.decider = decider
+        self._planning_decider = planning_decider
+        self._completion_answer: dq.Answer | None = None
+        self._sent_inputs: list[_PendingInput] = []
+        self._unconfirmed_inputs: list[_PendingInput] = []
+        self._replay_blocked = False
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
@@ -709,22 +733,27 @@ class Brain:
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
-        if self.decider is None:
+        decider = self.decider
+        if self._planning_decider is not None and any(q.name != "step_done" for q in questions):
+            decider = self._planning_decider
+        if decider is None:
             return None
         t0 = time.perf_counter()
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
             async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+                answers = await decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
             return None
+        if not answers:
+            return None
         ms = (time.perf_counter() - t0) * 1000
         self._log(
             "decision",
-            backend=getattr(self.decider, "name", ""),
+            backend=getattr(decider, "name", ""),
             ms=round(ms, 1),
             answers=[{k: v for k, v in a.__dict__.items() if v is not None} for a in answers],
         )
@@ -2169,6 +2198,17 @@ class Brain:
                 ):
                     assessment.cancel()
                     continue
+                # A missing verdict cannot authorize replay. Keep different
+                # steps eligible, but discard lines that depend on a blocked step.
+                sent = self._input_record(cmd, frame, plan)
+                if sent and any(sent.repeats(prior) for prior in self._unconfirmed_inputs):
+                    self._replay_blocked = True
+                    stopped = True
+                    reader.cancel()
+                    for pending in assessments:
+                        pending.cancel()
+                    await asyncio.gather(*assessments, return_exceptions=True)
+                    return
                 if cmd.verb == "wait" and self._observing and not self._stopping():
                     # Only trailing waits may be folded into _settle. A wait
                     # before another action must keep its original ordering.
@@ -2205,6 +2245,8 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
+                    if sent and not timing.extra.get("error"):
+                        self._sent_inputs.append(sent)
                 # A clipboard preview can matter to verification, but is not an app response.
                 if cmd.verb in MUTATING and cmd.verb != "copy":
                     w = asyncio.create_task(self._watch_app_response(timing))
@@ -2484,6 +2526,66 @@ class Brain:
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
+
+    def _input_record(self, cmd: Command, frame: Frame, plan: dict) -> _PendingInput | None:
+        """Only a matching, complete control table can distinguish targets at the same point."""
+        verb, args, held = cmd.verb, cmd.args, plan.get("held", frozenset())
+        if verb not in MUTATING or not self.cfg.verify_done:
+            return None
+        # Plain scrolling and paging intentionally repeat. The existing
+        # no-progress and turn limits still apply, as do the input gates.
+        if verb == "scroll" and not held:
+            return None
+        if verb == "press":
+            keys = frozenset(normalize_key(k) or k for k in args["keys"])
+            if not held and keys in ({"pageup"}, {"pagedown"}):
+                return None
+            return _PendingInput((verb, keys, held))
+
+        target = None
+        element = args.get("element")
+        if verb in ("click", "double") and plan.get("targets"):
+            element = plan["targets"][0]
+        table = self.table
+        if (
+            element
+            and table
+            and not table.truncated
+            and table.frame_seq == frame.seq
+            and table.fits(frame.width, frame.height)
+        ):
+            # Table ids, row numbers, field values and changed pixels cannot
+            # identify a different control. Prefer a unique stable identifier.
+            field = "id" if element.get("id") else "name"
+            name = element.get("id") or element_name(element)
+            role = element["role"]
+            if (
+                name
+                and len(name) < MAX_TEXT
+                and sum(
+                    el["role"] == role and (el.get("id") or element_name(el)) == name for el in table.elements.values()
+                )
+                == 1
+            ):
+                target = (role, field, name)
+        if verb in ("click", "double", "el_press"):
+            if verb == "el_press":
+                if element is None:
+                    return _PendingInput((verb,), target)
+                point = (element["x"] + element["w"] // 2, element["y"] + element["h"] // 2)
+            else:
+                point = (args["x"], args["y"])
+            count = 2 if opens_by_double_click(cmd) else args.get("count", 1)
+            return _PendingInput(("click", args.get("button", "left"), count), target, point)
+        if verb in ("type", "el_type"):
+            if verb == "type" and self._sent_inputs:
+                last = self._sent_inputs[-1]
+                if last.gesture[0] in ("click", "el_focus") and last.target and last.target[0] in TEXT_ROLES:
+                    target = last.target
+            return _PendingInput(("type", args["text"]), target)
+        if verb == "el_focus":
+            return _PendingInput((verb,), target)
+        return _PendingInput((verb, args))
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
@@ -3443,8 +3545,22 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
+    @property
+    def _local_unscored(self) -> bool:
+        return isinstance(self._completion_answer, UnscoredPredicate)
+
+    def _completion_score(self, answers: list[dq.Answer] | None, frame: Frame) -> float | None:
+        """Use the provenance of this answer, never a numeric sentinel or a backend name."""
+        if not answers or self._stopping() or self._frames_held_now() or frame.meta.get("discarded"):
+            return None
+        if self.frame_ready and not self.frame_ready(frame):
+            return None
+        self._completion_answer = answers[0]
+        return None if self._local_unscored else answers[0].probability
+
     async def _early_done(self, *, accept_frame: Callable[[Frame], bool] | None = None) -> float | None:
         """step_done about the whole task on the settled frame."""
+        self._completion_answer = None
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
@@ -3468,12 +3584,14 @@ class Brain:
                 + app_state,
                 images=[target_frame],
             )
-            if not answers or answers[0].probability is None:
-                return None
-            self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
-            return answers[0].probability
+            score = self._completion_score(answers, target_frame)
+            if score is not None and answers:
+                self.print(f"early step_done p={score:.2f} ({answers[0].latency_ms:.0f} ms)")
+            return score
 
         p = await _judge(frame, state)
+        if self._local_unscored or frame.meta.get("discarded") or (self.frame_ready and not self.frame_ready(frame)):
+            return None
         threshold = self.cfg.early_done_threshold
         need = max(threshold if threshold is not None else self.cfg.done_threshold, self.cfg.done_threshold)
         if (p is None or p < need) and not self._stopping() and not self._frames_held_now() and not self._app_check():
@@ -3496,6 +3614,7 @@ class Brain:
 
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
+        self._completion_answer = None
         if why := self._app_check():
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)
@@ -3524,13 +3643,14 @@ class Brain:
                 + app_state,
                 images=[target_frame],
             )
-            if not answers or answers[0].probability is None:
-                return None
-            score = answers[0].probability
-            self.print(f"step_done p={score:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+            score = self._completion_score(answers, target_frame)
+            if score is not None and answers:
+                self.print(f"step_done p={score:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
             return score
 
         p = await _judge(frame)
+        if self._local_unscored or frame.meta.get("discarded") or (self.frame_ready and not self.frame_ready(frame)):
+            return None
         if (
             (p is None or p < self.cfg.done_threshold)
             and not self._stopping()
@@ -3582,6 +3702,9 @@ class Brain:
             finally:
                 expired = deadline.expired() or self._out_of_time()
                 self._deadline = None
+                self._sent_inputs.clear()
+                self._unconfirmed_inputs.clear()
+                self._completion_answer = None
                 for w in self._watchers:
                     w.cancel()
                 try:
@@ -3644,6 +3767,10 @@ class Brain:
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
+        self._sent_inputs = []
+        self._unconfirmed_inputs = []
+        self._replay_blocked = False
+        self._completion_answer = None
         self._seq_at_mutation = None
         self._planned_folder = None
         self._verify_only = False
@@ -3755,6 +3882,7 @@ class Brain:
                 self._held_reply = False
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
+            previous_inputs, self._sent_inputs = self._sent_inputs, []
             self._copied_this_turn = False
             self._turn_mutated = False
             self._refused_turn = False
@@ -3792,6 +3920,8 @@ class Brain:
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
                 self._progress(check="early", score=p, threshold=self.cfg.early_done_threshold)
+                if previous_inputs:
+                    self._unconfirmed_inputs = previous_inputs if p is None and self.cfg.verify_done else []
                 if p is not None and p >= self.cfg.early_done_threshold:
                     if not self._held_reply or self._stopping():
                         turn_task.cancel()
@@ -3876,6 +4006,10 @@ class Brain:
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._replay_blocked:
+                result.status = "unverified"
+                result.error = "Could not verify the previous input. Stopped before repeating it."
                 break
             if self._folder_issue:
                 result.status = "unverified"
@@ -3987,6 +4121,9 @@ class Brain:
                 if p is None and self.cfg.verify_done:
                     p = await self._verify_done(summary)
                     self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
                 result.verified_p = p
                 if self.cfg.verify_done and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -4002,6 +4139,12 @@ class Brain:
                     if self._copied_this_turn:
                         result.status, result.summary = "unverified", summary
                         result.error = "the picture was copied, but the task could not be verified"
+                        break
+                    # The additional in-process check may disprove a final
+                    # claim. It cannot authorize another planner request.
+                    if self._planning_decider is not None and self._completion_answer and not self._local_unscored:
+                        result.status, result.summary = "unverified", summary
+                        result.error = "The local check did not confirm the requested outcome."
                         break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
@@ -4090,6 +4233,10 @@ class Brain:
                     finally:
                         self._app_state_wait_s = 0.0
                     self._last_early_checked_turn = turn
+                    # An extension skips the overlapping check for this turn.
+                    # Keep the same protection as an ordinary early check.
+                    if self._sent_inputs:
+                        self._unconfirmed_inputs = self._sent_inputs if p is None and self.cfg.verify_done else []
                     self._progress(check="last_turn", score=p, threshold=self.cfg.early_done_threshold)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -4139,6 +4286,9 @@ class Brain:
                 self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
                     -OSCILLATION_HISTORY_LIMIT:
                 ]
+        if result.status == "max_turns" and self._local_unscored and self.cfg.verify_done:
+            result.status = "unverified"
+            result.error = "No evidence that the requested task was completed."
         return result
 
 
