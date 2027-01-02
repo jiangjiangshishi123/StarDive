@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
+from freefall.stardive.agent_os.memory_scope import summary_excerpt
 from freefall.stardive.agent_os.models import ArtifactRecord, MemoryRule, TaskRecord
 
 CODEX_USER_FACING_INSTRUCTIONS: str = (
@@ -198,7 +199,7 @@ class ContextViewBuilder:
                 )
             )
         if summary_md:
-            blocks.append("事项摘要：\n" + summary_md[:800])
+            blocks.append("事项摘要：\n" + summary_excerpt(summary_md, 800))
         if facts:
             blocks.append("实时事实与动作证据（以最新 seq 为准）：\n" + "\n".join(facts[-10:]))
         if task_deltas and latest_seq >= since_state_seq:
@@ -262,7 +263,7 @@ class ContextViewBuilder:
                 + "\n".join(f"- [{r.rule_key}] {r.value}" for r in rules)
             )
         if summary_md:
-            parts.append("事项背景：\n" + summary_md[:1200])
+            parts.append("事项背景：\n" + summary_excerpt(summary_md, 1200))
         if facts:
             parts.append("最新事实与证据：\n" + "\n".join(facts[-12:]))
         if art is not None:
@@ -315,6 +316,9 @@ class ContextViewBuilder:
             f"用户完整原话：{raw_utterance}",
             f"改写后目标：{intent_hint or task.goal}",
         ]
+        profile = self.store.get_user_profile()
+        if not profile.is_empty:
+            sections.append("用户个人画像与常用风格（仅作背景参考，当前明确要求优先）：\n" + profile.format_brief())
         if target_art is not None:
             sections.append(
                 f"指定目标产出物：{target_art.ref} | {target_art.title} | 路径：{target_art.location or '无'} | "

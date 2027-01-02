@@ -752,8 +752,25 @@ def test_readonly_retry_archive_belongs_to_one_request(end):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("question", [QUESTION, "只读核对屏幕上的删除提示，不要操作。", "请删除合成清单。"])
-def test_text_question_never_pins_an_unverified_or_sensitive_goal(question):
+@pytest.mark.parametrize(
+    "question, sensitive_kind",
+    [
+        (QUESTION, None),
+        ("只读核对屏幕上的删除提示，不要操作。", None),
+        # The shared payment_only profile distinguishes permanent destruction
+        # from ordinary soft deletes. Exercise both current high-risk routes.
+        ("请永久删除合成清单。", "delete"),
+        ("请支付合成账单。", "spend"),
+    ],
+)
+def test_text_question_never_pins_an_unverified_or_sensitive_goal(question, sensitive_kind):
+    from freefall.live.qwen_direct import _classify_spend_or_delete_kind
+
+    readonly, sensitive, _, kind = _classify_spend_or_delete_kind(question)
+    assert readonly is (sensitive_kind is None)
+    assert sensitive is (sensitive_kind is not None)
+    assert kind == sensitive_kind
+
     async def run():
         async with _turn() as t:
             adapter = t.agent.adapter

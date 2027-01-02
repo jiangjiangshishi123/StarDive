@@ -159,8 +159,9 @@ async def client(mode="drive", **create):
     token = create.pop("owner_token", APP_OWNER_TOKEN)
     create.pop("drive_consent", None)
     modes = create.pop("modes", ["drive", "background"])
+    safety_profile = create.pop("safety_profile", "strict")
     hub = Hub(
-        Config(provider="fake", decider="fake", stt="fake:search"),
+        Config(provider="fake", decider="fake", stt="fake:search", safety_profile=safety_profile),
         owner_token=None if token is None else APP_OWNER_TOKEN,
     )
     if token is not None:
@@ -537,7 +538,7 @@ def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer
 def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
     # A config file must not turn off the send/delete/pay confirmation when input is real.
     decider = FakeDecider({"risk": 4})
-    s = Session(Config(decider="fake", risk_check="off"))
+    s = Session(Config(decider="fake", risk_check="off", safety_profile="strict"))
     try:
         s.cmd_id = "c_test"
         s.mode = mode
@@ -1009,6 +1010,16 @@ def test_confirmation_approval_and_task_events(monkeypatch):
             await until(ws, "task.updated", state="done")
 
     asyncio.run(run())
+
+
+def test_ws_operation_label_survives_a_parser_recursion_error(monkeypatch):
+    from freefall import server
+
+    def fail_parse(_message):
+        raise RecursionError
+
+    monkeypatch.setattr(server, "json", SimpleNamespace(loads=fail_parse))
+    assert server._safe_ws_op('{"type":"client.state"}') == "invalid_json"
 
 
 def test_malformed_media_does_not_end_session():

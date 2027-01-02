@@ -1294,6 +1294,25 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
 }
 
 #[test]
+fn local_live_timing_diagnostics_are_never_wire_events() {
+    use freefall_client_core::protocol::{BrainEvent, brain::Incoming};
+
+    // Windows reports use the Python bridge's shared allowlist. Neither
+    // direction of the native transport can consume a local diagnostic.
+    let cases: Value = load_contract_json("live_step_cause_cases.json");
+    assert_eq!(cases["rule"], "R-TIME-12");
+    for group in ["accepted", "rejected"] {
+        let lines = cases[group].as_array().unwrap();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let text = line.as_str().unwrap();
+            assert!(BrainEvent::parse(text).is_err());
+            assert!(Incoming::parse(text).is_err());
+        }
+    }
+}
+
+#[test]
 fn pending_tracker_enforces_bidirectional_discipline() {
     let synthetic = PendingFile {
         schema: 1,
@@ -2001,6 +2020,29 @@ fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
             expect_valid,
             "{scid}: Rust ClientEvent::decode mismatch: {decoded:?}"
         );
+    }
+}
+
+#[test]
+fn interrupted_longform_updates_are_not_final_answers() {
+    let cases: Value = load_contract_json("live_longform_cases.json");
+    assert_ne!(cases["draft"]["text"], cases["interruption"]["text"]);
+    assert_eq!(cases["next_draft"]["text"], cases["next_answer"]["text"]);
+    for (name, expected_final) in [
+        ("draft", false),
+        ("interruption", false),
+        ("next_draft", false),
+        ("next_answer", true),
+    ] {
+        let raw = json!({"type": "live.transcript", "data": cases[name]}).to_string();
+        let freefall_protocol::BrainEvent::LiveTranscript(line) = freefall_protocol::BrainEvent::parse(&raw).unwrap()
+        else {
+            panic!("expected agent transcript for {name}");
+        };
+        assert_eq!(line.role, brain::Speaker::Agent);
+        assert_eq!(line.is_final, Some(expected_final));
+        assert_eq!(line.text, cases[name]["text"].as_str().unwrap());
+        assert!(line.kind.is_none() && line.confirm_id.is_none() && line.options.is_none());
     }
 }
 

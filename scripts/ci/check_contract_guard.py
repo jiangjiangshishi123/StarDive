@@ -47,6 +47,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
         "src/freefall/commands.py",
+        "src/freefall/ui_surface.py",  # R-PROD-02 unsupported component recovery
         "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",
         "src/freefall/config.py",
@@ -66,23 +67,33 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/live/qwen_readonly.py",  # CAP-VISION-02: full-screen and native inspect evidence
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/action_barrier.py",
+        "src/freefall/stardive/arbiter.py",  # R-SESS-13 spoken option matching
         "src/freefall/stardive/ax_inspect.py",
+        "src/freefall/stardive/roi_guard.py",
         "src/freefall/stardive/vision.py",
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/no_change.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
+        "src/freefall/stardive/agent_os/memory_scope.py",
         "src/freefall/stardive/agent_os/models.py",
+        "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/intent.py",  # Shared read-only intent
+        "src/freefall/stardive/engines/__init__.py",
         "src/freefall/stardive/engines/base.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/stardive/engines/desktop_mcp.py",
+        "src/freefall/stardive/engines/document_evidence.py",
+        "src/freefall/stardive/engines/host.py",
+        "src/freefall/providers/tool_stream.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",
         "src/freefall/redact.py",
+        "src/freefall/stardive/lazy_transport.py",
         "src/freefall/stardive/slow_brain.py",
         "src/freefall/stardive/web_search.py",
         "src/freefall/stardive/progress.py",
@@ -153,6 +164,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
 
 CONTRACTED_PREFIXES: tuple[str, ...] = (
     "src/freefall/safety/",
+    "src/freefall/stardive/engines/native/",
     "clients/protocol/src/",
     "clients/core/src/session/",
     "clients/brain/gate/src/",
