@@ -92,8 +92,6 @@ def build_codex_slow_brain_argv(
         "app-server",
         *flags,
         "-c",
-        'web_search="disabled"',
-        "-c",
         "notify=[]",
         "-c",
         "sandbox_workspace_write.exclude_tmpdir_env_var=true",

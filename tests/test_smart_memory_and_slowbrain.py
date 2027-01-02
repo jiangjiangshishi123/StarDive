@@ -1216,7 +1216,7 @@ def test_0996_think_primitive_board_l2_protection_and_visual_strategy_advisor(mo
         assert ws2.frame_reqs[0].get("region") is not None
         assert ws2.frame_reqs[1].get("region") is None
         assert len(advisor2.calls) == 1
-        assert advisor2.calls[0]["max_tokens"] == 256
+        assert advisor2.calls[0]["max_tokens"] == 1200
         assert advisor2.calls[0]["reasoning_effort"] == "low"
         assert len(advisor2.calls[0]["images"]) == 1
         assert any("[策略顾问建议]" in t and "click 320 420" in t for t in fast2.texts)

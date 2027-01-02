@@ -533,13 +533,17 @@ _HOLLOW_DELIVERABLE_DONE_RE = re.compile(
     re.I,
 )
 _DONE_NEGATIVE_OR_REFUSAL_RE = re.compile(
-    r"(?:无法|不能|失败|找不到|未找到|没有找到|取消|拒绝|暂不支持|不支持|需要您|请您|请问|\b(?:cannot|can't|unable|failed|not\s+found)\b)",
+    r"(?:无法|不能|失败|找不到|未找到|没有找到|没找到|没有看到|没看到|未看到|没有发现|未发现|没发现|看不到|看不见|"
+    r"取消|拒绝|暂不支持|不支持|需要您|请您|请问|"
+    r"\b(?:cannot|can'?t|unable|failed|not\s+found|not\s+visible|did\s+not\s+find|didn'?t\s+find)\b)",
     re.I,
 )
 _DONE_REFUSAL_OR_BLOCKER_RE = re.compile(
-    r"(?:无法|不能|未能|尚未|未执行|未找到|没有找到|没有打开|没有执行|找不到|不存在|"
+    r"(?:无法|不能|未能|尚未|未执行|未找到|没有找到|没找到|没有看到|没看到|未看到|没有发现|未发现|没发现|"
+    r"看不到|看不见|没有显示|未显示|暂无|卡住|仍未|没有变化|无变化|没有打开|没有执行|找不到|不存在|"
     r"暂不支持|不支持|手动操作|需要手动|请先|请自行|"
-    r"\b(?:couldn'?t|could\s+not|cannot|can'?t|unable\s+to|haven'?t|have\s+not|not\s+found|manual(?:ly)?)\b)",
+    r"\b(?:couldn'?t|could\s+not|cannot|can'?t|unable\s+to|haven'?t|have\s+not|not\s+found|not\s+visible|"
+    r"did\s+not\s+find|didn'?t\s+find|stuck|manual(?:ly)?)\b)",
     re.I,
 )
 _HOLLOW_ACTION_ZH_VERB = (

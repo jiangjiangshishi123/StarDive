@@ -27,6 +27,7 @@ from freefall.providers.base import Message
 from freefall.providers.raixis import RaixisProvider, normalize_raixis_reasoning_effort
 from freefall.stardive.slow_brain import (
     resolve_visual_advisor_provider,
+    resolve_visual_advisor_providers,
     select_reasoning_effort,
 )
 
@@ -296,10 +297,13 @@ def test_resolve_visual_advisor_provider_env_switch_and_fallback(monkeypatch):
 
     base_session = SimpleNamespace(cfg=Config(provider=RAIXIS_SEED, advisor_provider=""))
 
-    # 1. No advisor configured -> transparently falls back to slow-brain (`raixis:doubao-seed-2-2-turbo`).
-    fallback = resolve_visual_advisor_provider(base_session)
-    assert isinstance(fallback, RaixisProvider)
-    assert fallback.name == RAIXIS_SEED
+    # 1. No explicit advisor configured -> defaults to Qwen4 primary with Doubao slow-brain fallback.
+    default_chain = resolve_visual_advisor_providers(base_session)
+    assert [p.name for p in default_chain] == [RAIXIS_QWEN4_35B_A3B, RAIXIS_SEED]
+    assert all(isinstance(p, RaixisProvider) for p in default_chain)
+    primary = resolve_visual_advisor_provider(base_session)
+    assert isinstance(primary, RaixisProvider)
+    assert primary.name == RAIXIS_QWEN4_35B_A3B
 
     # 2. STARDIVE_ADVISOR_MODEL selects RaixisProvider("qwen4-35b-a3b", cfg).
     monkeypatch.setenv("STARDIVE_ADVISOR_MODEL", RAIXIS_QWEN4_35B_A3B)
@@ -315,12 +319,14 @@ def test_resolve_visual_advisor_provider_env_switch_and_fallback(monkeypatch):
     assert isinstance(advisor_cfg, RaixisProvider)
     assert advisor_cfg.name == RAIXIS_QWEN4_35B_A3B
 
-    # 4. Official build rejects non-Raixis advisor_provider and safely falls back to Raixis slow-brain.
+    # 4. Official build rejects non-Raixis advisor_provider and keeps [RAIXIS_QWEN4_35B_A3B, RAIXIS_SEED].
     monkeypatch.setattr(raixis_auth, "is_official_build", lambda: True)
     monkeypatch.setenv("STARDIVE_ADVISOR_MODEL", "openai:gpt-5")
-    official_fallback = resolve_visual_advisor_provider(base_session)
-    assert isinstance(official_fallback, RaixisProvider)
-    assert official_fallback.name == RAIXIS_SEED
+    official_chain = resolve_visual_advisor_providers(base_session)
+    assert [p.name for p in official_chain] == [RAIXIS_QWEN4_35B_A3B, RAIXIS_SEED]
+    official_primary = resolve_visual_advisor_provider(base_session)
+    assert isinstance(official_primary, RaixisProvider)
+    assert official_primary.name == RAIXIS_QWEN4_35B_A3B
     monkeypatch.delenv("STARDIVE_ADVISOR_MODEL", raising=False)
 
     # 5. Logged out (key_missing=True) -> safely returns None instead of throwing.

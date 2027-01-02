@@ -115,6 +115,7 @@ def _sanitize_snapshot_for_roi(snapshot: str) -> str:
                 "Prior actions and receipts",
                 "Current task (reference only)",
                 "Failed actions & avoid zones",
+                "Avoid toggles",
                 "Compacted summary",
             )
         ):

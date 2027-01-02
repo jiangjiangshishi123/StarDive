@@ -33,6 +33,16 @@ AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
 _CLICK_CYCLE_NORM_RADIUS = 16
 _CLICK_CYCLE_NORM_RADIUS_SQ = _CLICK_CYCLE_NORM_RADIUS * _CLICK_CYCLE_NORM_RADIUS
 _CLICK_TRAIL_LIMIT = 16
+_TOGGLE_CLUSTER_NORM_RADIUS = 45
+_TOGGLE_CLUSTER_NORM_RADIUS_SQ = _TOGGLE_CLUSTER_NORM_RADIUS * _TOGGLE_CLUSTER_NORM_RADIUS
+_RECENT_CLICK_WINDOW = 10
+_TOGGLE_DETECT_WINDOW = 8
+_TOGGLE_EXHAUSTED_LIMIT = 6
+_TOGGLE_LOOP_GUIDANCE = (
+    "检测到反复点击同一组切换按钮且页面未向前推进："
+    "先核对当前画面是否已处于该目标状态（如视图/开关已切换完成）；"
+    "若已达成，严禁再重复点击该按钮，立即推进下一个子目标！"
+)
 _ACTION_SIG_TRAIL_LIMIT = 32
 _SAME_SCREEN_RATIO_LIMIT = 0.08
 _CYCLE_MEAN_LUMA_LIMIT = 2.0
@@ -185,6 +195,20 @@ class StateFingerprint:
 
 
 @dataclass(frozen=True)
+class _RecentClickEntry:
+    """Compact click history record for 2-step alternating toggle-button loop detection."""
+
+    step_id: int
+    x_norm: int
+    y_norm: int
+    no_visual_change: bool
+    no_progress: bool
+    weak_visual_only: bool
+    page_key: tuple[str, str]
+    artifact_rev: int
+
+
+@dataclass(frozen=True)
 class StepOutcomeVerdict:
     """Result of evaluating one step's real forward progress vs stall budget."""
 
@@ -197,6 +221,7 @@ class StepOutcomeVerdict:
     halt_reason: str = ""
     is_cycle: bool = False
     is_observe_only: bool = False
+    toggle_loop_detected: bool = False
 
 
 def _norm_to_px(x_norm: int, y_norm: int, width: int, height: int) -> tuple[int, int]:
@@ -541,6 +566,8 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "[Watchdog] 检测到正在反复点击同一组按键/区域且未推进目标。"
             "请对照高清画面重新核对目标坐标，或改用键盘直接输入/换一条路径，禁止继续重复相同点击序列。"
         )
+    if reason == "toggle_loop":
+        return f"[Watchdog] {_TOGGLE_LOOP_GUIDANCE}"
     if reason == "page_revisit":
         return (
             "[Watchdog] 检测到当前页面在无新产出的情况下已重复访问多次。"
@@ -667,6 +694,9 @@ class TaskProgress:
     _last_click_point: tuple[int, int] | None = None
     _small_click_trail: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=_CLICK_TRAIL_LIMIT))
     _small_click_sizes: deque[tuple[int, int] | None] = field(default_factory=lambda: deque(maxlen=_CLICK_TRAIL_LIMIT))
+    _recent_clicks: deque[_RecentClickEntry] = field(default_factory=lambda: deque(maxlen=_RECENT_CLICK_WINDOW))
+    _exhausted_toggle_clusters: list[tuple[int, int, int]] = field(default_factory=list)
+    toggle_loop_detected: bool = False
     _click_cycle_recovery_trimmed: bool = False
     _page_visits: dict[str, list[int]] = field(default_factory=dict)
     _recent_note_tokens: deque[frozenset[str]] = field(default_factory=lambda: deque(maxlen=_NOTE_HISTORY_LIMIT))
@@ -864,6 +894,151 @@ class TaskProgress:
         self._small_click_trail.clear()
         self._small_click_sizes.clear()
         self._click_cycle_recovery_trimmed = False
+
+    def _record_recent_clicks(
+        self,
+        click_points: Sequence[tuple[int, int]],
+        *,
+        no_visual_change: bool,
+        no_progress: bool,
+        weak_visual_only: bool,
+        page_key: tuple[str, str],
+    ) -> None:
+        for pt in click_points:
+            self._recent_clicks.append(
+                _RecentClickEntry(
+                    step_id=self._ring_step_seq,
+                    x_norm=int(pt[0]),
+                    y_norm=int(pt[1]),
+                    no_visual_change=bool(no_visual_change),
+                    no_progress=bool(no_progress),
+                    weak_visual_only=bool(weak_visual_only),
+                    page_key=page_key,
+                    artifact_rev=self.artifact_rev,
+                )
+            )
+
+    def _detect_toggle_loop(
+        self,
+        *,
+        allow_single_cluster: bool = True,
+    ) -> tuple[bool, list[tuple[int, int, int]]]:
+        """Detect 2-point alternating (or drifting 1-point) toggle-button click loops within 45 norm units.
+
+        Catches cycles like `Layers (popup opens) -> Satellite (dispatched_no_visual_change) ->
+        Layers -> Satellite` where one leg causes a coarse visual change that wipes `stall_score`
+        and `click_zones`, while the paired leg returns `dispatched_no_visual_change` or fails to
+        make net forward progress.
+        """
+        if len(self._recent_clicks) < 4:
+            return False, []
+        cur = self._recent_clicks[-1]
+        window_rev: list[_RecentClickEntry] = []
+        for entry in reversed(self._recent_clicks):
+            if len(window_rev) >= _TOGGLE_DETECT_WINDOW:
+                break
+            if entry.artifact_rev != self.artifact_rev:
+                break
+            if cur.page_key[0] and entry.page_key[0] and entry.page_key != cur.page_key:
+                break
+            window_rev.append(entry)
+        if len(window_rev) < 4:
+            return False, []
+        window = list(reversed(window_rev))
+
+        # Assign each click in `window` to a cluster anchor within 45 norm units.
+        anchors: list[tuple[int, int]] = []
+        cluster_ids: list[int] = []
+        for entry in window:
+            best_cid = -1
+            best_dist_sq = _TOGGLE_CLUSTER_NORM_RADIUS_SQ + 1
+            for cid, (ax, ay) in enumerate(anchors):
+                dx = entry.x_norm - ax
+                dy = entry.y_norm - ay
+                dist_sq = dx * dx + dy * dy
+                if dist_sq <= _TOGGLE_CLUSTER_NORM_RADIUS_SQ and dist_sq < best_dist_sq:
+                    best_cid = cid
+                    best_dist_sq = dist_sq
+            if best_cid < 0:
+                best_cid = len(anchors)
+                anchors.append((entry.x_norm, entry.y_norm))
+            cluster_ids.append(best_cid)
+
+        # Walk backwards from the newest click to extract the longest trailing run using <= 2 clusters.
+        last_cid = cluster_ids[-1]
+        active_cids: list[int] = [last_cid]
+        run_start = len(window) - 1
+        for idx in range(len(window) - 2, -1, -1):
+            cid = cluster_ids[idx]
+            if cid in active_cids:
+                run_start = idx
+            elif len(active_cids) < 2:
+                active_cids.append(cid)
+                run_start = idx
+            else:
+                break
+
+        run_entries = window[run_start:]
+        run_cids = cluster_ids[run_start:]
+        if len(run_entries) < 4:
+            return False, []
+
+        # Build cluster summaries in chronological first-seen order within `run`.
+        ordered_cids = list(dict.fromkeys(run_cids))
+        counts: dict[int, int] = {cid: 0 for cid in ordered_cids}
+        sum_xy: dict[int, list[int]] = {cid: [0, 0] for cid in ordered_cids}
+        nvc_hits = 0
+        no_net_hits = 0
+        for entry, cid in zip(run_entries, run_cids):
+            counts[cid] += 1
+            sum_xy[cid][0] += entry.x_norm
+            sum_xy[cid][1] += entry.y_norm
+            if entry.no_visual_change:
+                nvc_hits += 1
+            if entry.no_visual_change or entry.no_progress or entry.weak_visual_only:
+                no_net_hits += 1
+
+        if len(ordered_cids) == 2:
+            c0, c1 = ordered_cids
+            transitions = sum(1 for a, b in zip(run_cids, run_cids[1:]) if a != b)
+            # 2 full cycles (4+ clicks), both endpoints clicked >=2 times, >=3 alternations,
+            # and at least one leg returned dispatched_no_visual_change / failed net progress.
+            if counts[c0] >= 2 and counts[c1] >= 2 and transitions >= 3 and no_net_hits >= 1:
+                clusters = [
+                    (round(sum_xy[cid][0] / counts[cid]), round(sum_xy[cid][1] / counts[cid]), counts[cid])
+                    for cid in ordered_cids
+                ]
+                return True, clusters
+        elif len(ordered_cids) == 1 and allow_single_cluster:
+            c0 = ordered_cids[0]
+            # Single repeating toggle zone (within 45 norm) with >=4 hits and >=2 no_visual_change legs
+            # (catches drifting clicks >16px apart or coarse popup toggle + no_visual_change alternation).
+            if counts[c0] >= 4 and nvc_hits >= 2:
+                cx = round(sum_xy[c0][0] / counts[c0])
+                cy = round(sum_xy[c0][1] / counts[c0])
+                return True, [(cx, cy, counts[c0])]
+
+        return False, []
+
+    def _record_exhausted_toggles(self, clusters: Sequence[tuple[int, int, int]]) -> None:
+        for cx, cy, hits in clusters:
+            merged = False
+            for idx, (ex, ey, prev_hits) in enumerate(self._exhausted_toggle_clusters):
+                if (cx - ex) ** 2 + (cy - ey) ** 2 <= _TOGGLE_CLUSTER_NORM_RADIUS_SQ:
+                    self._exhausted_toggle_clusters[idx] = (cx, cy, max(prev_hits, hits))
+                    merged = True
+                    break
+            if not merged:
+                self._exhausted_toggle_clusters.append((cx, cy, hits))
+        if len(self._exhausted_toggle_clusters) > _TOGGLE_EXHAUSTED_LIMIT:
+            del self._exhausted_toggle_clusters[:-_TOGGLE_EXHAUSTED_LIMIT]
+
+    def avoid_toggles_summary(self) -> str:
+        """Compact summary of exhausted toggle-button zones preserved across context pruning."""
+        if not self._exhausted_toggle_clusters:
+            return ""
+        coords = "、".join(f"({x}, {y})" for x, y, _ in self._exhausted_toggle_clusters[:_TOGGLE_EXHAUSTED_LIMIT])
+        return f"已反复点击无效的切换区域（严禁再点，先核对目标状态并推进下一步）：{coords}"
 
     def _trim_small_click_trail(self, keep_last: int) -> None:
         if keep_last <= 0:
@@ -1086,6 +1261,8 @@ class TaskProgress:
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
+                self._recent_clicks.clear()
+                self.toggle_loop_detected = False
                 self.consecutive_localized_clicks = 0
                 self._localized_thrash_warned = False
                 self.stall_score = 0.0
@@ -1100,6 +1277,8 @@ class TaskProgress:
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
+                self._recent_clicks.clear()
+                self.toggle_loop_detected = False
                 self.consecutive_localized_clicks = 0
                 self._localized_thrash_warned = False
                 self.stall_score = 0.0
@@ -1147,6 +1326,10 @@ class TaskProgress:
                 self.consecutive_stalled_waits = 0
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
+                self._recent_clicks.clear()
+                if pkey[0] and self._last_page_key[0] and pkey[0] != self._last_page_key[0]:
+                    self._exhausted_toggle_clusters.clear()
+                self.toggle_loop_detected = False
                 self.consecutive_localized_clicks = 0
                 self._localized_thrash_warned = False
             else:
@@ -1294,9 +1477,12 @@ class TaskProgress:
         stall_delta = 0.0
         is_cycle = False
         small_local_change = False
+        toggle_loop_hit = False
+        self.toggle_loop_detected = False
 
         if verified_write:
             self._clear_small_click_trail()
+            self._recent_clicks.clear()
             self.consecutive_localized_clicks = 0
             self._localized_thrash_warned = False
             self.stall_score = 0.0
@@ -1460,6 +1646,15 @@ class TaskProgress:
             elif is_pure_click_step and small_local_change:
                 self.consecutive_localized_clicks += 1
 
+            same_zone_recovery = bool(
+                not no_progress
+                and small_local_change
+                and not weak_visual_only
+                and click_points
+                and self._watchdog_fired
+                and self._watchdog_reason == "same_zone_click"
+                and not self._click_cycle_recovery_trimmed
+            )
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
                 or page_changed
@@ -1468,27 +1663,41 @@ class TaskProgress:
                 or not any(v in _CLICK_VERBS for v in norm_verbs)
             ):
                 self._clear_small_click_trail()
-            elif (
-                not no_progress
-                and small_local_change
-                and not weak_visual_only
-                and click_points
-                and self._watchdog_fired
-                and self._watchdog_reason == "same_zone_click"
-                and not self._click_cycle_recovery_trimmed
-            ):
+            elif same_zone_recovery:
                 # One-shot recovery when the model obeys `same_zone_click` Watchdog
                 # (e.g., zooms via `inspect` and refines aim within 16px, achieving real change):
                 # drop stale pre-Watchdog empty misses and reset the stalled-same-action counter
                 # once so the successful recovery click is not immediately halted as `click_cycle`
                 # or `repeat_action_loop`. Repeating dead-zone cycles still halts on the 2nd pass.
                 self._clear_small_click_trail()
+                self._recent_clicks.clear()
                 self._click_cycle_recovery_trimmed = True
                 if action_sig:
                     self.consecutive_same_action = 1
                     self.consecutive_stalled_same_action = 1 if stalled_or_local else 0
             elif no_progress and click_points:
                 self._append_small_clicks(click_points, click_frame_size)
+
+            # Update cross-step recent click history for alternating toggle-button loop detection.
+            # Deliberately retained across coarse popup flips so A(popup) <-> B(no_visual_change) is caught.
+            toggle_clusters: list[tuple[int, int, int]] = []
+            if page_changed or novel_note_written or vfs_write_committed:
+                self._recent_clicks.clear()
+                if pkey[0] and self._last_page_key[0] and pkey[0] != self._last_page_key[0]:
+                    self._exhausted_toggle_clusters.clear()
+            elif any(v in _CLICK_VERBS for v in effective_verbs) and click_points:
+                self._record_recent_clicks(
+                    click_points,
+                    no_visual_change=no_visual_change,
+                    no_progress=no_progress,
+                    weak_visual_only=weak_visual_only,
+                    page_key=pkey,
+                )
+                allow_single = not (no_progress and zone is not None and zone.hits >= 2) and not same_zone_recovery
+                toggle_loop_hit, toggle_clusters = self._detect_toggle_loop(allow_single_cluster=allow_single)
+            elif not any(v in _CLICK_VERBS for v in effective_verbs) and not no_progress and not background_animation:
+                self._recent_clicks.clear()
+
             if effective_verbs == ("scroll",) and no_progress:
                 # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
                 # fail fast instead of burning full scroll budget.
@@ -1500,6 +1709,13 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "scroll_no_progress"
+            elif toggle_loop_hit:
+                self.toggle_loop_detected = True
+                self._record_exhausted_toggles(toggle_clusters)
+                stall_delta = 2.0
+                self.stall_score += stall_delta
+                self.stall_reason = "toggle_loop"
+                is_cycle = True
             elif no_progress and zone is not None and zone.hits >= 2:
                 # observe_click already requested a full-screen inspection for this button.
                 # Refund only hit #1's +1.0 on hit #2 (preserving any unrelated prior stall debt)
@@ -1689,6 +1905,7 @@ class TaskProgress:
             is_cycle=is_cycle,
             is_observe_only=False,
             recovery_click_keep=recovery_click_keep,
+            toggle_loop_detected=toggle_loop_hit,
         )
 
     def _finalize_verdict(
@@ -1699,6 +1916,7 @@ class TaskProgress:
         is_cycle: bool,
         is_observe_only: bool,
         recovery_click_keep: int = 0,
+        toggle_loop_detected: bool = False,
     ) -> StepOutcomeVerdict:
         should_halt = False
         halt_reason = ""
@@ -1754,6 +1972,7 @@ class TaskProgress:
             halt_reason=halt_reason,
             is_cycle=is_cycle,
             is_observe_only=is_observe_only,
+            toggle_loop_detected=toggle_loop_detected,
         )
 
     def _find_zone(self, point: tuple[int, int], frame_size: tuple[int, int] | None) -> ClickZoneState | None:
@@ -1949,6 +2168,7 @@ class TaskProgress:
             cause_map = {
                 "oscillation": "界面在历史状态间来回循环且无新产出",
                 "click_cycle": "反复点击同一组按键/区域循环未推进目标",
+                "toggle_loop": "反复点击同一组切换按钮循环且页面未向前推进",
                 "page_revisit": "重复访问同一页面且无新产出",
                 "scroll_no_displacement": "连续滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）",
                 "scroll_no_progress": f"连续同向滚动 {self.scrolls} 次未产生新进展",
@@ -2040,6 +2260,7 @@ class TaskProgress:
                 )
                 hints.append(
                     f"提示：同一位置已连续点击 {zone.hits} 次未生效{reason}，若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，"
+                    "搜索框/输入框多次点击未聚焦时可优先使用通用搜索快捷键（key cmd+k / key cmd+f，Windows 用 key ctrl+k / key ctrl+f），"
                     "否则改用更小范围 inspect X Y W H 精确定位或换路径。"
                 )
         if self._pending_watchdog_hint:

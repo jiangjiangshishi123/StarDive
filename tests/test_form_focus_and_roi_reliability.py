@@ -2879,8 +2879,8 @@ def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscre
     1. Rule 10 (macOS + Windows) and `open_not_found` guide `open 浏览器` for uninstalled games/online tools.
     2. `match_fast_lane("打开浏览器")` maps cleanly to `open 浏览器`, and fast-lane `open` returning
        `open_not_found` hands back to cloud model (`return False`) instead of dead-ending.
-    3. Consecutive `roi_coord_frame_mismatch` stays in ROI on hit 1 (without echoing wrong fullscreen digits)
-       and exits cleanly to full-screen high-res on hit 2 (preventing silent double-remapped misclicks).
+    3. 1-shot `roi_coord_frame_mismatch` immediately promotes to full-screen high-res on hit 1
+       (without echoing wrong fullscreen digits or wasting a 2nd ROI crop step).
     """
     from freefall.stardive.fast_lane import match_fast_lane
 
@@ -2989,9 +2989,8 @@ def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscre
         adapter = _ScriptedRealtimeAdapter(
             [
                 "click 150 150\n",  # step 0 -> pre_click_roi
-                "click 150 150\n",  # step 1 -> 1st roi_coord_frame_mismatch (stays in ROI)
-                "click 150 150\n",  # step 2 -> 2nd roi_coord_frame_mismatch (MUST exit to full-screen high-res!)
-                "click 150 150\n",  # step 3 -> full-screen click at exact 150,150 (~154, 96 px on 1024x640)!
+                "click 150 150\n",  # step 1 -> 1st roi_coord_frame_mismatch (immediately promotes to full-screen high-res!)
+                "click 150 150\n",  # step 2 -> full-screen click at exact 150,150 (~206, 134 px on 1376x896)!
                 "done 已点击\n",
             ]
         )
@@ -3028,14 +3027,13 @@ def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscre
         return frame_reqs, dispatched, adapter.texts
 
     frame_reqs, dispatched, texts = asyncio.run(run())
-    # Step 1 stayed in ROI; step 2 exited ROI to full-screen high-res (`region is None`)!
+    # Step 0 requested ROI; 1st roi_coord_frame_mismatch on step 1 immediately promoted to full-screen high-res (`region is None`)!
     assert frame_reqs[0].get("region") is not None
-    assert frame_reqs[1].get("region") is not None
-    assert frame_reqs[2].get("region") is None
-    # Hit 1 prompt must NOT repeat raw wrong '(150, 150)' digits!
+    assert frame_reqs[1].get("region") is None
+    # Promotion prompt must NOT repeat raw wrong '(150, 150)' digits!
     assert "(150, 150)" not in texts[2]
     assert "与之前的整屏坐标一致" in texts[2]
-    assert "已切回全屏高清视图" in texts[3]
+    assert "已切回全屏高清视图" in texts[2]
     # Exact full-screen click on 1376x896 (full-screen inspect frame): 150/1000 * 1376 = 206, 150/1000 * 896 = 134
     clicks = [c for c in dispatched if c.startswith("click ")]
     assert len(clicks) == 1

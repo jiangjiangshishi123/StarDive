@@ -2387,12 +2387,12 @@ fn gate3_web_canvas_animated_surface_allows_reobserved_click_and_enforces_all_ha
     let proc2 = run_cmd(&mut c, "wc_proc_2", "click 400 300", 2, false);
     assert!(!proc2.ok && proc2.error.as_deref() == Some("stale_target"));
 
-    // Distance > 24px vetoes.
+    // Distance > 48px vetoes (while <= 48px ROI jitter passes).
     *owner.borrow_mut() = Some(browser);
     *frontmost.borrow_mut() = Some(browser);
     *stamp.borrow_mut() = Some(base_stamp.clone());
     let _ = run_cmd(&mut c, "wc_dist_1", "click 400 300", 1, false);
-    let dist2 = run_cmd(&mut c, "wc_dist_2", "click 430 300", 2, false);
+    let dist2 = run_cmd(&mut c, "wc_dist_2", "click 460 300", 2, false);
     assert!(!dist2.ok && dist2.error.as_deref() == Some("stale_target"));
 
     // surface_epoch change vetoes.
@@ -2400,4 +2400,99 @@ fn gate3_web_canvas_animated_surface_allows_reobserved_click_and_enforces_all_ha
     c.bump_surface_epoch_for_test();
     let ep2 = run_cmd(&mut c, "wc_ep_2", "click 400 300", 2, false);
     assert!(!ep2.ok && ep2.error.as_deref() == Some("stale_target"));
+
+    // 5) Live-stream symmetry with macOS: `wait` + ROI inspect + 10s elapsed (<= 15s TTL)
+    //    + 36px jitter + `Unknown`/unlabeled `Button` overlay role shift + live `card_context` churn
+    //    passes 1-shot Gate-3 re-observation, while >15s TTL, generic "确定", tipping card_context,
+    //    and dialog/HWND swaps stay strictly vetoed!
+    assert_eq!(ANIMATED_GATE3_TTL, Duration::from_secs(15));
+    assert_eq!(ANIMATED_GATE3_MAX_DISTANCE_PX, 48.0);
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Unknown".into(),
+        card_context: "01:40".into(),
+        ..Default::default()
+    });
+    let ls1 = run_cmd(&mut c, "wc_ls_1", "click 400 300", 1, false);
+    assert!(!ls1.ok && ls1.error.as_deref() == Some("stale_target"));
+    let wait_res = run_cmd(&mut c, "wc_ls_wait", "wait 0", 1, false);
+    assert!(wait_res.ok);
+    // Simulate 10s elapsed across wait + scheduled_inspect + slow advisor (> old 6s, <= 15s TTL).
+    if let Some(memo) = c.gate3_animated_memo.as_mut() {
+        memo.recorded_at -= Duration::from_secs(10);
+    }
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        card_context: "01:50 在线 1.2万".into(),
+        ..Default::default()
+    });
+    let ls2 = run_cmd(&mut c, "wc_ls_2", "click 436 300", 2, false);
+    assert!(
+        ls2.ok,
+        "expected re-observed live-stream click after wait+10s+36px+unlabeled Button to pass, got {ls2:?}"
+    );
+    // 1-shot consumed -> 3rd click vetoes again.
+    let ls3 = run_cmd(&mut c, "wc_ls_3", "click 436 300", 3, false);
+    assert!(!ls3.ok && ls3.error.as_deref() == Some("stale_target"));
+
+    // Named control with live `card_context` churn passes 1-shot!
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "暂停".into(),
+        card_context: "02:01".into(),
+        ..Default::default()
+    });
+    let n1 = run_cmd(&mut c, "wc_named_cc_1", "click 400 300", 1, false);
+    assert!(!n1.ok && n1.error.as_deref() == Some("stale_target"));
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "暂停".into(),
+        card_context: "02:09".into(),
+        ..Default::default()
+    });
+    let n2 = run_cmd(&mut c, "wc_named_cc_2", "click 418 300", 2, false);
+    assert!(n2.ok, "named control must survive live card_context churn: {n2:?}");
+
+    // Past 15s TTL strictly expires and vetoes!
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Unknown".into(),
+        ..Default::default()
+    });
+    let _ = run_cmd(&mut c, "wc_ttl_1", "click 400 300", 1, false);
+    if let Some(memo) = c.gate3_animated_memo.as_mut() {
+        memo.recorded_at -= Duration::from_secs(16);
+    }
+    let ttl2 = run_cmd(&mut c, "wc_ttl_2", "click 400 300", 2, false);
+    assert!(!ttl2.ok && ttl2.error.as_deref() == Some("stale_target"));
+
+    // Generic confirmation caption ("确定") & tipping card_context ("100钻") strictly stay fail-closed!
+    for (tag, bad_snap) in [
+        (
+            "generic_ok",
+            AxTargetSnapshot {
+                role: "Button".into(),
+                title: "确定".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "tipping_card",
+            AxTargetSnapshot {
+                role: "Button".into(),
+                card_context: "嘉年华 100钻".into(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+            role: "Unknown".into(),
+            ..Default::default()
+        });
+        let _ = run_cmd(&mut c, &format!("wc_{tag}_1"), "click 400 300", 1, false);
+        *outcome.borrow_mut() = AxReadOutcome::Resolved(bad_snap);
+        let u2 = run_cmd(&mut c, &format!("wc_{tag}_2"), "click 400 300", 2, false);
+        assert!(
+            !u2.ok && u2.error.as_deref() == Some("stale_target"),
+            "expected strict veto for {tag}, got {u2:?}"
+        );
+    }
 }

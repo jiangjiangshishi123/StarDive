@@ -246,7 +246,7 @@
       "id": "CAP-SAFE-05",
       "area": "safety",
       "rule": "R-G3-11",
-      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity while keeping high-risk, closed-curve drag, and first-hit delta > 48 checks strictly vetoing stale_target; macOS post-mouseMove stale_target vetoes before any press/release (posted > 0 && press == 0) preserve R-RCPT-04 (via='hid-events'/'pid-events', posted='1') plus objective observed.pre_press_veto='1' (parsed by Brain WireSink without overwriting delivery facts); both macOS (gate3AnimatedMemo) and Windows (gate3_animated_memo, pre-MouseMove zero-delivery) symmetrically implement one-shot continuous-animation re-observation for named controls and harmless web Canvas/WebGL game surfaces (webCanvasSurface/WebCanvasSurface) under all 5 hard guards (mandatory first-hit stale_target veto, left click/double only, non-sensitive/non-risky/dialog-free, same process + verified top-level window identity + same surfaceEpoch, <=24 pt/px + strictly newer frame_seq + TTL<=6 s one-shot consumption).",
+      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity while keeping high-risk, closed-curve drag, and first-hit delta > 48 checks strictly vetoing stale_target; macOS post-mouseMove stale_target vetoes before any press/release (posted > 0 && press == 0) preserve R-RCPT-04 (via='hid-events'/'pid-events', posted='1') plus objective observed.pre_press_veto='1' (parsed by Brain WireSink without overwriting delivery facts); both macOS (gate3AnimatedMemo) and Windows (gate3_animated_memo, pre-MouseMove zero-delivery) symmetrically implement one-shot continuous-animation re-observation for named controls and harmless web Canvas/WebGL/video/icon overlay surfaces (webCanvasSurface/WebCanvasSurface) under all 5 hard guards (mandatory first-hit stale_target veto, left click/double only, non-sensitive/non-risky/dialog-free with risk keywords scanned on every click, same process + verified top-level window identity + same surfaceEpoch + semantic AX/UIA snapshot matching ignoring recycled identity and live volatile cardContext, <=48 pt/px + strictly newer frame_seq + TTL<=15 s one-shot consumption).",
       "brain": {
         "code": ["src/freefall/server/dispatch.py"],
         "tests": ["tests/test_live.py"]
@@ -268,7 +268,17 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture; macOS further compresses hot-path synchronous AX IPCs (async enableManualAccessibility via manualEnableQueue, single-display cross-screen IPC bypass, batched AXUIElementCopyMultipleAttributeValues role+subrole read), enforces 4-guard blank editable loaded AXWebArea exemption (childCount==0 && AXLoaded && editable && !secureInput with background multi-window scan preserved), fresh process-trust disambiguation of per-element kAXErrorAPIDisabled as fail-closed focusedUnknown, non-fatal Canvas/WebGL/iframe AXWebArea sub-read fallback to whole-page checkPage when !secureInput (tolerating transient destroyed DOM children kAXErrorInvalidUIElement while keeping root/timeout/apiDisabled fail-closed; clean pageTTL=5.0s / pageRefresh=1.5s invalidated immediately on secureInput or focus change), sanitized HoldDetail detail= hold sub-reason logs, and accurate non-noAccess hold notices cleared symmetrically on heldFrames(nil). Windows UIA resolves focused controls natively without depending on AXWebArea text-marker trees, preserving an equivalent R-HOLD fail-closed security baseline on both OSes.",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 200 ms focus wait / 120 ms AX/UIA messaging timeout, 1500-node/300 ms background scan with per-PID 2 s scan backoff, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture; macOS further compresses hot-path synchronous AX IPCs (async enableManualAccessibility via manualEnableQueue, single-display cross-screen IPC bypass, batched AXUIElementCopyMultipleAttributeValues role+subrole read), enforces 4-guard blank editable loaded AXWebArea exemption (childCount==0 && AXLoaded && editable && !secureInput with background multi-window scan preserved), fresh process-trust disambiguation of per-element kAXErrorAPIDisabled as fail-closed focusedUnknown, non-fatal Canvas/WebGL/iframe AXWebArea sub-read fallback to serialized whole-page checkPage when !secureInput (tolerating transient destroyed DOM children kAXErrorInvalidUIElement and keeping verified activeWebPage/pageChecks intact on transient prober_timeout while keeping isSecureInput/root/apiDisabled fail-closed; clean pageTTL=12.0s / pageRefresh=4.0s invalidated immediately on secureInput or focus change), bounded post-hold recovery delayed retry (<=0.35s in Capture.swift), sanitized HoldDetail detail= hold sub-reason logs, accurate non-noAccess hold notices cleared symmetrically on heldFrames(nil), and Brain qwen_native_vad.py post-hold fresh-frame wait (<=0.45s) + non-silent frame_held voice feedback (2.5s cooldown reset on hold clear/recovery) with 100% fail-closed zero-frame/zero-command privacy. Windows UIA resolves focused controls natively at matching 200 ms / 120 ms bounds without depending on AXWebArea text-marker trees, preserving an equivalent R-HOLD fail-closed security baseline on both OSes.",
+      "brain": {
+        "code": [
+          "src/freefall/live/qwen_native_vad.py",
+          "src/freefall/server/session.py"
+        ],
+        "tests": [
+          "tests/test_qwen_native_vad.py",
+          "tests/test_client_contract.py"
+        ]
+      },
       "macos": {
         "status": "implemented",
         "code": [
@@ -779,12 +789,15 @@
       "id": "CAP-AX-INSPECT-01",
       "area": "protocol",
       "rule": "R-AX-INSPECT-01",
-      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, and Raixis gateway raixis:qwen4-35b-a3b / advisor_provider routing (CWD_CONFIG_UNTRUSTED, official build validation, and dual-client Raixis disclosure parity).",
+      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
       "brain": {
         "code": [
           "src/freefall/stardive/ax_inspect.py",
           "src/freefall/live/qwen_direct.py",
           "src/freefall/stardive/slow_brain.py",
+          "src/freefall/stardive/web_search.py",
+          "src/freefall/stardive/progress.py",
+          "src/freefall/stardive/engines/codex.py",
           "src/freefall/stardive/context.py",
           "src/freefall/config.py",
           "src/freefall/raixis_auth.py"
@@ -792,6 +805,10 @@
         "tests": [
           "tests/test_local_ax_inspect_summary.py",
           "tests/test_raixis_qwen4_gateway.py",
+          "tests/test_stardive_web_search.py",
+          "tests/test_stardive_slow_brain.py",
+          "tests/test_stardive_progress.py",
+          "tests/test_stardive_codex_engine.py",
           "tests/test_smart_memory_and_slowbrain.py",
           "tests/test_realtime_inspect_roi.py",
           "tests/test_client_contract.py"

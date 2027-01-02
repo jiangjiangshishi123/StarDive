@@ -152,8 +152,17 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// A verified-clean page check counts for `pageTTL` seconds and is redone after
     /// `pageRefresh`, so a clean page keeps flowing while it is checked again.
     /// Any `secureInput` activation or focus leaving the page invalidates immediately.
-    let pageTTL = 5.0
-    let pageRefresh = 1.5
+    let pageTTL = 12.0
+    let pageRefresh = 4.0
+    /// Reduced background scan cadence on the front browser PID while its active
+    /// `.webArea` page check is already covering the page.
+    static let webAreaScanTTL = 2.0
+    /// Backoff window to defer redundant background `scan(pid)` after a transient
+    /// prober timeout so background scans do not pile onto a busy AX server.
+    static let proberScanBackoff = 2.0
+    /// Minimum pause before retrying a background page refresh after a transient
+    /// `.failed` refresh while an unexpired `.clean` entry keeps frames flowing.
+    static let pageFailedRefreshRetry = 1.5
 
     private let lock = NSLock()
     /// The last scans keyed by process id so visible background windows keep
@@ -163,6 +172,10 @@ public final class SecureFieldMask: @unchecked Sendable {
     private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
+    private var pageCheckingOwnerByPage: [Int: pid_t] = [:]
+    private var pageRefreshFailedAt: [Int: Double] = [:]
+    private var proberBackoffUntilByPID: [pid_t: Double] = [:]
+    private var deferredInitialScanPIDs = Set<pid_t>()
     private var activeWebPage: Int?
     private var trust: (at: Double, ok: Bool)?
     private var _lastHoldDetail: HoldDetail = .none
@@ -175,12 +188,26 @@ public final class SecureFieldMask: @unchecked Sendable {
         lock.withLock { _lastHoldDetail = detail }
     }
 
+    static func isTransientProberDetail(_ detail: HoldDetail) -> Bool {
+        switch detail {
+        case .proberTimeout, .proberBusy, .proberCooldown, .proberAdmissionTimeout:
+            return true
+        default:
+            return false
+        }
+    }
+
     public func verdict(_ scope: Scope) -> Verdict {
         guard isTrusted() else {
             invalidateActiveWebPage()
             setHoldDetail(.apiDisabled)
             return .hold(.noAccess)
         }
+        let frontPID: pid_t? = {
+            switch scope {
+            case .screen(let front, _): return front
+            }
+        }()
         var out: [CGRect]
         var webPage: Int?
         let beforeProbeGen = Self.lastProbedHoldDetail.generation
@@ -208,8 +235,19 @@ public final class SecureFieldMask: @unchecked Sendable {
             setHoldDetail(.boundsMissing)
             return .hold(.noBounds)
         case .unknown:
-            invalidateActiveWebPage()
-            setHoldDetail(focusDetail == .none ? .unknown : focusDetail)
+            let effectiveDetail = focusDetail == .none ? .unknown : focusDetail
+            if Self.isTransientProberDetail(effectiveDetail) {
+                if isSecureInput() {
+                    invalidateActiveWebPage()
+                } else if let frontPID, frontPID > 0 {
+                    lock.withLock {
+                        proberBackoffUntilByPID[frontPID] = now() + Self.proberScanBackoff
+                    }
+                }
+            } else {
+                invalidateActiveWebPage()
+            }
+            setHoldDetail(effectiveDetail)
             return .hold(.focusedUnknown)
         case .hiddenPage:
             invalidateActiveWebPage()
@@ -247,7 +285,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
         // A page that would not say where its focus is: only once a check of
         // that page alone found no password field in it.
-        let pageHold = webPage.flatMap { self.pageHold($0) }
+        let pageHold = webPage.flatMap { self.pageHold($0, ownerPID: frontPID) }
         guard !targetPIDs.isEmpty else {
             if let hold = pageHold { return .hold(hold) }
             setHoldDetail(.none)
@@ -263,13 +301,23 @@ public final class SecureFieldMask: @unchecked Sendable {
         let t = now()
         lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
         unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
+        proberBackoffUntilByPID = proberBackoffUntilByPID.filter { $0.value > t }
+        deferredInitialScanPIDs = deferredInitialScanPIDs.filter { lastByPID[$0] == nil && targetSet.contains($0) }
+        let activePageCheckPIDs = Set(pageCheckingOwnerByPage.values)
         for pid in targetPIDs {
+            let pidPageChecking = activePageCheckPIDs.contains(pid)
+            let pidInProberBackoff = (proberBackoffUntilByPID[pid] ?? -.infinity) > t
             if let cached = lastByPID[pid] {
                 known += cached.rects
-                if !scanningPIDs.contains(pid), t - cached.at >= ttl {
+                let effectiveTTL = (webPage != nil && pid == frontPID) ? Self.webAreaScanTTL : ttl
+                if !scanningPIDs.contains(pid), !pidPageChecking, !pidInProberBackoff, t - cached.at >= effectiveTTL {
                     scanningPIDs.insert(pid)
                     duePIDs.append(pid)
                 }
+            } else if pidPageChecking {
+                // Avoid overlapping initial `scan(pid)` with an active `checkPage` on the same
+                // browser PID; it runs sequentially once `checkPage` completes `.clean`.
+                deferredInitialScanPIDs.insert(pid)
             } else {
                 if pid != ownPID {
                     if unseenFirstSeenByPID[pid] == nil { unseenFirstSeenByPID[pid] = t }
@@ -286,31 +334,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
         for pid in duePIDs {
             let trackInitial = initialGroup != nil && unseenSet.contains(pid)
-            if trackInitial { initialGroup?.enter() }
-            let refresh: @Sendable () -> Void = { [self] in
-                defer { if trackInitial { initialGroup?.leave() } }
-                let found = scan(pid)
-                lock.lock()
-                lastByPID[pid] = (now(), found.rects)
-                unseenFirstSeenByPID.removeValue(forKey: pid)
-                scanningPIDs.remove(pid)
-                let first = found.capped && cappedLogged.insert(pid).inserted
-                lock.unlock()
-                if first {
-                    onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
-                        + "password fields past it are not hidden")
-                }
-            }
-            // Public #1280: walking our own SwiftUI children from a worker can
-            // wait for main while holding the Accessibility lock the next focus
-            // check needs, so capture stalled on "may be a password field".
-            // Our own windows are scanned on main; other apps stay in the
-            // background. The focus check, the mask and every hold are unchanged.
-            if pid == ownPID {
-                DispatchQueue.main.async(execute: refresh)
-            } else {
-                background(refresh)
-            }
+            scheduleBackgroundScan(pid: pid, initialGroup: trackInitial ? initialGroup : nil)
         }
         if let initialGroup {
             _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
@@ -336,10 +360,45 @@ public final class SecureFieldMask: @unchecked Sendable {
         return .mask(out)
     }
 
+    private func scheduleBackgroundScan(pid: pid_t, initialGroup: DispatchGroup?) {
+        let ownPID = getpid()
+        if let initialGroup { initialGroup.enter() }
+        let refresh: @Sendable () -> Void = { [self] in
+            defer { initialGroup?.leave() }
+            let found = scan(pid)
+            lock.lock()
+            lastByPID[pid] = (now(), found.rects)
+            unseenFirstSeenByPID.removeValue(forKey: pid)
+            deferredInitialScanPIDs.remove(pid)
+            scanningPIDs.remove(pid)
+            let first = found.capped && cappedLogged.insert(pid).inserted
+            lock.unlock()
+            if first {
+                onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
+                    + "password fields past it are not hidden")
+            }
+        }
+        // Public #1280: walking our own SwiftUI children from a worker can
+        // wait for main while holding the Accessibility lock the next focus
+        // check needs, so capture stalled on "may be a password field".
+        // Our own windows are scanned on main; other apps stay in the
+        // background. The focus check, the mask and every hold are unchanged.
+        if pid == ownPID {
+            DispatchQueue.main.async(execute: refresh)
+        } else if initialGroup != nil && !customBackground {
+            // Avoid QoS priority inversion while the caller is synchronously waiting
+            // up to `initialScanWait` on frame #1 of a newly visible window.
+            DispatchQueue.global(qos: .userInitiated).async(execute: refresh)
+        } else {
+            background(refresh)
+        }
+    }
+
     private func invalidateActiveWebPage() {
         lock.lock()
         if let prev = activeWebPage {
             pageChecks.removeValue(forKey: prev)
+            pageRefreshFailedAt.removeValue(forKey: prev)
             activeWebPage = nil
         }
         lock.unlock()
@@ -349,6 +408,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         lock.lock()
         if let prev = activeWebPage, prev != page {
             pageChecks.removeValue(forKey: prev)
+            pageRefreshFailedAt.removeValue(forKey: prev)
         }
         activeWebPage = page
         lock.unlock()
@@ -357,6 +417,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     private func invalidateWebPage(_ page: Int) {
         lock.lock()
         pageChecks.removeValue(forKey: page)
+        pageRefreshFailedAt.removeValue(forKey: page)
         if activeWebPage == page { activeWebPage = nil }
         lock.unlock()
     }
@@ -366,32 +427,86 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// a page check is started when none is under `pageRefresh` old. Held on
     /// the first frames of a page, while a check fails or times out, and
     /// with its own reason when even the page check stops at its limit.
-    private func pageHold(_ page: Int) -> Hold? {
+    private func pageHold(_ page: Int, ownerPID: pid_t? = nil) -> Hold? {
         if isSecureInput() {
             invalidateWebPage(page)
             setHoldDetail(.secureInput)
             return .webFieldUnknown
         }
         lock.lock()
+        let tNow = now()
         let cached = pageChecks[page]
-        let age = cached.map { now() - $0.at } ?? .infinity
-        let refresh = cached?.result == .clean ? pageRefresh : 0.5
+        let age = cached.map { tNow - $0.at } ?? .infinity
+        let refresh: Double
+        if cached?.result == .clean {
+            if let failedAt = pageRefreshFailedAt[page], tNow - failedAt < Self.pageFailedRefreshRetry {
+                refresh = .infinity
+            } else {
+                refresh = pageRefresh
+            }
+        } else {
+            refresh = 0.5
+        }
         let due = !pageChecking.contains(page) && age >= refresh
-        if due { pageChecking.insert(page) }
+        if due {
+            pageChecking.insert(page)
+            if let ownerPID, ownerPID > 0 {
+                pageCheckingOwnerByPage[page] = ownerPID
+            }
+        }
         lock.unlock()
         if due {
             background { [self] in
                 let result = checkPage(page)
+                let secureNow = isSecureInput()
+                var deferredPIDToScan: pid_t?
                 lock.lock()
                 let t = now()
-                pageChecks = pageChecks.filter { t - $0.value.at < 10 }
-                // Only cache while this page is still focused; if focus left while the
-                // background check ran, never reinstate a stale `.clean` entry.
-                if activeWebPage == page || result != .clean {
-                    pageChecks[page] = (t, result)
-                }
+                let owner = pageCheckingOwnerByPage.removeValue(forKey: page)
                 pageChecking.remove(page)
+                let retention = max(10.0, pageTTL * 2.0)
+                pageChecks = pageChecks.filter { t - $0.value.at < retention }
+                pageRefreshFailedAt = pageRefreshFailedAt.filter { pageChecks[$0.key] != nil }
+                if secureNow {
+                    pageChecks.removeValue(forKey: page)
+                    pageRefreshFailedAt.removeValue(forKey: page)
+                    if activeWebPage == page { activeWebPage = nil }
+                } else if result == .found || result == .capped {
+                    // Fail closed immediately whenever a password field or scan cap is observed.
+                    pageChecks[page] = (t, result)
+                    pageRefreshFailedAt.removeValue(forKey: page)
+                } else if result == .failed {
+                    if activeWebPage == page,
+                       let prev = pageChecks[page],
+                       prev.result == .clean,
+                       t - prev.at < pageTTL {
+                        // Keep the existing unexpired `.clean` timestamp (never extend its expiry)
+                        // while pacing background retries during transient AX stalls.
+                        pageRefreshFailedAt[page] = t
+                    } else {
+                        pageChecks[page] = (t, .failed)
+                        pageRefreshFailedAt.removeValue(forKey: page)
+                    }
+                } else {
+                    // Only cache `.clean` while this page is still focused; transient prober
+                    // timeouts leave `activeWebPage` intact so in-flight `.clean` checks land.
+                    if activeWebPage == page {
+                        pageChecks[page] = (t, .clean)
+                        pageRefreshFailedAt.removeValue(forKey: page)
+                        if let owner,
+                           deferredInitialScanPIDs.remove(owner) != nil,
+                           lastByPID[owner] == nil,
+                           !scanningPIDs.contains(owner),
+                           (proberBackoffUntilByPID[owner] ?? -.infinity) <= t {
+                            scanningPIDs.insert(owner)
+                            deferredPIDToScan = owner
+                        }
+                    }
+                }
                 lock.unlock()
+                if let pid = deferredPIDToScan {
+                    scheduleBackgroundScan(pid: pid, initialGroup: nil)
+                }
             }
         }
         guard let cached else {
@@ -486,9 +601,9 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// AX messaging timeout for every element these checks touch, so a hung
     /// app cannot stall capture. Never set on the system-wide element: that
     /// would change it for every AX call in the app.
-    static let messagingTimeout: Float = 0.08
+    static let messagingTimeout: Float = 0.12
     /// The longest a frame waits for the focused-element answer.
-    static let focusWait = 0.1
+    static let focusWait = 0.2
     private static let prober = Prober()
 
     /// The Accessibility reads the probe makes, as closures so every answer
@@ -1395,6 +1510,12 @@ public final class SecureFieldMask: @unchecked Sendable {
                 }
             }
         }
+        final class ProbeOutcomeBox: @unchecked Sendable {
+            let lock = NSLock()
+            var observedPID: pid_t?
+            var detail: HoldDetail = .none
+        }
+        let outcomeBox = ProbeOutcomeBox()
         var proberDetail: HoldDetail?
         let result = prober.run(limit: focusWait, scope: scope, onHoldDetail: { proberDetail = $0 }) {
             var observedPID: pid_t?
@@ -1409,14 +1530,20 @@ public final class SecureFieldMask: @unchecked Sendable {
             ops.onHoldDetail = { detail = $0 }
             let field = focusedField(scope, ops)
             if observedPID == nil, case .screen(let front, _) = scope { observedPID = front }
-            lastFocusedPIDLock.withLock {
-                _lastProbedFocusedPID = (observedPID, _lastProbedFocusedPID.generation &+ 1)
-                _lastProbedHoldDetail = (detail, _lastProbedHoldDetail.generation &+ 1)
+            outcomeBox.lock.withLock {
+                outcomeBox.observedPID = observedPID
+                outcomeBox.detail = detail
             }
             return field
         }
         if let proberDetail {
             recordProbedHoldDetail(proberDetail)
+        } else {
+            let (observedPID, detail) = outcomeBox.lock.withLock { (outcomeBox.observedPID, outcomeBox.detail) }
+            lastFocusedPIDLock.withLock {
+                _lastProbedFocusedPID = (observedPID, _lastProbedFocusedPID.generation &+ 1)
+                _lastProbedHoldDetail = (detail, _lastProbedHoldDetail.generation &+ 1)
+            }
         }
         return result
     }

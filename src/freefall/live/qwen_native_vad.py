@@ -125,7 +125,8 @@ _EMPTY_DONE_RE = re.compile(r"^done(?:\s+[\"'`.,。！？…:：;\-–—]*\s*)?
 FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _ERROR_REPLY_COOLDOWN_S = 10.0
-_BLOCKED_REJECT_COOLDOWN_S = 5.0
+_BLOCKED_REJECT_COOLDOWN_S = 2.5
+_POST_HOLD_FRAME_WAIT_S = 0.45
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
 _ZERO_SE_FRAGMENT_MAX_AGE_S = 6.0
@@ -271,6 +272,7 @@ class NativeVoiceTurn:
     provisional_owner_rms: bool = False
     pending_pad_trailing_silence: bool = False
     pending_allow_short_barge_in: bool = False
+    post_hold_waited: bool = False
     local_silent_ms: int = 0
     silent_since_upload_ms: int = 0
     upload_started: bool = False
@@ -807,8 +809,14 @@ class QwenNativeVadDuplex:
             return False
         return True
 
+    def on_frame_hold_cleared(self) -> None:
+        """Reset blocked-reject cooldown whenever a screen-sharing hold episode clears."""
+        self._last_blocked_reject = None
+
     def on_frame(self, frame: Frame) -> None:
         """Sync changed screen frames during active speech at <= 1 fps."""
+        if self.agent.s.frame_hold(frame) is None:
+            self._last_blocked_reject = None
         c = self.current
         if c is None or not c.first_audio_sent:
             return
@@ -2315,6 +2323,35 @@ class QwenNativeVadDuplex:
             or getattr(a.s, "_active_slow_brain_task", None) is not None
         )
 
+    async def _wait_for_post_hold_frame(self, c: NativeVoiceTurn, *, timeout_s: float) -> bool:
+        """Wait briefly for a fresh post-hold frame after `frames_held` clears, cancellation-safe."""
+        a = self.agent
+        if a.s.frame_hold() is None:
+            return True
+        if timeout_s <= 0.0 or c.cancel_event.is_set() or self._closed:
+            return False
+        frame_task = asyncio.create_task(
+            a.s.ring.wait_for(
+                lambda f: (
+                    a.s.frames_held is not None
+                    or a.s.frame_hold(f) is None
+                    or c.cancel_event.is_set()
+                    or self._closed
+                ),
+                timeout_s,
+            )
+        )
+        cancel_task = asyncio.create_task(c.cancel_event.wait())
+        waiters: set[asyncio.Task[Any]] = {frame_task, cancel_task}
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in waiters:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return a.s.frame_hold() is None
+
     async def _maybe_start_upload(
         self,
         c: NativeVoiceTurn,
@@ -2343,9 +2380,29 @@ class QwenNativeVadDuplex:
             if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
                 await a._reject_blocked(reason)
             return
-        if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
-            return
         if not c.audio_only_confirm and a.s.frame_hold() is not None:
+            if a.s.frames_held is None and not c.post_hold_waited:
+                elapsed = max(0.0, float(self.clock()) - float(c.created_mono))
+                if not pad_trailing_silence and elapsed < _POST_HOLD_FRAME_WAIT_S:
+                    return
+                c.post_hold_waited = True
+                wait_s = max(0.05, _POST_HOLD_FRAME_WAIT_S - elapsed) if pad_trailing_silence else 0.05
+                await self._wait_for_post_hold_frame(c, timeout_s=wait_s)
+                if self.current is not c or c.cancel_event.is_set() or self._closed:
+                    return
+                if reason := c.blocked or a._authority_block_reason(c.authority):
+                    c.blocked = reason
+                    await self._discard(c, reason)
+                    if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
+                        await a._reject_blocked(reason)
+                    return
+            if a.s.frame_hold() is not None:
+                c.blocked = "frame_held"
+                await self._discard(c, "frame_held")
+                if not c.barge_in and self._should_emit_blocked_reject("frame_held"):
+                    await a._reject_blocked("frame_held")
+                return
+        if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
             return
         if (
             a._pending_confirm is not None

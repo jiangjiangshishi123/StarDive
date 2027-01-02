@@ -72,6 +72,79 @@ import Testing
         #expect(second.asked == 1 && second.frames.isEmpty)
     }
 
+    @Test func flappingHoldWithinHeartbeatStillEmitsPostHoldRecoveryFrameViaDelayedRetry() throws {
+        let (c, box) = try capturer(quiet: 0)
+        c.afterHoldRecoveryMaxDelay = 0.05
+        let retryDone = DispatchSemaphore(value: 0)
+        let pb = try SecureFieldMaskTests.white()
+        c.snapshot = { _, done in
+            box.asked += 1
+            done(pb)
+            if box.asked >= 2 { retryDone.signal() }
+        }
+
+        // First hold clear emits immediately and sets `lastRecovery`.
+        c.quietTick(afterHold: true)
+        drain(c)
+        #expect(box.asked == 1 && box.frames.count == 1)
+
+        // Second hold clear within heartbeat cooldown is rate-limited synchronously,
+        // schedules a single bounded delayed retry, and guarantees a fresh post-hold frame!
+        c.quietTick(afterHold: true)
+        c.quietTick(afterHold: true)  // duplicate within retry window coalesces to 1 retry
+        drain(c)
+        #expect(box.asked == 1 && box.frames.count == 1)
+
+        #expect(retryDone.wait(timeout: .now() + 1.0) == .success)
+        drain(c)
+        #expect(box.asked == 2 && box.frames.count == 2)
+    }
+
+    @Test func pendingAfterHoldRecoveryCancelsOnStopReHoldOrFreshFrameSent() throws {
+        // 1) Re-hold cancels pending recovery so no snapshot fires while held.
+        let (c1, box1) = try capturer(quiet: 0)
+        c1.afterHoldRecoveryMaxDelay = 0.04
+        c1.quietTick(afterHold: true)
+        drain(c1)
+        #expect(box1.asked == 1 && box1.frames.count == 1)
+        c1.quietTick(afterHold: true)
+        drain(c1)
+        c1.secureFields = { _ in .hold(.focusedUnknown) }
+        c1.queue.sync {
+            _ = c1.maskFields(.screen(front: nil))
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        drain(c1)
+        #expect(box1.asked == 1 && box1.frames.count == 1)
+
+        // 2) Fresh frame sent cancels pending recovery (no redundant snapshot).
+        let (c2, box2) = try capturer(quiet: 0)
+        c2.afterHoldRecoveryMaxDelay = 0.04
+        c2.quietTick(afterHold: true)
+        drain(c2)
+        c2.quietTick(afterHold: true)
+        drain(c2)
+        let pb = try SecureFieldMaskTests.white()
+        c2.queue.sync {
+            c2.emit(pb, width: 160, height: 120, changed: [], area: SecureFieldMaskTests.area)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        drain(c2)
+        #expect(box2.asked == 1 && box2.frames.count == 2)
+
+        // 3) stop() cancels pending recovery.
+        let (c3, box3) = try capturer(quiet: 0)
+        c3.afterHoldRecoveryMaxDelay = 0.04
+        c3.quietTick(afterHold: true)
+        drain(c3)
+        c3.quietTick(afterHold: true)
+        drain(c3)
+        c3.stop()
+        Thread.sleep(forTimeInterval: 0.08)
+        drain(c3)
+        #expect(box3.asked == 1 && box3.frames.count == 1)
+    }
+
     /// A callback on a still app window can have a valid sample but no pixels.
     /// No real display or stream start is needed to exercise that delegate path.
     func emptyCallback(_ c: ScreenCapturer) throws {
