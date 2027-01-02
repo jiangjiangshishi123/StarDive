@@ -402,16 +402,20 @@
       "id": "CAP-BUDGET-01",
       "area": "budget",
       "rule": "R-PROD-04",
-      "summary": "Single configurable per-task token limit (default 0 unlimited; presets 0 / 1M / 2M / 5M; no hidden wall-clock or checkpoint inversion; deferred apply without killing idle Live).",
+      "summary": "Task token limit (default 0 unlimited, presets 0 / 1M / 2M / 5M, deferred apply). A visual advisor round starts at the first usable stream. Primary and fallback share 10 seconds bounded by any active turn deadline. Failed and empty attempts count toward the 4 or 10 rounds and use the same cooldown as successful advice.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py"],
+        "tests": ["protocol/client-contract/budget_params.json", "tests/test_client_contract.py", "tests/test_visual_advisor_budget.py", "tests/test_brain_0997_fixes.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["src/freefall/config.py", "src/freefall/live/qwen_direct.py", "app/Sources/FreefallApp/AppState.swift"],
-        "tests": ["tests/test_configurable_token_limit.py", "app/Tests/FreefallAppTests/TaskTokenLimitTests.swift"]
+        "tests": ["tests/test_configurable_token_limit.py", "app/Tests/FreefallAppTests/TaskTokenLimitTests.swift", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["src/freefall/config.py", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
-        "tests": ["tests/test_configurable_token_limit.py", "clients/windows-app/tests/settings.cjs", "tests/test_windows_parity_frontend_ux.py"]
+        "tests": ["tests/test_configurable_token_limit.py", "clients/windows-app/tests/settings.cjs", "tests/test_windows_parity_frontend_ux.py", "clients/core/tests/client_contract.rs"]
       }
     },
     {

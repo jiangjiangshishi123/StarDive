@@ -664,6 +664,26 @@ def test_parity_matrix_rejects_bad_schema_and_empty_capabilities(guard, tmp_path
     assert any("schema" in e for e in errs_bool)
 
 
+def test_budget_requires_shared_round_checks_and_both_client_readers(guard, tmp_path):
+    matrix = _make_valid_matrix(tmp_path)
+    cap = matrix["capabilities"][0]
+    cap["id"] = "CAP-BUDGET-01"
+    cap["brain"] = {"tests": ["protocol/client-contract/budget_params.json", "tests/test_visual_advisor_budget.py"]}
+    for rel in cap["brain"]["tests"]:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    _write_matrix(tmp_path, matrix)
+    assert not guard.validate_parity_matrix(tmp_path)
+    for owner in ("brain", "macos", "windows"):
+        paths = cap[owner]["tests"]
+        for path in paths:
+            cap[owner]["tests"] = [p for p in paths if p != path]
+            _write_matrix(tmp_path, matrix)
+            assert any(f"{owner}.tests must include {path}" in e for e in guard.validate_parity_matrix(tmp_path))
+        cap[owner]["tests"] = paths
+
+
 def test_parity_matrix_rejects_duplicate_id_and_invalid_status(guard, tmp_path):
     matrix = _make_valid_matrix(tmp_path)
     matrix["capabilities"].append(

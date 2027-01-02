@@ -750,6 +750,19 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     tracker.assert_clean()
 
 
+def test_visual_advisor_budget_is_shared_by_both_clients():
+    from freefall.live import qwen_direct as live
+
+    assert _load_json("budget_params.json")["visual_advisor"] == {
+        "ordinary_rounds": live._STRATEGY_ADVISOR_MAX_PER_TURN,
+        "strategy_rounds": live._STRATEGY_ADVISOR_STRATEGY_MAX_PER_TURN,
+        "shared_round_seconds": live._STRATEGY_ADVISOR_TIMEOUT_S,
+        "cooldown_seconds": live._STRATEGY_ADVISOR_COOLDOWN_S,
+        "short_cooldown_seconds": live._STRATEGY_ADVISOR_STRATEGY_COOLDOWN_S,
+        "max_tokens": live._STRATEGY_ADVISOR_MAX_TOKENS,
+    }
+
+
 def test_realtime_connection_diagnostics_are_local_and_duration_only():
     from freefall.agent_trace import filter_diagnostic_log_lines, format_agent_trace, sanitize_agent_trace_line
 

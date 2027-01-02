@@ -265,6 +265,7 @@ struct ClientContractTests {
         }
         let schema: Int
         let token_budget: Budget
+        let visual_advisor: [String: Int]
     }
 
     // MARK: - Pending Discipline Tracker
@@ -693,6 +694,10 @@ struct ClientContractTests {
         #expect(stateFile.schema == 1 && stateFile.cases.count >= 6)
         #expect(parityMatrix.schema == 1 && parityMatrix.capabilities.count >= 15)
         #expect(budgetFile.schema == 1 && budgetFile.token_budget.default_max_tokens == 0)
+        #expect(budgetFile.visual_advisor == [
+            "ordinary_rounds": 4, "strategy_rounds": 10, "shared_round_seconds": 10,
+            "cooldown_seconds": 8, "short_cooldown_seconds": 3, "max_tokens": 1200,
+        ])
         #expect(gate1File.cases.count >= 12)
         #expect(arbiterFile.cases.count >= 10)
         #expect(keysFile.cases.count >= 20)

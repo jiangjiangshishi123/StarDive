@@ -1026,6 +1026,16 @@ class _PendingClickInspect:
 
 
 @dataclass
+class _AdvisorBudget:
+    """Owned by one utterance. A primary and its fallback spend one attempt."""
+
+    turn_deadline: float = math.inf
+    attempts: int = 0
+    last_finished: float = -math.inf
+    last_frame_jpeg: bytes | None = None
+
+
+@dataclass
 class _PendingConfirm:
     token: str
     summary: str
@@ -2756,10 +2766,6 @@ class QwenDirectLiveAgent:
                 return []
         return resolve_visual_advisor_providers(self.s)
 
-    def _resolve_visual_advisor(self) -> Any | None:
-        providers = self._resolve_visual_advisors()
-        return providers[0] if providers else None
-
     def _can_use_web_search(self) -> bool:
         if self._web_search_fn is not None:
             return True
@@ -3012,16 +3018,31 @@ class QwenDirectLiveAgent:
         constraints_text: str = "",
         local_ax_summary: str = "",
         cancel_event: asyncio.Event | None = None,
+        budget: _AdvisorBudget | None = None,
+        authority: _TurnAuthority | None = None,
     ) -> str:
-        """On-demand visual strategy advisor backed by `resolve_visual_advisor_providers` with failover."""
-        if (
-            frame is None
-            or self._closed
-            or self._cancel_event.is_set()
-            or (cancel_event is not None and cancel_event.is_set())
-        ):
+        """Consult image providers within one round and the remaining turn time."""
+        if frame is None:
             return ""
-        if frame.meta.get("discarded") or self.s.frame_hold(frame) is not None:
+        if budget is None:
+            budget = _AdvisorBudget()
+        deadline = min(budget.turn_deadline, time.monotonic() + _STRATEGY_ADVISOR_TIMEOUT_S)
+        interrupt_seq = self._interrupt_seq
+
+        def blocked() -> bool:
+            return (
+                self._closed
+                or self.s.stopping
+                or self._interrupt_seq != interrupt_seq
+                or self._cancel_event.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+                or (authority is not None and self._turn_block_reason(authority) is not None)
+                or bool(frame.meta.get("discarded"))
+                or self.s.frame_hold(frame) is not None
+                or time.monotonic() >= deadline
+            )
+
+        if blocked():
             return ""
         providers = self._resolve_visual_advisors()
         if not providers:
@@ -3042,8 +3063,9 @@ class QwenDirectLiveAgent:
             Message("user", "\n".join(user_lines)),
         ]
 
+        attempted = False
         for idx, provider in enumerate(providers):
-            if self._closed or self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            if blocked():
                 return ""
             if not getattr(provider, "supports_images", False):
                 continue
@@ -3065,13 +3087,22 @@ class QwenDirectLiveAgent:
                 pass
 
             chunks: list[str] = []
-            stream = stream_fn(messages, **stream_kwargs)
+            stream = None
             waiters: set[asyncio.Task[Any]] = set()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            timeout = asyncio.timeout(remaining)
             try:
-                async with asyncio.timeout(_STRATEGY_ADVISOR_TIMEOUT_S):
+                async with timeout:
+                    if not attempted:
+                        attempted = True
+                        budget.attempts += 1
+                        budget.last_frame_jpeg = frame.jpeg
+                    stream = stream_fn(messages, **stream_kwargs)
                     ait = stream.__aiter__()
                     while True:
-                        if self._closed or self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        if blocked():
                             return ""
                         next_task = asyncio.create_task(ait.__anext__())
                         waiters = {next_task, asyncio.create_task(self._cancel_event.wait())}
@@ -3086,9 +3117,7 @@ class QwenDirectLiveAgent:
                             if waiters:
                                 await asyncio.gather(*waiters, return_exceptions=True)
                             waiters.clear()
-                        if self._closed or self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
-                            return ""
-                        if next_task not in done or next_task.cancelled():
+                        if blocked() or next_task not in done or next_task.cancelled():
                             return ""
                         exc = next_task.exception()
                         if exc is not None:
@@ -3109,19 +3138,27 @@ class QwenDirectLiveAgent:
                     reason,
                     type(exc).__name__,
                 )
+                # A provider can report its own timeout early. Only the shared
+                # timer expiring rules out fallback independently of the clock.
+                if timeout.expired():
+                    return ""
                 continue
             finally:
-                for task in waiters:
-                    if not task.done():
-                        task.cancel()
-                if waiters:
-                    await asyncio.gather(*waiters, return_exceptions=True)
-                    waiters.clear()
-                aclose = getattr(stream, "aclose", None)
-                if callable(aclose):
-                    with suppress(Exception):
-                        await aclose()
+                try:
+                    for task in waiters:
+                        if not task.done():
+                            task.cancel()
+                    if waiters:
+                        await asyncio.gather(*waiters, return_exceptions=True)
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        with suppress(Exception):
+                            await aclose()
+                finally:
+                    budget.last_finished = time.monotonic()
 
+            if blocked():
+                return ""
             advice = "".join(chunks).strip()
             if advice:
                 advice = sanitize_vfs_untrusted_text(advice, limit=500).strip()
@@ -5066,14 +5103,16 @@ class QwenDirectLiveAgent:
         # A normal mute can retire the worker before Session detaches this agent.
         return self._worker is not None and self._worker.done() and not self._retiring
 
-    async def _release_held_keys(self) -> None:
+    async def _release_held_keys(self, *, refresh_if: Callable[[], bool] | None = None) -> None:
         """Release any modifier keys still held by this agent on turn end, cancel, or close."""
         if not self._held_keys:
             return
         keys = list(reversed(self._held_keys))
         self._held_keys.clear()
         ring = getattr(self.s, "ring", None)
-        frame = ring.newest() if ring is not None else None
+        if ring is None:
+            return
+        frame = ring.newest()
         if frame is None:
             return
         from ..server.dispatch import LiveStep
@@ -5092,6 +5131,22 @@ class QwenDirectLiveAgent:
                 step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
                 async with asyncio.timeout(1.5):
                     await self.s.live_act([f"release {k}"], step=step)
+                    # On expiry the skipped next member no longer consumes a
+                    # queued frame. Only a proven pre-send veto of the release
+                    # may use that newer frame, under the same authority.
+                    if refresh_if is not None and not step.sent and step.error == "stale_target":
+                        latest = ring.newest()
+                        if (
+                            latest is not None
+                            and latest.seq > frame.seq
+                            and not frame.meta.get("discarded")
+                            and not latest.meta.get("discarded")
+                            and (frame.width, frame.height) == (latest.width, latest.height)
+                            and same_surface_geometry(frame, latest)
+                            and refresh_if()
+                        ):
+                            retry = LiveStep(latest, self.s.mode, epoch=step.epoch, target_valid=refresh_if)
+                            await self.s.live_act([f"release {k}"], step=retry)
 
     def _cancel_ltm_distillation(self) -> None:
         self._ltm_cancel_event.set()
@@ -7928,9 +7983,8 @@ class QwenDirectLiveAgent:
         consecutive_combo_aborts = 0
         consecutive_model_inspects = 0
         l2_drill_failed_count = 0
-        advisor_calls = 0
-        advisor_last_ts = -1e9
-        advisor_last_frame_jpeg: bytes | None = None
+        turn_limit = self.max_turn_seconds if self.max_turn_seconds > 0 else self.checkpoint_seconds
+        advisor_budget = _AdvisorBudget(turn_deadline=turn_t0 + turn_limit if turn_limit > 0 else math.inf)
         consecutive_no_visual_clicks = 0
         pending_advisor_reason = ""
         turn_recent_receipts: list[str] = []
@@ -8828,18 +8882,21 @@ class QwenDirectLiveAgent:
 
         def _pause_for_time_limit() -> bool:
             nonlocal outcome, turn_err, pause_reason
-            if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
-                pause_reason = "time_budget"
-            elif (
-                self.max_turn_seconds == 0
-                and self.checkpoint_seconds > 0
-                and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
-            ):
-                pause_reason = "checkpoint_time"
-            else:
+            if turn_limit <= 0 or time.monotonic() < advisor_budget.turn_deadline:
                 return False
+            pause_reason = "time_budget" if self.max_turn_seconds > 0 else "checkpoint_time"
             outcome = turn_err = "timeout"
             return True
+
+        def _advised_turn_stopped() -> bool:
+            # Other turns keep their normal between-step checkpoint cadence.
+            return bool(advisor_budget.attempts) and (
+                self._interrupt_seq != turn_start_interrupt_seq
+                or self._cancel_event.is_set()
+                or self._closed
+                or self.s.stopping
+                or _pause_for_time_limit()
+            )
 
         def unverified_file_claim(violation: str | None) -> bool:
             # "deliverable" already requires a writable turn with zero actions. Read
@@ -10337,7 +10394,7 @@ class QwenDirectLiveAgent:
                     and self.s.mode in ("drive", "background")
                     and not readonly_intent
                     and not sensitive_intent
-                    and advisor_calls < effective_advisor_max
+                    and advisor_budget.attempts < effective_advisor_max
                 ):
                     advisor_reason = pending_advisor_reason
                     pending_advisor_reason = ""
@@ -10356,9 +10413,7 @@ class QwenDirectLiveAgent:
                             advisor_reason = "effort_low_strategy"
                     if advisor_reason:
                         now_adv = time.monotonic()
-                        frame_changed_since_adv = (
-                            advisor_last_frame_jpeg is None or raw_frame.jpeg != advisor_last_frame_jpeg
-                        )
+                        frame_changed_since_adv = raw_frame.jpeg != advisor_budget.last_frame_jpeg
                         effective_cooldown = (
                             _STRATEGY_ADVISOR_STRATEGY_COOLDOWN_S
                             if (
@@ -10367,7 +10422,9 @@ class QwenDirectLiveAgent:
                             )
                             else _STRATEGY_ADVISOR_COOLDOWN_S
                         )
-                        if (now_adv - advisor_last_ts) >= effective_cooldown:
+                        if (now_adv - advisor_budget.last_finished) >= effective_cooldown:
+                            if _pause_for_time_limit():
+                                break
                             # Visual Strategy Advisor prompt always expects full-screen 0-1000 coords;
                             # never feed a cropped ROI tile as if it were the full display.
                             advisor_frame = raw_frame
@@ -10391,14 +10448,22 @@ class QwenDirectLiveAgent:
                                 constraints_text=self._active_session_constraints_text(),
                                 local_ax_summary=ax_summary_block,
                                 cancel_event=self._cancel_event,
+                                budget=advisor_budget,
+                                authority=turn_authority,
                             )
-                            if advice:
-                                advisor_note = advice
-                                advisor_calls += 1
-                                advisor_last_ts = time.monotonic()
-                                advisor_last_frame_jpeg = raw_frame.jpeg
-                            elif self._resolve_visual_advisor() is not None:
-                                advisor_last_ts = time.monotonic()
+                            if reason := self._turn_block_reason(turn_authority):
+                                if reason != "cancelled":
+                                    outcome, turn_err = "error", reason
+                                    if reason == "frame_held":
+                                        await _reject_frame_held(clear_ink=index > 0)
+                                    else:
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                break
+                            if _pause_for_time_limit():
+                                break
+                            advisor_note = advice
+                if _advised_turn_stopped():
+                    break
                 effort_note = _XLOW_REASONING_HINT if (step_effort == "xlow" and not advisor_note) else ""
                 spend_hint_note = ""
                 if (
@@ -10800,6 +10865,9 @@ class QwenDirectLiveAgent:
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
+                            return
+                        if _advised_turn_stopped():
+                            blocked_reason = "cancelled"
                             return
                         if _step_frame_discarded():
                             blocked_reason = "frame_held"
@@ -12053,7 +12121,13 @@ class QwenDirectLiveAgent:
                                         or ""
                                     ),
                                     prior_recipient_selected=turn_recipient_selected,
+                                    time_expired=_pause_for_time_limit
+                                    if advisor_budget.attempts and turn_limit > 0
+                                    else None,
                                 )
+                                if control == "cancelled" and rcpt == "timeout":
+                                    blocked_reason = "cancelled"
+                                    return
                                 if defer_label:
                                     speech_label_draws += self.stats["draws_emitted"] - draws_before_label
                                     if rcpt == "ok" and self.s.ink_revision == expected_revision:
@@ -12799,6 +12873,13 @@ class QwenDirectLiveAgent:
                         step_native_ws_box[0] = None
                     if _step_frame_discarded():
                         await _abort_discarded_pre_stream()
+                        break
+                    # A session rollover or output drain may have outlived the
+                    # turn. Do not retain a prompt that was never submitted.
+                    if _advised_turn_stopped():
+                        if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                            self.context._window_turns.pop()
+                        _record_step_timing()
                         break
                     turn_discard_retired = False
                     step_frames: list[Frame] = [bound_frame]
@@ -15308,6 +15389,7 @@ class QwenDirectLiveAgent:
         crop_src_dim: tuple[int, int] | None = None,
         combo_goal_text: str = "",
         prior_recipient_selected: bool = False,
+        time_expired: Callable[[], bool] | None = None,
     ) -> tuple[str, str]:
         """Execute a pre-validated `combo ... end` batch sequentially inside one turn with exact ledger facts."""
         actions = tuple(cmd.args.get("actions") or ())
@@ -15347,6 +15429,27 @@ class QwenDirectLiveAgent:
             }
         )
 
+        refresh_release = None
+        if time_expired is not None and authority is not None:
+            epoch = self._interrupt_seq
+            page = self._current_page_key()
+            focus = self._ax_focus_signature()
+            bundle = self.s.state.get("frontmost_bundle") if isinstance(self.s.state, dict) else None
+
+            def same_target() -> bool:
+                return (
+                    bool(page[0])
+                    and epoch == self._interrupt_seq
+                    and self._turn_block_reason(authority) is None
+                    and page == self._current_page_key()
+                    and focus == self._ax_focus_signature()
+                    and isinstance(self.s.state, dict)
+                    and bundle == self.s.state.get("frontmost_bundle")
+                    and (not self._opened or self._target_valid())
+                )
+
+            refresh_release = same_target
+
         cur_frame = raw_frame
         cur_frame_ts = frame_ts
         for idx, sub_cmd in enumerate(actions):
@@ -15361,6 +15464,10 @@ class QwenDirectLiveAgent:
             if self.s.frame_hold(cur_frame) is not None:
                 ledger.mark_remaining_skipped(idx, actions, "frame_held")
                 aborted_rcpt, aborted_ctrl = "frame_held", "cancelled"
+                break
+            if time_expired is not None and time_expired():
+                ledger.mark_remaining_skipped(idx, actions, "timeout")
+                aborted_rcpt, aborted_ctrl = "timeout", "cancelled"
                 break
             is_last = idx == len(actions) - 1
             if sub_cmd.verb == "wait":
@@ -15470,6 +15577,7 @@ class QwenDirectLiveAgent:
                 crop_src_dim=crop_src_dim,
                 skip_post_observe=(not is_last and not needs_bg_click_observe),
                 delivery_out=delivery_info,
+                time_expired=time_expired,
             )
             if sub_ctrl in ("continue", "observe") and sub_rcpt in batch_success_rcpts:
                 ledger.record(idx, sub_cmd, "dispatched", sub_rcpt)
@@ -15518,7 +15626,7 @@ class QwenDirectLiveAgent:
             break
 
         if self._held_keys:
-            await self._release_held_keys()
+            await self._release_held_keys(refresh_if=refresh_release if aborted_rcpt == "timeout" else None)
 
         # If at least one step executed and the final step did not run post-action observation
         # (e.g. aborted mid-batch or ended with wait/release), wait briefly for one fresh post-batch frame.
@@ -15571,6 +15679,7 @@ class QwenDirectLiveAgent:
         delivery_out: dict[str, bool] | None = None,
         combo_goal_text: str = "",
         prior_recipient_selected: bool = False,
+        time_expired: Callable[[], bool] | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         self._last_dispatch_pre_press_veto = False
@@ -15581,6 +15690,8 @@ class QwenDirectLiveAgent:
             return "skipped_stale_context", "cancelled"
         if authority is not None and (reason := self._turn_block_reason(authority)):
             return reason, "authority_blocked"
+        if time_expired is not None and time_expired():
+            return "timeout", "cancelled"
 
         if cmd.verb == "think":
             return "think_in_session", "continue"
@@ -15605,6 +15716,7 @@ class QwenDirectLiveAgent:
                 crop_src_dim=crop_src_dim,
                 combo_goal_text=combo_goal_text,
                 prior_recipient_selected=prior_recipient_selected,
+                time_expired=time_expired,
             )
 
         if cmd.verb == "timed_keys":
@@ -15930,11 +16042,12 @@ class QwenDirectLiveAgent:
                 ),
                 confirm_token=confirm_token,
             )
-            if authority is not None or cmd.verb == "open" or self._opened:
+            if authority is not None or time_expired is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open"
                 check_focus = cmd.verb != "open" and bool(self._opened)
                 step.target_valid = lambda: (
                     (authority is None or self._turn_block_reason(authority) is None)
+                    and (time_expired is None or not time_expired())
                     and (not check_open or self._can_open())
                     and (not check_focus or self._target_valid())
                 )
@@ -16025,6 +16138,10 @@ class QwenDirectLiveAgent:
                 if acknowledged_at is None:
                     if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
                         return reason, "authority_blocked"
+                    # Time can run out while LiveStep waits at a gate. Once sent,
+                    # preserve all normal ACK, unknown-delivery and replay rules.
+                    if not step.sent and time_expired is not None and time_expired():
+                        return "timeout", "cancelled"
                     if step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
                         tok, summary = step.confirm_pending
                         self._pending_confirm = _PendingConfirm(
