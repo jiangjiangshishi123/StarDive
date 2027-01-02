@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "CAP-PROTO-03. Two cumulative updates replace one another on interruption. Only the next successful turn supplies a final answer.",
+  "description": "CAP-PROTO-03. An interrupted draft stays non-final. When the next utterance finishes connecting during generation, its draft and single final answer update the same card.",
   "draft": {"role": "agent", "text": "尚未写完的第一段。", "final": false},
   "interruption": {"role": "agent", "text": "长答中断，内容未完成。", "final": false},
   "blocked_before_draft": {
@@ -13,5 +13,6 @@
       "voice": "共享范围或权限已变化，请确认当前画面后再说一次。"
     }
   },
+  "next_draft": {"role": "agent", "text": "完整长答。", "final": false},
   "next_answer": {"role": "agent", "text": "完整长答。", "final": true}
 }

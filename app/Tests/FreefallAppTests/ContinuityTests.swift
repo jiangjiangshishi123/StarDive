@@ -171,6 +171,7 @@ struct ContinuityTests {
         let cases = try JSONDecoder().decode(JSONValue.self, from: data)
         let draft = try #require(cases["draft"])
         let interruption = try #require(cases["interruption"])
+        let nextDraft = try #require(cases["next_draft"])
         let next = try #require(cases["next_answer"])
         let completed = state.completedUserTaskCount
         let speech: JSONValue = ["who": "user", "active": false]
@@ -185,7 +186,10 @@ struct ContinuityTests {
 
         client.handle(Envelope(type: EventType.liveActivity, ts: 4, data: speech))
         #expect(state.answer == nil)
-        client.handle(Envelope(type: EventType.liveTranscript, ts: 5, data: next))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 5, data: nextDraft))
+        #expect(state.answer == nextDraft["text"]?.string)
+        #expect(state.completedUserTaskCount == completed && state.liveReady)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 6, data: next))
         #expect(state.answer == next["text"]?.string)
         #expect(state.completedUserTaskCount == completed + 1)
     }

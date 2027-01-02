@@ -628,3 +628,462 @@ def test_only_fragments_sent_to_the_client_count_as_a_visible_draft(monkeypatch,
             await s.close()
 
     asyncio.run(run())
+
+
+@asynccontextmanager
+async def _duplex_request(monkeypatch, *, stage="dial", platform="macos", mode="drive", provider=None):
+    """Feed synthetic PCM through the duplex agent. Gate the in-memory peers with events."""
+    from test_fastbrain_full_duplex_e2e import SILENCE, _Peer, _Turn, live, until, uploaded
+
+    peer = _Peer([_Turn(f"done {_FAST}\n")])
+    client = _client(monkeypatch, platform)
+    client.session.mode = mode
+    ready, started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    entered, answer = asyncio.Event(), asyncio.Event()
+    provider = provider or _FailOnce(_FINISHED, failure=None)
+    stream = provider.stream
+
+    async def gated(*args, **kwargs):
+        entered.set()
+        await answer.wait()
+        async for token in stream(*args, **kwargs):
+            yield token
+
+    async def connect(*args, **kwargs):
+        started.set()
+        await release.wait()
+        if stage == "failed":
+            raise ConnectionError("synthetic")
+        return peer
+
+    recv = peer.recv
+
+    async def created():
+        await ready.wait()
+        return await recv()
+
+    if stage in {"ready", "handshake"}:
+        release.set()
+    if stage not in {"handshake", "mid_handshake"}:
+        ready.set()
+    monkeypatch.setattr(provider, "stream", gated)
+    monkeypatch.setattr(peer, "recv", created)
+    async with live(monkeypatch, [peer], client=client) as (a, client, mic, dial):
+        dial.side_effect = connect
+        a._slow_provider = provider
+        d = a.duplex
+        if stage in {"prewarm", "early_prewarm", "stale_prewarm"}:
+            send = d.send
+
+            async def prewarm_then_send(speech, data):
+                if not speech.sent:
+                    d.authority = speech.authority
+                    uid = int(speech.key[1]) + int(stage == "stale_prewarm")
+                    d.transport.prewarm(d.wire_epoch, uid)
+                    await until(started.is_set)
+                await send(speech, data)
+
+            monkeypatch.setattr(d, "send", prewarm_then_send)
+        elif stage == "warm_only":
+            # A verified utterance without a prefix starts a socket-only warmup in finish().
+            monkeypatch.setattr(d.speaker, "can_upload", lambda *args: False)
+        retire = AsyncMock(wraps=a._retire_prestreamed_audio)
+        monkeypatch.setattr(a, "_retire_prestreamed_audio", retire)
+        mic.text = _QUERY
+        await mic.feed(32)
+        if stage == "ready":
+            await until(lambda: bool(uploaded(peer)))
+        # Keep the audio uncommitted unless this case explicitly exercises a prediction.
+        if stage not in {"preview", "pending_preview"}:
+            d.current.eou.speculate_ms = 2000
+        await mic.feed(64, SILENCE)
+        await until(lambda: entered.is_set() and started.is_set())
+        assert (a.adapter._ws is peer) == (stage == "ready")
+        assert (a.adapter._handshake_ws is peer) == (stage == "handshake")
+        if stage == "mid_handshake":
+            release.set()
+            await until(lambda: a.adapter._handshake_ws is peer)
+        elif stage not in {"pending", "early_prewarm", "pending_preview"}:
+            release.set()
+            ready.set()
+            if stage == "failed":
+                await until(lambda: d.transport._turn.failure is not None)
+            elif stage == "warm_only":
+                await until(lambda: a.adapter._ws is peer and d.transport._warmup is None)
+                assert not uploaded(peer)
+            else:
+                await until(lambda: a.adapter._ws is peer and len(uploaded(peer)) == d.active.sent)
+                assert uploaded(peer) == bytes(d.active.eou.pcm_buf[: d.active.sent])
+        try:
+            yield a, client, peer, dial, provider, retire, answer, mic
+        finally:
+            answer.set()
+            release.set()
+            ready.set()
+
+
+async def _finish_duplex(a, answer):
+    from test_fastbrain_full_duplex_e2e import until
+
+    answer.set()
+    await until(lambda: a.turn is not None and a.turn.done())
+    if a.duplex.cleanup:
+        await asyncio.gather(*tuple(a.duplex.cleanup))
+    assert a.duplex.transport._turn is None
+
+
+@pytest.mark.parametrize(("platform", "mode"), [("macos", "drive"), ("windows", "background")])
+@pytest.mark.parametrize(
+    "stage", ["ready", "dial", "handshake", "mid_handshake", "prewarm", "early_prewarm", "warm_only", "failed"]
+)
+@pytest.mark.parametrize("reason", ["ok", *_BLOCKED, "cancel"])
+def test_duplex_longform_owns_only_its_delayed_connection(monkeypatch, stage, platform, mode, reason):
+    async def run():
+        async with _duplex_request(monkeypatch, stage=stage, platform=platform, mode=mode) as pending:
+            a, client, peer, dial, provider, retire, answer, _ = pending
+            if reason == "cancel":
+                provider.draft = ""
+                provider.before_failure = lambda: _interrupt(a, reason)
+            else:
+                _interrupt(a, reason)
+            await _finish_duplex(a, answer)
+            assert len(provider.calls) == provider.closed == dial.call_count == 1
+            assert not a.adapter._prestreamed and not client.commands
+            assert not any(e["type"] in {"response.create", "input_image_buffer.append"} for e in peer.sent)
+            if stage != "warm_only":
+                retire.assert_awaited_once_with("slow_brain_qa")
+                assert a.adapter._ws is None and a.adapter._handshake_ws is None
+                assert peer.transport.abort.call_count == int(stage not in {"failed", "early_prewarm"})
+            if reason == "ok":
+                assert _output(client) == [
+                    ("live.transcript", _CASES["next_draft"]),
+                    ("live.transcript", _CASES["next_answer"]),
+                ]
+                assert [t.assistant_text for t in a.context.dialogue_history] == [_FINISHED]
+            else:
+                expected = [_text(_BLOCKED[reason]["voice"])] if reason in _BLOCKED else []
+                assert _output(client) == expected
+                assert not a.context.dialogue_history
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("draft", ["", _DRAFT])
+def test_duplex_late_open_preserves_short_fallback_and_allows_a_new_question(monkeypatch, draft):
+    from test_fastbrain_full_duplex_e2e import SILENCE, _Peer, until, uploaded
+
+    async def run():
+        async with _duplex_request(monkeypatch, provider=_FailOnce(draft)) as pending:
+            a, client, peer, dial, provider, retire, answer, mic = pending
+            await _finish_duplex(a, answer)
+            assert len(provider.calls) == provider.closed == dial.call_count == 1
+            assert not client.commands
+            if draft:
+                assert _output(client) == [_text(_DRAFT, final=False), _INTERRUPTED]
+                retire.assert_awaited_once_with("slow_brain_qa")
+                assert not a.context.dialogue_history
+                assert not any(e["type"] == "response.create" for e in peer.sent)
+            else:
+                assert _output(client) == [_text(_FAST)]
+                assert sum(e["type"] == "response.create" for e in peer.sent) == 1
+                retire.assert_not_awaited()
+            previous = a.turn
+            subsequent = _Peer()
+            dial.side_effect = [subsequent]
+            await mic.feed(32)
+            a.duplex.current.eou.speculate_ms = 2000
+            await mic.feed(64, SILENCE)
+            await until(lambda: a.turn is not previous and a.turn.done())
+            assert len(provider.calls) == provider.closed == 2
+            assert _output(client)[-2:] == [_text(_FINISHED, final=False), _text(_FINISHED)]
+            assert a.context.dialogue_history[-1].assistant_text == _FINISHED
+            assert not client.commands and not a.adapter._prestreamed
+            if draft:
+                assert uploaded(subsequent) and dial.call_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["pending", "dial", "early_prewarm", "mid_handshake", "pending_preview"])
+@pytest.mark.parametrize("reason", ["stop", "revoke"])
+def test_duplex_stop_or_revocation_cancels_before_any_more_uploads(monkeypatch, stage, reason):
+    async def run():
+        async with _duplex_request(monkeypatch, stage=stage) as pending:
+            a, client, peer, dial, _, _, answer, _ = pending
+            sent = list(peer.sent)
+            _interrupt(a, reason)
+            await _finish_duplex(a, answer)
+            assert peer.sent == sent and dial.call_count == 1
+            assert not _output(client) and not a.context.dialogue_history
+            assert a.adapter._ws is None and not a.adapter._prestreamed
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["pending", "dial"])
+@pytest.mark.parametrize("replacement", ["ws", "handshake", "epoch", "detached", "session", "owner", "speech_epoch"])
+def test_duplex_late_answer_cannot_claim_a_successor(monkeypatch, stage, replacement):
+    from test_fastbrain_full_duplex_e2e import _Peer
+
+    async def run():
+        async with _duplex_request(monkeypatch, stage=stage) as pending:
+            a, client, _, _, _, retire, answer, _ = pending
+            successor = _Peer()
+            if replacement == "detached":
+                a.adapter.detach_socket(abort=True)
+                a.adapter._ws = successor
+            elif replacement == "epoch":
+                a.duplex.wire_epoch += 1
+            elif replacement == "session":
+                a.s.voice_session_id = "replacement"
+            elif replacement == "owner":
+                a.s.owner = not a.s.owner
+            elif replacement == "speech_epoch":
+                a.duplex.epoch += 1
+            else:
+                setattr(a.adapter, "_ws" if replacement == "ws" else "_handshake_ws", successor)
+            await _finish_duplex(a, answer)
+            assert not _output(client) and not a.context.dialogue_history
+            assert not a.s.coordinator.store.list_events(kinds=("assistant_reply",))
+            retire.assert_not_awaited()
+            if replacement in {"ws", "handshake", "detached"}:
+                assert successor in (a.adapter._ws, a.adapter._handshake_ws)
+                assert not successor.sent and not successor.closed and not successor.transport.abort.called
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["ok", "frame_held", "failed"])
+@pytest.mark.parametrize("replace", ["socket", "stop", "epoch"])
+def test_duplex_rechecks_ownership_after_retiring_its_own_prediction(monkeypatch, reason, replace):
+    from test_fastbrain_full_duplex_e2e import _Peer
+
+    async def run():
+        provider = _FailOnce(_DRAFT) if reason == "failed" else None
+        async with _duplex_request(monkeypatch, stage="ready", provider=provider) as pending:
+            a, client, _, _, actual, retire, answer, _ = pending
+            successor = _Peer()
+
+            async def replace_after_cleanup(why):
+                clean = await QwenDirectLiveAgent._retire_prestreamed_audio(a, why)
+                if replace == "socket":
+                    a.adapter._ws = successor
+                elif replace == "epoch":
+                    a.duplex.wire_epoch += 1
+                else:
+                    a.cancel_tools()
+                return clean
+
+            retire.side_effect = replace_after_cleanup
+            _interrupt(a, reason)
+            await _finish_duplex(a, answer)
+            retire.assert_awaited_once_with("slow_brain_qa")
+            expected = [_text(actual.draft, final=False)] if reason != "frame_held" else []
+            assert _output(client) == expected
+            assert not a.context.dialogue_history and not a.s.coordinator.store.list_events(kinds=("assistant_reply",))
+            if replace == "socket":
+                assert a.adapter._ws is successor and not successor.sent
+                assert not successor.closed and not successor.transport.abort.called
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["ok", "mute", "stop", "scope_changed", "cancel", "replace"])
+def test_duplex_delayed_preview_finishes_before_the_long_answer(monkeypatch, reason):
+    from test_fastbrain_full_duplex_e2e import _Peer, until
+
+    async def run():
+        async with _duplex_request(monkeypatch, stage="preview") as pending:
+            a, client, peer, _, provider, retire, answer, _ = pending
+            await until(lambda: a.duplex.active.preview and a.duplex.active.preview.done())
+            sent = list(peer.sent)
+            assert sum(e["type"] == "response.create" for e in sent) == 1
+            replacement = _Peer()
+            if reason == "replace":
+                a.adapter._ws = replacement
+            elif reason == "mute":
+                assert a.pause_audio()
+            elif reason == "cancel":
+                provider.draft = ""
+                provider.before_failure = lambda: _interrupt(a, reason)
+            else:
+                _interrupt(a, reason)
+            await _finish_duplex(a, answer)
+            assert not client.commands and peer.sent == sent
+            if reason == "replace":
+                assert a.adapter._ws is replacement and not replacement.transport.abort.called
+                assert not replacement.sent and not replacement.closed
+            elif reason != "stop":
+                retire.assert_awaited_once_with("slow_brain_qa")
+            if reason in {"ok", "mute"}:
+                assert _output(client) == [_text(_FINISHED, final=False), _text(_FINISHED)]
+            elif reason == "scope_changed":
+                assert _output(client) == [_text(_BLOCKED[reason]["voice"])]
+            else:
+                assert not _output(client)
+            assert len(a.context.dialogue_history) == int(reason in {"ok", "mute"})
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", [*_BLOCKED, "cancel"])
+def test_duplex_no_late_notice_after_a_visible_draft(monkeypatch, reason):
+    async def run():
+        provider = _FailOnce(_DRAFT, before_failure=lambda: _interrupt(a, reason))
+        async with _duplex_request(monkeypatch, provider=provider) as pending:
+            a, client, peer, _, _, retire, answer, _ = pending
+            await _finish_duplex(a, answer)
+            retire.assert_awaited_once_with("slow_brain_qa")
+            assert _output(client) == [_text(_DRAFT, final=False)]
+            assert not a.context.dialogue_history and not a.adapter._prestreamed
+            assert not any(e["type"] == "response.create" for e in peer.sent)
+
+    asyncio.run(run())
+
+
+def test_another_utterances_warmup_cannot_vouch_for_a_delayed_long_answer(monkeypatch):
+    async def run():
+        async with _duplex_request(monkeypatch, stage="stale_prewarm") as pending:
+            a, client, _, _, _, retire, answer, _ = pending
+            await _finish_duplex(a, answer)
+            assert not _output(client) and not a.context.dialogue_history
+            retire.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["pending", "dial"])
+def test_running_duplex_successor_keeps_its_speech_socket_and_prefix(monkeypatch, stage):
+    from copy import copy
+
+    from test_fastbrain_full_duplex_e2e import _Peer, until, uploaded
+
+    async def run():
+        async with _duplex_request(monkeypatch, stage=stage) as pending:
+            a, client, _, dial, _, retire, answer, _ = pending
+            d = a.duplex
+            successor = copy(d.active)
+            await d.retire("superseded")
+            successor.key = (d.epoch, str(int(successor.key[1]) + 1))
+            successor.sent = 0
+            d.active = successor
+            next_peer = _Peer()
+            dial.side_effect = [next_peer]
+            prefix = b"\x05\x00" * 320
+            await d.send(successor, prefix)
+            await until(lambda: uploaded(next_peer) == prefix)
+            next_turn = d.transport._turn
+            answer.set()
+            await until(lambda: a.turn.done())
+            assert d.active is successor and d.owner is successor
+            assert d.transport._turn is next_turn and a.adapter._ws is next_peer
+            assert not next_peer.transport.abort.called and bytes(a.adapter._prestreamed) == prefix
+            assert not _output(client) and not a.context.dialogue_history
+            retire.assert_not_awaited()
+            await d.retire("test_cleanup")
+            d.active = None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("reason", ["ok", "stop", "revoke", "frame_held", "scope_changed", "replacement"])
+def test_native_success_cleans_once_before_recording_or_delivering(monkeypatch, late, reason):
+    if late:
+        _late_transcript(monkeypatch, _QUERY)
+
+    async def run():
+        peer, successor = _peer("" if late else _QUERY), _peer()
+        async with _native_live(monkeypatch, [peer], client=_client(monkeypatch)) as (a, client, mic, dial):
+            events = []
+            provider = a._slow_provider = _FailOnce(_FINISHED, failure=None)
+            abort = a.native_vad.abort_turn
+            discard = a.adapter.discard_native_output
+            record = a.s.coordinator.record_assistant_reply
+
+            def during_cleanup():
+                if reason == "replacement":
+                    a.adapter._ws = successor
+                else:
+                    _interrupt(a, reason)
+
+            async def abort_turn(*args, **kwargs):
+                events.append("abort")
+                await abort(*args, **kwargs)
+                during_cleanup()
+
+            async def discard_output(ids):
+                events.append("discard")
+                await discard(ids)
+                during_cleanup()
+
+            def save(**kwargs):
+                events.append("record")
+                return record(**kwargs)
+
+            retire = AsyncMock(wraps=a._retire_prestreamed_audio)
+            monkeypatch.setattr(a, "_retire_prestreamed_audio", retire)
+            monkeypatch.setattr(a.native_vad, "abort_turn", abort_turn)
+            monkeypatch.setattr(a.adapter, "discard_native_output", discard_output)
+            monkeypatch.setattr(a.s.coordinator, "record_assistant_reply", save)
+            await _speak(a, mic)
+            assert len(provider.calls) == provider.closed == dial.call_count == 1
+            retire.assert_not_awaited()
+            assert events == ["discard" if late else "abort"] + (["record"] if reason == "ok" else [])
+            expected = [_text(_FINISHED, final=False)]
+            if reason == "ok":
+                expected.append(_text(_FINISHED))
+            assert _output(client) == expected
+            assert len(a.context.dialogue_history) == int(reason == "ok")
+            if reason == "replacement":
+                assert a.adapter._ws is successor and not successor.sent and not successor.closed
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["stop", "revoke", "frame_held", "scope_changed"])
+def test_interrupt_during_successful_audio_clear_never_repeats_it_or_falls_back(monkeypatch, reason):
+    async def run():
+        provider = _FailOnce(_FINISHED, failure=None)
+        async with _scripted_turn(monkeypatch, provider) as (a, ws, fast):
+            clear = a._retire_prestreamed_audio
+
+            async def interrupt_on_clear(why):
+                result = await clear(why)
+                _interrupt(a, reason)
+                return result
+
+            retire = AsyncMock(side_effect=interrupt_on_clear)
+            monkeypatch.setattr(a, "_retire_prestreamed_audio", retire)
+            await a._run_utterance(None, _QUERY, text_input=True, prestreamed_audio=True)
+            retire.assert_awaited_once_with("slow_brain_qa")
+            assert len(provider.calls) == provider.closed == 1 and not fast.calls
+            assert ws.replies() == ([_BLOCKED[reason]["text"]] if reason in _BLOCKED else [])
+            assert not a.context.dialogue_history
+
+    asyncio.run(run())
+
+
+def test_native_turn_without_a_live_reader_never_clears_unrelated_prestreamed_audio(monkeypatch):
+    from test_self_quit import _make_native_turn
+
+    async def run():
+        provider = _FailOnce(_FINISHED, failure=None)
+        async with _scripted_turn(monkeypatch, provider) as (a, ws, fast):
+            assert a.native_vad is None
+            native = _make_native_turn(a, transcript=_QUERY, deltas=("done test\n",))
+            native.raw_frame = a.s.ring.newest()
+            retire = AsyncMock()
+            monkeypatch.setattr(a, "_retire_prestreamed_audio", retire)
+            await a._run_utterance(VOICE, native_vad_turn=native, prestreamed_audio=True)
+            await native.session_task
+            retire.assert_not_awaited()
+            assert native.cancel_event.is_set() and not fast.calls
+            assert [
+                m["data"] for m in ws.messages if m["type"] == "live.transcript" and m["data"]["role"] == "agent"
+            ] == [
+                _CASES["next_draft"],
+                _CASES["next_answer"],
+            ]
+
+    asyncio.run(run())

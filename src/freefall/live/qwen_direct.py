@@ -62,6 +62,7 @@ from ..stardive.adapters.base import ModelSessionAdapter
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
+    TextScopeExpired,
     direct_error,
     fatal_hosted_status,
     fatal_telemetry_status,
@@ -248,6 +249,18 @@ _VFS_HINT_MAX_CHARS = 2400
 _VFS_READ_HINT_CONTENT_CHARS = 2000
 
 
+def _speech_overlay_event(ev: StreamActionEvent) -> bool:
+    """Only the parser's temporary text label and argument-free ink clear."""
+    if ev.verb not in ("draw_label", "clear"):
+        return False
+    if ev.kind == "begin":
+        return ev.command is None
+    if ev.kind == "delta":
+        return ev.verb == "draw_label" and ev.command is None
+    cmd = ev.command
+    return ev.kind == "ready" and cmd is not None and cmd.verb == ev.verb and parse_dsl_line(cmd.raw) == cmd
+
+
 def _format_vfs_hint(verb: str, result: dict[str, Any]) -> str:
     if not result.get("ok"):
         err = sanitize_vfs_untrusted_text(str(result.get("error", "unknown")), limit=120)
@@ -297,6 +310,8 @@ class _LongformAttempt:
     taken_over: bool = False
     owns_request: Callable[[], bool] = field(default=lambda: True, repr=False)
     on_cancel: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
+    retire_prediction: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
+    prediction_retired: bool = False
 
 
 @dataclass
@@ -2284,6 +2299,7 @@ class QwenDirectLiveAgent:
         self._interrupt_seq: int = max(0, int(initial_epoch))
         self._interrupt_reason: str = "nack"
         self._speech_authority: _TurnAuthority | None = None
+        self._speech_started_at: float | None = None
         self._latest_frame: Frame | None = None
         self._frame_arrived = asyncio.Event()
         self._closed = False
@@ -2465,7 +2481,29 @@ class QwenDirectLiveAgent:
             raise
         finally:
             self._in_readonly_slow_brain = False
-        if reply and coord is not None:
+        saw_input_takeover = self._slow_brain_saw_input_takeover
+        self._slow_brain_saw_input_takeover = False
+
+        if not reply or self._turn_block_reason(authority):
+            return None, "none"
+        if attempt.retire_prediction is not None:
+            await attempt.retire_prediction()
+        elif native_vad_turn is not None:
+            if self.native_vad is not None:
+                with suppress(Exception):
+                    await self.native_vad.abort_turn(native_vad_turn, "slow_brain_qa")
+            else:
+                native_vad_turn.cancel_event.set()
+                native_vad_turn.stop_tx()
+        elif prestreamed_audio:
+            await self._retire_prestreamed_audio("slow_brain_qa")
+        if not attempt.owns_request() or self._turn_block_reason(authority):
+            return None, "none"
+        if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+            await self.adapter.retire_pending_items(self.context)
+            if not attempt.owns_request() or self._turn_block_reason(authority):
+                return None, "none"
+        if coord is not None:
             coord.record_assistant_reply(
                 text=reply,
                 path_kind="longform",
@@ -2476,18 +2514,6 @@ class QwenDirectLiveAgent:
                 ),
             )
 
-        saw_input_takeover = self._slow_brain_saw_input_takeover
-        self._slow_brain_saw_input_takeover = False
-
-        if not reply or self._turn_block_reason(authority):
-            return None, "none"
-        if native_vad_turn is not None and self.native_vad is not None:
-            with suppress(Exception):
-                await self.native_vad.abort_turn(native_vad_turn, "slow_brain_qa")
-        elif prestreamed_audio:
-            await self._retire_prestreamed_audio("slow_brain_qa")
-        if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
-            await self.adapter.retire_pending_items(self.context)
         self.stats["slow_brain_turns"] += 1
 
         # Option 2: when in a chat/editor context (and not read-only or taken over), insert the
@@ -4594,6 +4620,7 @@ class QwenDirectLiveAgent:
             if not was_speaking and self.vad.is_speaking:
                 self._cancel_idle_timer()
                 self._speech_authority = self._capture_authority()
+                self._speech_started_at = now
             if onset and protected and not self._barge_recording:
                 if queued or self._speech_checks or not self._cancel_event.is_set():
                     self._begin_interruption()
@@ -4619,7 +4646,16 @@ class QwenDirectLiveAgent:
         if self.replay is not None and type(speech) is int and speech > 0 and reason in _SPEECH_SKIP_REASONS:
             self.replay.detail("speech_skip", speech=speech, reason=reason)
 
+    def _stop_pending_resume(self) -> None:
+        # Local stop decisions can finish before any transcript reaches the turn.
+        if self.s.live is self and getattr(self.s, "awaiting_resume_reply", False):
+            from freefall.stardive.agent_os.takeover_resume import NackReason
+
+            self.s.cancel_yield_resume(reason=NackReason.EXPLICIT_STOP)
+
     def _interrupt_for_voice(self, stop: bool = False) -> None:
+        if stop:
+            self._stop_pending_resume()
         self.stats["barge_ins"] += 1
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
@@ -4674,7 +4710,7 @@ class QwenDirectLiveAgent:
         if self.flywheel is not None:
             self.flywheel.record_event("barge_in", {"reason": "voice_barge_in"}, ts=self._last_interrupt_ts)
 
-    async def _check_interruption(self, payload: tuple[Any, ...]) -> None:
+    async def _check_interruption(self, payload: tuple[Any, ...], *, started_at: float | None = None) -> None:
         authority = payload[5] if len(payload) > 5 else None
         task = asyncio.current_task()
         blocked = self._authority_block_reason(authority) if authority is not None else None
@@ -4703,7 +4739,7 @@ class QwenDirectLiveAgent:
                 self._skip_speech(self._speech_check_ids.pop(old, None), "superseded")
                 old.cancel()
             self._interrupt_for_voice(stop=text is not None and is_stop(text))
-            self._queue.put_nowait(("utterance", (*payload, text or "")))
+            self._queue.put_nowait(("utterance", (*payload, text or "", started_at)))
         else:
             reason = "filler" if is_filler else blocked
             if reason is not None:
@@ -4746,7 +4782,7 @@ class QwenDirectLiveAgent:
         payload = (utt.pcm, False, seq, cursor, speech, authority)
         if self._barge_recording:
             self._barge_recording = False
-            task = asyncio.create_task(self._check_interruption(payload))
+            task = asyncio.create_task(self._check_interruption(payload, started_at=self._speech_started_at))
             self._speech_checks.append(task)
             if speech is not None:
                 self._speech_check_ids[task] = speech
@@ -5934,6 +5970,7 @@ class QwenDirectLiveAgent:
                         speech=speech,
                         authority=extras[3] if len(extras) > 3 else None,
                         local_transcript=extras[4] if len(extras) > 4 else "",
+                        utterance_started_at=extras[5] if len(extras) > 5 else None,
                     )
                 )
                 self.turn = self._active_turn
@@ -6102,6 +6139,12 @@ class QwenDirectLiveAgent:
             return None
         return float(client_ts) if 0 <= client_ts <= sys.float_info.max else None
 
+    def _ink_foreground(self) -> tuple[str | None, str | None]:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            return None, None
+        return state.get("frontmost_bundle"), state.get("frontmost_app")
+
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
     ) -> bool:
@@ -6189,6 +6232,7 @@ class QwenDirectLiveAgent:
         crop_box: tuple[int, int, int, int] | None = None,
         crop_region: tuple[float, float, float, float] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        defer_label: bool = False,
     ) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
@@ -6202,6 +6246,10 @@ class QwenDirectLiveAgent:
             if self._ink_payload is None or ev.verb not in ("draw_ink", "draw_label", "callout"):
                 return
             self._ink_payload += ev.delta
+            if defer_label:
+                # The preview parser accepts unclosed quotes. A label that
+                # overlapped speech must wait for the complete command.
+                return
             prefix = self._ink_payload
             if ev.verb == "draw_ink":
                 # A number at the end of a delta can still gain digits.
@@ -6254,6 +6302,39 @@ class QwenDirectLiveAgent:
     def _reset_replay_state(self) -> None:
         self._replay_lock.reset()
 
+    async def _intercept_takeover_reply(
+        self,
+        text: str,
+        *,
+        started_at: float | None,
+        native: NativeVoiceTurn | None,
+        prestreamed: bool,
+    ) -> bool:
+        """Decide before consuming a prediction, touching a separate confirmation or recording a goal."""
+        if not getattr(self.s, "awaiting_resume_reply", False):
+            return False
+        if self.s.live is not self or self._closed or self._cancel_event.is_set():
+            return True
+        if not await self.s._handle_resume_reply(text, started_at=started_at):
+            await self.s._supersede_yield()
+            return False
+        try:
+            if native is not None and self.native_vad is not None:
+                if not native.cancel_event.is_set():
+                    await self.native_vad.abort_turn(native, "cancelled", preserve_goal=False)
+            elif prestreamed:
+                await self._retire_prestreamed_audio("cancelled")
+            if (
+                not self._closed
+                and not self.s.stopping
+                and not self._cancel_event.is_set()
+                and not self._has_queued_task()
+            ):
+                await self.s.label("Listening")
+            return True
+        finally:
+            self._busy = False
+
     async def _run_utterance(
         self,
         audio_pcm: bytes | None,
@@ -6285,12 +6366,22 @@ class QwenDirectLiveAgent:
                 "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
                 "Never repeat a previous action with an unknown result.]"
             )
+        if audio_pcm or text_input or native_vad_turn is not None:
+            transcript = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
+            if await self._intercept_takeover_reply(
+                user_note if text_input else transcript,
+                started_at=utterance_started_at,
+                native=native_vad_turn,
+                prestreamed=prestreamed_audio,
+            ):
+                return
         self._busy = True
         self._roi_reobserved_target = None
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
         self._cancel_idle_timer()
         turn_revoke_gen = self.context.revoke_generation
+        longform = _LongformAttempt()
 
         def _turn_write_gen() -> int:
             if self._memory_revoked or self.context.revoke_generation != turn_revoke_gen:
@@ -6855,10 +6946,39 @@ class QwenDirectLiveAgent:
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
         turn_dispatched_action = False
+        speech_label_revision: int | None = None
+        speech_label_owner = self._active_turn
+        speech_label_draws = 0
         zero_action_plain_reply = False
         hollow_unexecuted_done = False
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
+
+        def owns_speech_label() -> bool:
+            return (
+                speech_label_revision is not None
+                and self.s.ink_revision == speech_label_revision
+                and self._active_turn is speech_label_owner
+                and (self.s.live is self or self.s.live is None)
+            )
+
+        async def retract_speech_label() -> None:
+            nonlocal speech_label_revision
+            if owns_speech_label():
+                # A clear has no target ID. Withdraw this label once, without
+                # clearing a newer overlay or hiding the original stream error.
+                speech_label_revision = None
+                with suppress(Exception):
+                    await self.s.emit("ink.draw", shape="clear", params={})
+
+        def turn_has_acted() -> bool:
+            # Keep temporary labels in drawing telemetry, even after a clear,
+            # without treating them as evidence for a desktop completion claim.
+            return (
+                turn_dispatched_action
+                or self.stats["commands_dispatched"] > dispatched_at_turn_start
+                or self.stats["draws_emitted"] > draws_at_turn_start + speech_label_draws
+            )
 
         async def answer(text: str) -> None:
             # Keep the unverified-typing prefix whenever typing lacked both AX
@@ -7134,6 +7254,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        prepared_text_epoch = None
         turn_used_slow_brain = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
@@ -7242,18 +7363,28 @@ class QwenDirectLiveAgent:
                     return True
             return False
 
-        # The provider can outlive the task or its live connection. A cleared
-        # socket is expected after our own abort. A new socket is never ours.
+        # The long-form provider can outlive the task. A duplex pump (or its
+        # own prewarm) may also complete a cold handshake during generation.
         qa_task, qa_adapter = self._active_turn, self.adapter
         qa_ws = getattr(native_vad_turn, "session_ws", None) or turn_ws
         qa_handshake = getattr(qa_adapter, "_handshake_ws", None)
         qa_native = self.native_vad
+        qa_native_speech = getattr(qa_native, "active", None)
         qa_duplex, qa_epoch = self.duplex, getattr(self.duplex, "wire_epoch", None)
         qa_speech = getattr(qa_duplex, "active", None)
+        qa_wire_owner = (
+            qa_duplex.voice_owner(qa_speech, prestreamed=prestreamed_audio)
+            if isinstance(qa_duplex, QwenDuplex)
+            and qa_speech is not None
+            and isinstance(qa_adapter, QwenRealtimeAdapter)
+            else None
+        )
         qa_live, qa_text = getattr(self.s, "live", None), getattr(self.s, "_qwen_text_agent", None)
         qa_job = getattr(self.s, "job", None)
 
         def longform_socket_replaced() -> bool:
+            if qa_wire_owner is not None:
+                return not qa_wire_owner(longform.prediction_retired)
             ws = getattr(qa_adapter, "_ws", None)
             handshake = getattr(qa_adapter, "_handshake_ws", None)
             return (ws is not None and ws is not qa_ws) or (handshake is not None and handshake is not qa_handshake)
@@ -7266,6 +7397,7 @@ class QwenDirectLiveAgent:
                 and (not text_input or getattr(self.s, "_qwen_text_agent", None) is qa_text)
                 and (not text_input or getattr(self.s, "job", None) is qa_job)
                 and self.native_vad is qa_native
+                and getattr(qa_native, "active", None) is qa_native_speech
                 and self.duplex is qa_duplex
                 and getattr(qa_duplex, "active", None) is qa_speech
                 and not longform_socket_replaced()
@@ -7286,18 +7418,27 @@ class QwenDirectLiveAgent:
             return self._turn_block_reason(turn_authority)
 
         async def retire_longform_prediction() -> None:
+            if longform.prediction_retired or (native_vad_turn is None and not prestreamed_audio):
+                return
             if not owns_longform_request():
                 if active_native_turn is not None:
                     active_native_turn.cancel_event.set()
                     active_native_turn.stop_tx()
                 return
+            # Claim cleanup before the first await. An interruption during
+            # cleanup must not send the failure path back through it.
+            longform.prediction_retired = True
             clean = True
             try:
-                if active_native_turn is not None and qa_native is not None:
-                    await qa_native.abort_turn(active_native_turn, "slow_brain_qa")
-                elif native_vad_turn is not None and isinstance(qa_adapter, QwenRealtimeAdapter):
-                    await qa_adapter.discard_native_output(set(native_vad_turn.output_ids))
-                elif prestreamed_audio and getattr(qa_duplex, "wire_epoch", None) == qa_epoch:
+                if native_vad_turn is not None:
+                    if qa_native is None:
+                        native_vad_turn.cancel_event.set()
+                        native_vad_turn.stop_tx()
+                    elif active_native_turn is not None:
+                        await qa_native.abort_turn(active_native_turn, "slow_brain_qa")
+                    elif isinstance(qa_adapter, QwenRealtimeAdapter):
+                        await qa_adapter.discard_native_output(set(native_vad_turn.output_ids))
+                elif getattr(qa_duplex, "wire_epoch", None) == qa_epoch:
                     clean = await self._retire_prestreamed_audio("slow_brain_qa")
             except Exception:
                 clean = False
@@ -7313,12 +7454,16 @@ class QwenDirectLiveAgent:
             outcome = "cancelled"
             await retire_longform_prediction()
 
-        longform = _LongformAttempt(owns_request=owns_longform_request, on_cancel=cancel_longform)
+        longform.owns_request = owns_longform_request
+        longform.on_cancel = cancel_longform
+        longform.retire_prediction = retire_longform_prediction
 
         async def longform_failure() -> str | None:
             nonlocal turn_err
-            reason = longform_block_reason()
+            reason = longform_block_reason(aborted=longform.prediction_retired and active_native_turn is not None)
             if not reason:
+                if longform.prediction_retired:
+                    return "cancelled"
                 if active_native_turn is not None or not longform.any_draft_sent:
                     return None
                 if native_vad_turn is not None:
@@ -7685,6 +7830,13 @@ class QwenDirectLiveAgent:
                         generation=_turn_write_gen(),
                         turn_action_summaries=turn_action_summaries,
                     )
+                    if (
+                        qa_wire_owner is not None
+                        and is_slow_brain_qa_intent(slow_query)
+                        and not owns_longform_request()
+                    ):
+                        outcome = "cancelled"
+                        return
                     if slow_status == "none" and longform.query is not None:
                         failure = await longform_failure()
                         if failure:
@@ -8132,6 +8284,23 @@ class QwenDirectLiveAgent:
                                     else None
                                 )
                             )
+                            if (
+                                index == 0
+                                and not ws_retry_count
+                                and text_input
+                                and not spoken_fallback
+                                and not had_pending_confirm
+                                and not pending_options
+                                and not sensitive_intent
+                                and not interrupted
+                                and pending_pcm is None
+                                and not pending_prestreamed
+                                and next_tier == "cruise"
+                                and in_place_ws
+                                and self is getattr(self.s, "_qwen_text_agent", None)
+                                and isinstance(self.duplex, QwenDuplex)
+                            ):
+                                prepared_text_epoch = self.duplex.prepare_text(turn_authority, raw_frame)
                             scaled = await self._run_vision(
                                 scale_frame,
                                 raw_frame.jpeg,
@@ -8620,6 +8789,10 @@ class QwenDirectLiveAgent:
                             return True
                     return False
 
+                ink_foreground = self._ink_foreground()
+                deferred_label_id: int | None = None
+                draws_before_label = self.stats["draws_emitted"]
+
                 async def consume(
                     events,
                     *,
@@ -8651,7 +8824,9 @@ class QwenDirectLiveAgent:
                     step_has_verify_budget=step_has_verify_budget,
                     step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     _is_realtime_ws=is_realtime_ws,
+                    ink_foreground=ink_foreground,
                 ):
+                    nonlocal speech_label_revision, speech_label_draws, deferred_label_id, draws_before_label
                     nonlocal \
                         control, \
                         blocked_reason, \
@@ -8706,7 +8881,16 @@ class QwenDirectLiveAgent:
                             return
                         if ev.kind == "ready" and ev.command is not None and step_clock_marks["ready"] is None:
                             step_clock_marks["ready"] = time.monotonic()
-                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS:
+                        speech_ink = self.holding_input() and _speech_overlay_event(ev)
+                        if ev.kind == "begin" and ev.verb == "draw_label":
+                            # Speech can begin after this same line was previewed.
+                            draws_before_label = self.stats["draws_emitted"]
+                        if speech_ink and ev.verb == "draw_label":
+                            deferred_label_id = ev.action_id
+                        # A filler verdict can arrive between two fragments. Keep
+                        # the line bound to this view even after the hold ends.
+                        defer_label = ev.verb == "draw_label" and ev.action_id == deferred_label_id
+                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS and not speech_ink:
                             await self.wait_for_speech()
                         if _step_frame_discarded():
                             blocked_reason = "frame_held"
@@ -8791,7 +8975,7 @@ class QwenDirectLiveAgent:
                             replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
-                            if ev.verb not in _SPEECH_SAFE_VERBS and self.holding_input():
+                            if ev.verb not in _SPEECH_SAFE_VERBS and self.holding_input() and not speech_ink:
                                 await self.wait_for_speech()
                                 if control != "continue" or self._cancel_event.is_set() or _step_frame_discarded():
                                     return
@@ -8802,8 +8986,22 @@ class QwenDirectLiveAgent:
                                 crop_box=step_crop_box,
                                 crop_region=step_crop_region,
                                 crop_src_dim=step_crop_src_dim,
+                                defer_label=defer_label,
                             )
                             continue
+                        temporary_ink = defer_label or (ev.verb == "clear" and (speech_ink or owns_speech_label()))
+                        if defer_label:
+                            latest = self.s.ring.newest() or self._latest_frame
+                            if (
+                                latest is None
+                                or latest.meta.get("discarded")
+                                or not same_surface_geometry(raw_frame, latest)
+                                or self._ink_foreground() != ink_foreground
+                                or (self._opened and not self._target_valid())
+                            ):
+                                blocked_reason = "scope_changed"
+                                control = "cancelled"
+                                return
                         if (
                             step_crop_region is not None
                             and _is_roi_fullscreen_coord_echo(
@@ -9294,11 +9492,7 @@ class QwenDirectLiveAgent:
                                                 or (local_transcript or "")
                                             ).strip()
                                         ),
-                                        turn_acted=(
-                                            turn_dispatched_action
-                                            or self.stats["commands_dispatched"] > dispatched_at_turn_start
-                                            or self.stats["draws_emitted"] > draws_at_turn_start
-                                        ),
+                                        turn_acted=turn_has_acted(),
                                         readonly=readonly_intent,
                                     )
                                 )
@@ -9308,11 +9502,7 @@ class QwenDirectLiveAgent:
                                     or unverified_file_claim(hollow_violation)
                                     or (
                                         hollow_violation in ("action_claim", "unexecuted_intent", "promise")
-                                        and not (
-                                            turn_dispatched_action
-                                            or self.stats["commands_dispatched"] > dispatched_at_turn_start
-                                            or self.stats["draws_emitted"] > draws_at_turn_start
-                                        )
+                                        and not turn_has_acted()
                                         and not readonly_intent
                                     )
                                 )
@@ -9763,6 +9953,8 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
+                                if defer_label:
+                                    expected_revision = self.s.ink_revision + 1
                                 rcpt, control = await self._dispatch_dsl(
                                     cmd,
                                     raw_frame,
@@ -9794,6 +9986,12 @@ class QwenDirectLiveAgent:
                                     ),
                                     prior_recipient_selected=turn_recipient_selected,
                                 )
+                                if defer_label:
+                                    speech_label_draws += self.stats["draws_emitted"] - draws_before_label
+                                    if rcpt == "ok" and self.s.ink_revision == expected_revision:
+                                        speech_label_revision = expected_revision
+                                if cmd.verb == "clear" and rcpt == "ok":
+                                    speech_label_revision = None
                         is_own_floating = (
                             (rcpt == "own_floating_window" and control == "failed")
                             or (rcpt.endswith(":own_floating_window)") and control == "observe")
@@ -10122,7 +10320,7 @@ class QwenDirectLiveAgent:
                             )
                             if action_pixel_changed:
                                 step_pixel_changed = True
-                            if cmd.verb not in _SPEECH_SAFE_VERBS:
+                            if cmd.verb not in _SPEECH_SAFE_VERBS and not temporary_ink:
                                 turn_dispatched_action = True
                             self.context.remember_action(cmd.raw, rcpt)
                             safe_act = _summarize_action_for_turn_memory(cmd, sensitive_intent=sensitive_intent)
@@ -10457,6 +10655,8 @@ class QwenDirectLiveAgent:
                         query=step_recall_query,
                         frontmost_app=fg_step,
                     )
+                    if prepared_text_epoch is not None and index == 0 and not ws_retry_count:
+                        stream_kwargs["prepared_text_epoch"] = prepared_text_epoch
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -10583,6 +10783,7 @@ class QwenDirectLiveAgent:
                     if blocked_reason is None and (
                         self.adapter.last_telemetry.error or self.adapter.last_telemetry.cancelled
                     ):
+                        await retract_speech_label()
                         for cev in parser.cancel("model_error"):
                             if self.replay:
                                 self.replay.parsed(cev)
@@ -10727,6 +10928,7 @@ class QwenDirectLiveAgent:
                                 if (
                                     step_native_turn is not None
                                     and step_native_turn.output_ids
+                                    and not longform.prediction_retired
                                     and isinstance(self.adapter, QwenRealtimeAdapter)
                                 ):
                                     with suppress(Exception):
@@ -10851,7 +11053,54 @@ class QwenDirectLiveAgent:
                         )
                         _record_step_timing()
                         break
+                except TextScopeExpired:
+                    if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                        self.context._window_turns.pop()
+                    reason = self._turn_block_reason(turn_authority) or "scope_changed"
+                    if (
+                        reason == "cancelled"
+                        or self._active_turn is not asyncio.current_task()
+                        or self.s._qwen_text_agent is not self
+                        or self.s.live is not None
+                        or self.s._closed
+                    ):
+                        outcome = "cancelled"
+                        _record_step_timing()
+                        raise asyncio.CancelledError from None
+                    outcome = "error"
+                    turn_err = self.stats["last_error"] = reason
+                    if reason == "frame_held":
+                        await _reject_frame_held(clear_ink=False)
+                    else:
+                        await self._emit_action_failure(
+                            "共享范围或权限已变化，请确认当前画面后再试一次。", text_input=True
+                        )
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=turn_rec.step_id,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=step_tier,
+                        inspect_src=step_inspect_src,
+                        hires=step_hires,
+                        src=step_src,
+                        sent=step_sent,
+                        tiles=step_tiles,
+                        verbs=["none"],
+                        ctrl="cancelled",
+                        rcpt=[reason],
+                        err=reason,
+                        dur_ms=round((time.monotonic() - step_t0) * 1000),
+                    )
+                    _record_step_timing()
+                    break
                 except asyncio.CancelledError:
+                    if prepared_text_epoch is not None and index == 0:
+                        if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
+                            self.context._window_turns.pop()
+                        outcome = "cancelled"
                     if _turn_has_discarded_frame() and self.duplex is not None:
                         self.duplex.keep_live_connection = False
                     _log.info(
@@ -11182,11 +11431,7 @@ class QwenDirectLiveAgent:
                 raw_text = "".join(raw_chunks)
                 if not executed and not tel.error and not tel.cancelled and not self._cancel_event.is_set():
                     reply = plain_reply(raw_text)
-                    turn_acted = (
-                        turn_dispatched_action
-                        or self.stats["commands_dispatched"] > dispatched_at_turn_start
-                        or self.stats["draws_emitted"] > draws_at_turn_start
-                    )
+                    turn_acted = turn_has_acted()
                     if reply:
                         plain_goal = (
                             (user_note or "").strip()
@@ -11692,6 +11937,10 @@ class QwenDirectLiveAgent:
         finally:
             await self._release_held_keys()
             self.context.steering = prev_steering
+            # Uncommitted handshakes must retire even if the following history writes fail.
+            if prepared_text_epoch is not None and self.duplex is not None:
+                if self.duplex.transport.preparing_text(prepared_text_epoch):
+                    await self.duplex.transport.cancel(prepared_text_epoch, "text_abandoned")
             is_steering_barge = (
                 self._cancel_event.is_set()
                 and self._interrupt_reason == "voice_barge_in"
@@ -11800,6 +12049,7 @@ class QwenDirectLiveAgent:
                         self.adapter._pinned_voice_transcript = ""
             dialogue_authorized = (
                 not self._closed
+                and (not turn_used_slow_brain or not longform.query or qa_wire_owner is None or owns_longform_request())
                 and not self_quit_emitted
                 and not revoked_mid_turn
                 and not self._memory_revoked
@@ -11994,6 +12244,8 @@ class QwenDirectLiveAgent:
                     await self.s.label("Listening")
                 if self._cancel_event.is_set() and self._streaming_ink_active:
                     await self.s.emit("ink.draw", shape="clear", params={})
+                if status in ("error", "failed", "cancelled") or self._cancel_event.is_set():
+                    await retract_speech_label()
             finally:
                 self.context._turn_sensitive = False
                 self.context._turn_sensitive_secret = False

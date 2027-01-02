@@ -1332,6 +1332,32 @@ fn pending_tracker_enforces_bidirectional_discipline() {
 }
 
 #[test]
+fn takeover_questions_decode_without_approval_or_options() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("takeover_resume_cases.json");
+    for group in ["questions", "followups"] {
+        let questions = fixture[group].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        for (i, event) in questions.iter().enumerate() {
+            match BrainEvent::parse(&event.to_string()).unwrap() {
+                BrainEvent::Say(s) if i == 0 => {
+                    assert_eq!(s.kind.as_deref(), Some("question"));
+                    assert!(!s.text.is_empty() && s.options.is_none());
+                }
+                BrainEvent::LiveTranscript(t) if i == 1 => {
+                    assert_eq!(t.kind.as_deref(), Some("question"));
+                    assert_eq!(t.role, brain::Speaker::Agent);
+                    assert_eq!(t.is_final, Some(true));
+                    assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
+                }
+                _ => panic!("unexpected R-TAKE-24 question"),
+            }
+        }
+    }
+}
+
+#[test]
 fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
     let (client_end, mut peer) = mem_pair();
     let (backends, _handles) = fakes::backends();
@@ -1383,6 +1409,24 @@ fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
         receipt_ids.is_disjoint(&nack_ids),
         "receipt and NACK cmd_id sets must be strictly disjoint: receipts={receipt_ids:?}, nacks={nack_ids:?}"
     );
+}
+
+#[test]
+fn connection_durations_stay_out_of_both_transport_directions() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    // The Windows report filters these locally in the shared Python bridge.
+    let cases: Value = load_contract_json("realtime_connection_cases.json");
+    assert_eq!(cases["rule"], "R-TIME-13");
+    for group in ["accepted", "rejected"] {
+        let lines = cases[group].as_array().unwrap();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let text = line.as_str().unwrap();
+            assert!(BrainEvent::parse(text).is_err());
+            assert!(brain::Incoming::parse(text).is_err());
+        }
+    }
 }
 
 #[test]
@@ -1862,6 +1906,34 @@ fn windows_open_app_emits_opened_bundle_and_forces_client_state_sync() {
 }
 
 #[test]
+fn live_temporary_ink_respects_annotation_epoch_and_clears_only_the_overlay() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("live_ink_cases.json");
+    let events = fixture["events"].as_array().unwrap();
+    assert_eq!(fixture["interrupted_after_label"], json!(["text", "clear"]));
+    assert_eq!(events.len(), 2);
+    let BrainEvent::InkDraw(label) = BrainEvent::parse(&events[0].to_string()).unwrap() else {
+        panic!("expected a temporary ink label");
+    };
+    assert_eq!(label.shape, "text");
+    assert_eq!(label.coord_space.as_deref(), Some("norm_1000"));
+    assert_eq!(label.frame_seq, Some(1));
+    assert_eq!(label.params["text"], "这里");
+    let gate = FinalReviewGate::new();
+    assert!(gate.evaluate_annotation(label.frame_ts, None, label.epoch).is_allowed());
+    gate.record_interrupt(2.0, true);
+    assert!(!gate.evaluate_annotation(label.frame_ts, None, label.epoch).is_allowed());
+    let BrainEvent::InkDraw(clear) = BrainEvent::parse(&events[1].to_string()).unwrap() else {
+        panic!("expected an ink clear");
+    };
+    assert_eq!(
+        serde_json::to_value(clear).unwrap(),
+        json!({"shape":"clear","params":{}})
+    );
+}
+
+#[test]
 fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
     use freefall_protocol::{BrainEvent, brain::ClientEvent};
 
@@ -1934,7 +2006,13 @@ fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
 fn interrupted_longform_updates_are_not_final_answers() {
     let cases: Value = load_contract_json("live_longform_cases.json");
     assert_ne!(cases["draft"]["text"], cases["interruption"]["text"]);
-    for (name, expected_final) in [("draft", false), ("interruption", false), ("next_answer", true)] {
+    assert_eq!(cases["next_draft"]["text"], cases["next_answer"]["text"]);
+    for (name, expected_final) in [
+        ("draft", false),
+        ("interruption", false),
+        ("next_draft", false),
+        ("next_answer", true),
+    ] {
         let raw = json!({"type": "live.transcript", "data": cases[name]}).to_string();
         let freefall_protocol::BrainEvent::LiveTranscript(line) = freefall_protocol::BrainEvent::parse(&raw).unwrap()
         else {
