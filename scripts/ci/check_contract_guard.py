@@ -71,7 +71,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
-        "src/freefall/stardive/intent.py",  # Shared read-only intent
+        "src/freefall/stardive/intent.py",  # R-G2-08 shared review and action-value boundaries
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/stardive/readonly_guard.py",  # R-G2-08 read-only status checks
         "src/freefall/raixis_auth.py",
@@ -91,6 +91,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "app/Sources/FreefallCore/Safety.swift",
         "app/Sources/FreefallCore/EndpointIntegrity.swift",
         "app/Sources/FreefallCore/Disclosure.swift",
+        "app/Sources/FreefallCore/DiagnosticReport.swift",
         "app/Sources/FreefallCore/BrainLaunch.swift",
         "app/Sources/FreefallCore/OpenTarget.swift",
         "app/Sources/FreefallClient/ClientSession.swift",
@@ -114,6 +115,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/core/src/disclosure.rs",
         "clients/core/src/session.rs",
         "clients/core/src/cursor_aura.rs",
+        "clients/windows-app/bridge.py",
         "clients/windows/src/catalog.rs",
         "clients/windows/src/win/catalog.rs",
         "clients/windows/src/win/launch.rs",

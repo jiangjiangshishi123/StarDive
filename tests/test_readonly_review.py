@@ -54,6 +54,14 @@ def test_split_voice_review_keeps_no_input(parts):
     assert analyze_fragment_safety(*parts)[0]
 
 
+@pytest.mark.parametrize("text", _CASES["action_values"])
+def test_action_values_keep_their_meaning_at_every_voice_split(text):
+    assert not is_readonly_intent(text)
+    assert not analyze_fragment_safety(text)[0]
+    for pos in range(1, len(text)):
+        assert not analyze_fragment_safety(text[:pos], text[pos:])[0], pos
+
+
 @pytest.mark.parametrize(("parts", "readonly"), _CASES["fragments"])
 def test_split_voice_values_keep_their_role_and_independent_limits(parts, readonly):
     assert analyze_fragment_safety(*parts)[0] is readonly
@@ -151,6 +159,8 @@ def test_completed_native_voice_review_blocks_a_proposed_click(monkeypatch):
     [
         ("请核对信息，点击暂不操作。", True),
         ("请核对这些步骤并分别执行。", True),
+        ("请核对信息，点击底部的“暂不操作”按钮。", True),
+        ("请核对信息，点击底部的“暂不操作”按钮。别执行。", False),
         ("请核对是否已提交，不要执行。", False),
         ("请查看是否写入成功，不要再动。", False),
     ],

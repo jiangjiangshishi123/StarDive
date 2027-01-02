@@ -51,6 +51,26 @@
       }
     },
     {
+      "id": "CAP-DIAG-02",
+      "area": "lifecycle",
+      "rule": "R-TIME-13",
+      "summary": "One optional local record per accepted new realtime connection, with four monotonic durations only. Warm reconfiguration, reuse and failed or superseded handshakes produce no new record.",
+      "brain": {
+        "code": ["src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_realtime_connection_phases.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/DiagnosticReport.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/bridge.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_agent_trace.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-PRIM-01",
       "area": "primitives",
       "rule": "R-PLAN-03",
@@ -226,7 +246,7 @@
       "id": "CAP-SAFE-06",
       "area": "safety",
       "rule": "R-G2-08",
-      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. Compound words, clicked labels and quoted input retain their scope across fragments. Separate prohibitions and confirmation requirements remain in force.",
+      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. Compound words, selected labels and quoted input in either word order retain their scope across fragments. Questions about those values grant no authority. Separate prohibitions and confirmation requirements remain in force.",
       "brain": {
         "code": ["src/freefall/stardive/intent.py", "src/freefall/stardive/fast_lane.py", "src/freefall/stardive/readonly_guard.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
         "tests": ["tests/test_readonly_review.py", "tests/test_stardive_readonly.py"]
@@ -512,15 +532,21 @@
       "id": "CAP-UX-06",
       "area": "ux",
       "rule": "R-PROD-20",
-      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved.",
+      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved. During unresolved speech, only complete draw_label and bare clear may update the temporary overlay without authorizing input. On failure only the current owner may retract its still-visible temporary label.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/stardive/dsl.py"],
+        "tests": ["tests/test_live_speech_ink.py", "tests/test_fastbrain_speech_hold_bounds.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": [
+          "app/Sources/FreefallClient/ClientSession.swift",
           "app/Sources/FreefallClient/UI/Overlay.swift",
           "app/Sources/FreefallClient/UI/BuddyModel.swift",
           "app/Sources/FreefallApp/SettingsView.swift"
         ],
         "tests": [
+          "app/Tests/FreefallCoreTests/ClientContractTests.swift",
           "app/Tests/FreefallClientTests/PointerDispatchTests.swift",
           "app/Tests/FreefallClientTests/DrawClientTests.swift"
         ]
@@ -528,11 +554,13 @@
       "windows": {
         "status": "implemented",
         "code": [
+          "clients/core/src/session.rs",
           "clients/windows-app/src-tauri/src/session_host.rs",
           "clients/windows-app/ui/app.js",
           "clients/windows-app/ui/index.html"
         ],
         "tests": [
+          "clients/core/tests/client_contract.rs",
           "clients/windows-app/tests/settings.cjs",
           "tests/test_windows_parity_frontend_ux.py",
           "tests/test_client_contract.py"
@@ -543,20 +571,20 @@
       "id": "CAP-PROTO-04",
       "area": "protocol",
       "rule": "R-TAKE-24",
-      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with fail-closed missing-reason semantics so explicit stops never auto-resume after a 2s idle window.",
+      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with explicit stop precedence, fresh read-only scene checks after 2s idle, and run-bound clarification via say or live.transcript without approval. A running read-only job owns its errors and cancellation. Typed and final spoken replies require a fresh target, even after an affirmative.",
       "brain": {
-        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py"],
-        "tests": ["tests/test_agent_os_v2.py"]
+        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py", "src/freefall/stardive/intent.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
+        "tests": ["tests/test_agent_os_v2.py", "tests/test_takeover_resume.py", "tests/test_takeover_handoff.py"]
       },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/core/src/session.rs", "clients/core/src/cursor_aura.rs"],
-        "tests": ["clients/core/tests/spec.rs", "clients/core/src/cursor_aura.rs"]
+        "tests": ["clients/core/tests/spec.rs", "clients/core/tests/client_contract.rs", "clients/core/src/cursor_aura.rs"]
       }
     },
     {

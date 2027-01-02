@@ -141,35 +141,47 @@ _REVIEW_FOLLOWUP = re.compile(
     re.I,
 )
 _KEYBOARD_REQUEST = re.compile(r"(?:用|[通透][过過]|按)(?:[键鍵][盘盤]|快捷[键鍵]|[热熱][键鍵])")
-# 分别执行 and 识别动作 contain no prohibition. Keep 别执行 after a
-# completed noun or classifier (这部分, 那个), even without an ASR pause.
+# Match the word that modifies the action, never the final character
+# alone. A noun immediately before 别执行 (这部分, 那个, 年级, 误差)
+# still needs the prohibition even when ASR omits a pause.
 _COMPOUND_END = re.compile(
-    r"(?:(?<!部)分|(?<![这這那哪每几幾两兩一二三四五六七八九十\d])[个個]|[识識特类類区區性])"
+    r"(?:(?<!部)分|(?<![这這那哪每几幾两兩一二三四五六七八九十\d])[个個]|[识識特类類区區性]|"
+    r"(?:按(?:照)?|依[据據]?|根[据據]|各|同|不同)[级級]|[无無有]差)"
     r"[别別](?=[执執]行|操作|[动動]作)"
 )
-# Require an instruction boundary. A reported verb in 是否输入 or "check whether
-# they type" is not an instruction, and unpaired quotes do not establish a value.
+# A value must belong to an instruction in the same clause. A question
+# (是否输入) or an unmatched quote does not establish an operand.
 _QUOTED = r"""(?:“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|"[^"]*"|'[^']*')"""
+_INPUT_VERB = r"(?:[输輸填写寫键鍵]入|粘[贴貼]|貼上)"
 _ACTION_VALUE = re.compile(
     r"(?:^|[，,。.!！?？;；]|[请請]|[帮幫替]我|(?<!最)[后後]|再|[并並](?:且)?|\b(?:please|and|then)\s+)\s*"
-    r"(?:(?:[在往]\w{1,12}[框栏欄格区區][中里裡内內]?)?"
-    rf"(?:[输輸填写寫键鍵]入|粘[贴貼]|貼上|\b(?:type|write|paste)\b)\s*(?:[:：]\s*)?(?P<input>{_QUOTED})|"
-    rf"(?:[点點单單双雙][击擊](?:一下)?|按下|\bclick\b)\s*(?P<label>{_QUOTED}|[暂暫]不(?:操作|[执執]行)))",
+    r"(?:先|直接)?\s*"
+    rf"(?:[把将將]\s*(?P<operand>{_QUOTED})(?=\s*{_INPUT_VERB})|"
+    r"(?:[在往]\w{1,12}[框栏欄格区區][中里裡内內]?)?"
+    rf"(?:{_INPUT_VERB}|(?:[把将將]\w{{1,12}})?改[成为為]|\b(?:type(?:\s+in)?|write|paste)\b)"
+    rf"\s*(?:[:：]\s*)?(?P<input>{_QUOTED})|"
+    r"(?:[点點](?:[击擊选選])?|[单單双雙][击擊]|[选選][择擇]|按下|\b(?:click|select|press)\b(?:\s+the)?)"
+    r"(?:一下)?\s*(?:(?:\w{1,12}的|\w{0,8}(?:[上下左右][侧側方]|[上下]角|[里裡中内內]))\s*)?"
+    rf"(?P<label>{_QUOTED}|[暂暫]不(?:操作|[执執]行)))",
     re.I,
 )
 _CLAUSE_BREAKS = tuple("，,。.!！?？;；")
 
 
-def readonly_instruction(text: str) -> str:
-    """Keep action values and compound endings out of split prohibition checks."""
+def readonly_instruction(text: str, *, compounds: bool = True) -> str:
+    """Mask only the literal span in the copy used by the prohibition checks."""
 
     def mask(match: re.Match[str]) -> str:
-        value = match["input"] or match["label"]
+        value = match["operand"] or match["input"] or match["label"]
         if _WAIT_FOR_USER.search(value):
             return match[0]
+        # The operand ends the match even when the verb follows it (把“…”输入).
         return match[0][: -len(value)] + "#" * len(value)
 
-    return _COMPOUND_END.sub(lambda m: m[0][0] + "#", _ACTION_VALUE.sub(mask, text))
+    text = _ACTION_VALUE.sub(mask, text)
+    if compounds:
+        text = _COMPOUND_END.sub(lambda m: m[0][:-1] + "#", text)
+    return text
 
 
 def _is_no_action_review(text: str) -> bool:

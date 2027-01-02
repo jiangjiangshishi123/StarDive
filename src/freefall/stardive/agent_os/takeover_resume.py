@@ -5,6 +5,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.types import Frame
 
 
 class NackReason(str, Enum):
@@ -31,18 +36,71 @@ class MainCursorAuraState(str, Enum):
 
 def parse_nack_reason(scope: str | None, raw_reason: str | None) -> NackReason:
     """Fail-closed parser: missing or unknown reason NEVER triggers automatic 2s resume."""
-    if isinstance(raw_reason, str):
-        norm = raw_reason.strip().lower()
-        for member in NackReason:
-            if member.value == norm:
-                return member
-    scope_l = (scope or "").strip().lower()
-    if scope_l == "escape":
+    # Scope is authoritative for hard stops. A contradictory or malformed message
+    # must not convert escape, loss of permission, or a legacy stop into a yield.
+    if scope == "escape":
         return NackReason.ESCAPE
-    if scope_l == "permission":
+    if scope == "permission":
         return NackReason.PERMISSION
-    # Legacy clients omitting `reason` on `scope="user-input"` MUST fail closed to EXPLICIT_STOP.
+    if scope == "user-input" and isinstance(raw_reason, str):
+        try:
+            return NackReason(raw_reason)
+        except ValueError:
+            pass
     return NackReason.EXPLICIT_STOP
+
+
+@dataclass(frozen=True, repr=False)
+class ResumeTarget:
+    """Only a visible read-only scene. The wire cannot establish document identity."""
+
+    bundle: str
+    app: str | None
+    role: str
+    title: str
+    context: str | None
+
+    @classmethod
+    def from_state(cls, state: dict) -> ResumeTarget | None:
+        bundle, app, focus = (state.get(k) for k in ("frontmost_bundle", "frontmost_app", "ax_focus"))
+        if not isinstance(bundle, str) or not bundle.strip() or state.get("held") or state.get("frames_held"):
+            return None
+        if app is not None and (not isinstance(app, str) or not app.strip()):
+            return None
+        if not isinstance(focus, dict):
+            return None
+        role, title, context = (focus.get(k) for k in ("role", "title", "context"))
+        # No window ID is shared. Unknown and editable controls cannot establish
+        # that the user did not edit a document or change the insertion point.
+        if role not in ("AXButton", "AXStaticText", "AXLink", "AXImage", "button", "text", "link", "image"):
+            return None
+        if not isinstance(title, str) or not title.strip() or (context is not None and not isinstance(context, str)):
+            return None
+        return cls(bundle, app, role, title, context)
+
+
+@dataclass(repr=False)
+class YieldedRun:
+    run_id: int
+    goal: str
+    task_id: int | None
+    agent: QwenDirectLiveAgent | None
+    target: ResumeTarget | None
+    state_seq: int
+    after_seq: int
+    frame: Frame | None
+    interrupted_at: float | None
+    next_action_is_payment: bool
+    needs_instruction: bool
+    conflict_detected: bool = False
+
+
+@dataclass(frozen=True)
+class ResumeQuestion:
+    run_id: int
+    task_id: int | None
+    reason: str
+    asked_at: float
 
 
 @dataclass(frozen=True)
@@ -63,17 +121,15 @@ class TakeoverResumeController:
     1. Only `NackReason.USER_TAKEOVER` enters yield mode; `EXPLICIT_STOP`, `ESCAPE`, `SLEEP`,
        `PERMISSION`, or legacy missing reason enter hard `stopped` and NEVER auto-resume.
     2. Any human pointer/key activity resets the 2s countdown; >10s shows "你先用，我等着".
-    3. Before auto-resuming, three mandatory 'ask-first' checks run:
-       - conflicting human edit on the active target;
-       - target window closed or missing;
-       - next action is payment / financial transaction.
-       Any hit transitions to orange `ASKING` state instead of resuming.
+    3. A conflicting edit, unverified scene, payment or input requiring
+       fresh instructions transitions to ASKING. No answer grants authority.
     """
 
     def __init__(self, *, resume_idle_s: float = 2.0, long_yield_prompt_s: float = 10.0) -> None:
         self.resume_idle_s = max(0.1, float(resume_idle_s))
         self.long_yield_prompt_s = max(self.resume_idle_s, float(long_yield_prompt_s))
         self._mode: str = "idle"  # "idle" | "yielding" | "stopped" | "asking"
+        self.run_id = 0
         self._last_reason: NackReason | None = None
         self._yield_started_at: float = 0.0
         self._last_human_activity_at: float = 0.0
@@ -93,6 +149,7 @@ class TakeoverResumeController:
 
     def on_interrupt(self, reason: NackReason, *, now: float | None = None) -> ResumeDecision:
         ts = time.monotonic() if now is None else float(now)
+        self.run_id += 1
         self._last_reason = reason
         if reason == NackReason.USER_TAKEOVER:
             self._mode = "yielding"
@@ -124,6 +181,7 @@ class TakeoverResumeController:
 
     def explicit_resume(self) -> None:
         """User explicitly said '继续' to resume from stopped/asking state."""
+        self.run_id += 1
         self._mode = "idle"
         self._last_reason = None
         self._ask_question = ""
@@ -135,6 +193,7 @@ class TakeoverResumeController:
         conflict_detected: bool = False,
         target_window_missing: bool = False,
         next_action_is_payment: bool = False,
+        needs_instruction: bool = False,
     ) -> ResumeDecision:
         """Evaluate whether a yielded task should still wait, ask the user, or re-observe and resume."""
         ts = time.monotonic() if now is None else float(now)
@@ -159,34 +218,14 @@ class TakeoverResumeController:
                 countdown_progress=progress,
             )
 
-        # Mandatory 3 ask-first checks before auto-resuming.
-        if conflict_detected:
-            self._mode = "asking"
-            self._ask_question = "你刚才修改了正在处理的内容，和我原计划有冲突，要按你的改动继续吗？"
-            return ResumeDecision(
-                action="ask_user",
-                aura_state=MainCursorAuraState.ASKING,
-                message=self._ask_question,
-                ask_reason="conflicting_user_edit",
-            )
-        if target_window_missing:
-            self._mode = "asking"
-            self._ask_question = "刚才操作的窗口不见了，要重新打开还是先暂停？"
-            return ResumeDecision(
-                action="ask_user",
-                aura_state=MainCursorAuraState.ASKING,
-                message=self._ask_question,
-                ask_reason="target_window_missing",
-            )
         if next_action_is_payment:
-            self._mode = "asking"
-            self._ask_question = "下一步涉及支付或资金交易，确认后我再操作。"
-            return ResumeDecision(
-                action="ask_user",
-                aura_state=MainCursorAuraState.ASKING,
-                message=self._ask_question,
-                ask_reason="payment_confirmation_required",
-            )
+            return self.ask("payment_confirmation_required")
+        if conflict_detected:
+            return self.ask("conflicting_user_edit")
+        if target_window_missing:
+            return self.ask("target_window_missing")
+        if needs_instruction:
+            return self.ask("needs_instruction")
 
         self._mode = "idle"
         return ResumeDecision(
@@ -194,4 +233,20 @@ class TakeoverResumeController:
             aura_state=MainCursorAuraState.ACTING,
             message="重新观察屏幕并继续",
             countdown_progress=1.0,
+        )
+
+    def ask(self, reason: str) -> ResumeDecision:
+        """Clarification never grants authority to resume an input or approve a payment."""
+        self._mode = "asking"
+        self._ask_question = {
+            "payment_confirmation_required": "涉及支付，已暂停。接下来要查看什么？支付操作仍需单独确认。",
+            "conflicting_user_edit": "画面或焦点有变化，已暂停。接下来要在什么位置做什么？",
+            "target_window_missing": "暂时无法核对原窗口，已暂停。请切回目标窗口，再告诉我下一步要做什么。",
+            "needs_instruction": "已暂停，接下来要在哪个窗口做什么？请说明具体操作。",
+        }[reason]
+        return ResumeDecision(
+            action="ask_user",
+            aura_state=MainCursorAuraState.ASKING,
+            message=self._ask_question,
+            ask_reason=reason,
         )

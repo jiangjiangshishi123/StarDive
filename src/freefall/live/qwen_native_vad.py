@@ -145,7 +145,9 @@ def _readonly_fragments(parts: list[str]) -> list[str]:
     # original positions so a restriction outside a quoted value still wins.
     for separator in (" ", ""):
         joined = separator.join(parts)
-        instruction = readonly_instruction(joined)
+        # The synthetic space in 这部 + 分别执行 must not turn the end
+        # of 部分 into a separate word. Inspect compounds on the tight join.
+        instruction = readonly_instruction(joined, compounds=not separator or len(parts) == 1)
         if instruction != joined:
             fragments = []
             offset = 0
@@ -1278,6 +1280,7 @@ class QwenNativeVadDuplex:
                         prev.stop_tx()
                 a._interrupt_for_voice(stop=True)
             else:
+                a._stop_pending_resume()
                 a._checkpoint_paused = False
                 a._takeover_paused = False
                 a.context.clear_primary_goal()
@@ -2853,6 +2856,7 @@ class QwenNativeVadDuplex:
                 or bool(c.preempted_fragment)
                 or bool(getattr(a, "_pending_ask_options", ()))
                 or bool(getattr(a, "_awaiting_ask_reply", False))
+                or getattr(a.s, "awaiting_resume_reply", False)
             ):
                 read_extra["wait_for_transcript_s"] = 0.35
             c.reading_response = True
