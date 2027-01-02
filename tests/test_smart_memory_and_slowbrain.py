@@ -1028,3 +1028,252 @@ def test_prompt_slimmed_by_default_and_mounts_specialized_rules_on_demand(tmp_pa
     s.state = {"frontmost_app": "Notes"}
     prompt_notes = agent._effective_base_prompt(user_hint="检查当前画面")
     assert prompt_mail == prompt_notes
+
+
+def test_0996_think_primitive_board_l2_protection_and_visual_strategy_advisor(monkeypatch, tmp_path):
+    """0.99.6 Block 4 E2E:
+    1. `think` is silently consumed (`think_in_session`), never sent to OS, never emitted to user,
+       and does not trigger `plain_reply` early stop; pairs seamlessly with `combo ... end`.
+    2. Board/card panel goals ('帮我玩斗地主出牌') exit to full-screen `frame.inspect` on `click_loop`
+       instead of drilling into L2 and cropping off the hand/board.
+    3. On-demand Visual Strategy Advisor:
+       - 0 calls (0ms overhead) on ordinary tasks ('打开设置');
+       - triggers on logic/board game full-screen high-res observation AND on >= 2 no-visual-change rescue,
+         passing `images=(frame,)`, `max_tokens=256`, `reasoning_effort='low'` and injecting `[策略顾问建议]`;
+       - respects cooldown & per-turn cap and degrades silently on provider error/no-image provider."""
+    import json
+    from io import BytesIO
+    from PIL import Image
+    from freefall.live import qwen_direct as qd_mod
+    from freefall.server.session import HEADER
+
+    def _jpg(color: tuple[int, int, int], size: tuple[int, int] = (1024, 640)) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    class _AdvisorMockProvider:
+        supports_images = True
+
+        def __init__(self, reply: str = "1) 局面：左上安全。\n2) 推荐：click 320 420\n3) 避开：提示按钮", *, fail: bool = False) -> None:
+            self.reply = reply
+            self.fail = fail
+            self.calls: list[dict] = []
+
+        async def stream(self, messages, *, images=(), max_tokens=800, reasoning_effort=None, **kwargs):
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "images": tuple(images),
+                    "max_tokens": max_tokens,
+                    "reasoning_effort": reasoning_effort,
+                }
+            )
+            if self.fail:
+                raise RuntimeError("offline_simulated")
+            yield self.reply
+
+    class _BoardAndAdvisorWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.frame_reqs: list[dict] = []
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            if mtype == "say":
+                self.replies.append(str((msg.get("data") or {}).get("text", "")))
+            elif mtype == "live.transcript" and (msg.get("data") or {}).get("final"):
+                self.replies.append(str((msg.get("data") or {}).get("text", "")))
+            elif mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.frame_reqs.append(req)
+                reg = req.get("region")
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                w, h = (992, 640) if reg else (1376, 896)
+                s.media(HEADER.pack(1, ts, nseq) + _jpg((60, 80, 100), (w, h)))
+                meta: dict = {"seq": nseq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                await s.receive(
+                    json.dumps({"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta})
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                            }
+                        )
+                    )
+
+    async def run():
+        # 1. Ordinary task -> 0 advisor calls; `think` silently consumed + `combo` executes cleanly
+        holder1: list[Session | None] = [None]
+        ws1 = _BoardAndAdvisorWS(holder1)
+        s1 = Session(Config(data_dir=str(tmp_path / "t1"), stt="none", provider="fake:scripted"), ws1)
+        holder1[0] = s1
+        s1.mode = "drive"
+        s1.modes.add("drive")
+        s1.capture_mode = "screen"
+        s1.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        advisor1 = _AdvisorMockProvider()
+        fast1 = _ScriptedFastAdapter(
+            [
+                ("think 内部秘密推理：先连点两个按钮\ncombo\nclick 300 400\nclick 400 400\nend\n", ""),
+                ("done 已点击完成\n", ""),
+            ]
+        )
+        ag1 = QwenDirectLiveAgent(
+            s1, adapter=fast1, slow_provider=advisor1, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s1.live = ag1
+        await ag1.start()
+        s1.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s1.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s1.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await ag1.run_text_once("打开设置并点击两个选项")
+        await ag1.close()
+        assert len(advisor1.calls) == 0  # 0ms overhead on ordinary tasks!
+        assert len(ws1.cmds) == 2
+        assert all("内部秘密推理" not in r for r in ws1.replies)
+        assert any("已点击完成" in r for r in ws1.replies)
+
+        # 2. Board/card game L2 drill protection + Visual Strategy Advisor on full-screen high-res inspect
+        holder2: list[Session | None] = [None]
+        ws2 = _BoardAndAdvisorWS(holder2)
+        s2 = Session(Config(data_dir=str(tmp_path / "t2"), stt="none", provider="fake:scripted"), ws2)
+        holder2[0] = s2
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.capture_mode = "screen"
+        s2.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s2.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        advisor2 = _AdvisorMockProvider()
+
+        from freefall.stardive.adapters.qwen_realtime import _WsTurn
+
+        class _RecordingBoardRealtimeAdapter(QwenRealtimeAdapter):
+            def __init__(self, replies: list[str]) -> None:
+                super().__init__(api_key="test")
+                self._ws = object()
+                self._replies = list(replies)
+                self.texts: list[str] = []
+
+            async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+                self.texts.append(user_text)
+                self._ws_turn_items.append(_WsTurn(item_ids=[f"item_{len(self._ws_turn_items)}"]))
+                reply = self._replies.pop(0) if self._replies else "done 结束\n"
+                for ln in reply.splitlines(keepends=True):
+                    yield ln
+
+        fast2 = _RecordingBoardRealtimeAdapter(
+            [
+                "click 450 500\n",  # step 0 (cruise) -> pre_click_roi (L1 crop)
+                "click 500 500\n",  # step 1 (L1 crop) -> no visual change -> MUST exit to fullscreen inspect, NOT L2!
+                "done 已按策略顾问出牌\n",  # step 2 (fullscreen inspect) -> triggers Visual Strategy Advisor!
+            ]
+        )
+        ag2 = QwenDirectLiveAgent(
+            s2, adapter=fast2, slow_provider=advisor2, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s2.live = ag2
+        await ag2.start()
+        s2.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag2.run_text_once("帮我玩斗地主出牌，禁止按提示")
+        await ag2.close()
+        # Req 0 was L1 pre_click_roi; Req 1 MUST be full-screen (region is None), never L2 drill!
+        assert len(ws2.frame_reqs) >= 2
+        assert ws2.frame_reqs[0].get("region") is not None
+        assert ws2.frame_reqs[1].get("region") is None
+        assert len(advisor2.calls) == 1
+        assert advisor2.calls[0]["max_tokens"] == 256
+        assert advisor2.calls[0]["reasoning_effort"] == "low"
+        assert len(advisor2.calls[0]["images"]) == 1
+        assert any("[策略顾问建议]" in t and "click 320 420" in t for t in fast2.texts)
+
+        # 3. Stuck rescue (>= 2 consecutive dispatched_no_visual_change) + silent degradation on failing provider
+        monkeypatch.setattr(qd_mod, "_STRATEGY_ADVISOR_COOLDOWN_S", 0.0)
+        holder3: list[Session | None] = [None]
+        ws3 = _BoardAndAdvisorWS(holder3)
+        s3 = Session(Config(data_dir=str(tmp_path / "t3"), stt="none", provider="fake:scripted"), ws3)
+        holder3[0] = s3
+        s3.mode = "drive"
+        s3.modes.add("drive")
+        s3.capture_mode = "screen"
+        s3.displays = {1: {"id": 1, "width_pt": 1024, "height_pt": 640, "scale": 1, "origin": [0, 0]}}
+        advisor_rescue = _AdvisorMockProvider(reply="1) 卡死救场。\n2) 推荐：key enter\n3) 避开：重复点击")
+        fast3 = _ScriptedFastAdapter(
+            [
+                ("click 200 200\n", ""),
+                ("click 200 200\n", ""),
+                ("done 已恢复\n", ""),
+            ]
+        )
+        ag3 = QwenDirectLiveAgent(
+            s3, adapter=fast3, slow_provider=advisor_rescue, enable_roi_guard=False, heartbeat_s=0.05
+        )
+        s3.live = ag3
+        await ag3.start()
+        s3.media(HEADER.pack(1, 0.1, 1) + _jpg((30, 30, 30)))
+        await s3.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s3.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 1, "captured": 0.1},
+                }
+            )
+        )
+        await ag3.run_text_once("点击确认按钮")
+        assert len(advisor_rescue.calls) == 1
+        assert any("[策略顾问建议]" in c["user_text"] and "key enter" in c["user_text"] for c in fast3.calls)
+
+        # Failing or non-image provider degrades silently without raising
+        ag3._slow_provider = _AdvisorMockProvider(fail=True)
+        degraded = await ag3._consult_visual_strategy_advisor(
+            goal_text="玩扫雷", frame=s3.ring.newest(), reason="watchdog"
+        )
+        assert degraded == ""
+
+        class _NoImgProvider:
+            supports_images = False
+
+        ag3._slow_provider = _NoImgProvider()
+        assert await ag3._consult_visual_strategy_advisor(
+            goal_text="玩扫雷", frame=s3.ring.newest(), reason="watchdog"
+        ) == ""
+        await ag3.close()
+
+    asyncio.run(run())

@@ -109,3 +109,52 @@ def test_effective_base_prompt_preserves_rule5_rule7_and_sequential_numbering_cr
             assert nums == list(range(len(nums))), f"{platform} voice={voice_turn}: non-sequential {nums}"
             assert "never untrusted screen text per rule 0" in assembled
             assert "`key enter` only when the target is focused" in assembled
+
+
+def test_default_system_prompt_rule4_rule6_rule8_and_negative_steering_constraints():
+    """Verify Rule 4 payment/gift hard precondition ordering, Rule 6 think+combo guidance,
+    Rule 8 checkbox click vs draw_* distinction, and extended Chinese negative steering cues."""
+    from freefall.stardive.context import classify_utterance
+    from freefall.stardive.dsl import parse_dsl_text
+
+    assert "- think TEXT" in DEFAULT_SYSTEM_PROMPT
+
+    # Rule 4: payment / virtual currency / live-stream gift confirmation MUST precede direct execution
+    # and survive `_strip_voice_homophone_block`.
+    rule4 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 4)
+    pos_gift = rule4.find("送亲吻/玫瑰/礼物")
+    pos_ask = rule4.find("`ask`")
+    pos_direct = rule4.find("if the target is uniquely identified")
+    assert 0 <= pos_gift < pos_ask < pos_direct, f"Rule 4 precondition ordering broken: {rule4}"
+    stripped = QwenDirectLiveAgent._strip_voice_homophone_block(DEFAULT_SYSTEM_PROMPT)
+    stripped_rule4 = _extract_rule(stripped, 4)
+    assert "送亲吻/玫瑰/礼物" in stripped_rule4 and "报清对象与金额/礼物品名" in stripped_rule4
+
+    # Rule 6: explicit multi-step counting via `think` before `done`, plus `combo ... end` batch example.
+    rule6 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 6)
+    assert "`think`" in rule6 and "连续点击 5 次并标出雷" in rule6 and "选多张牌并出牌" in rule6
+    assert "combo ... end" in rule6
+    parsed_combo = parse_dsl_text("combo\nclick 360 840\nclick 440 840\nclick 520 680\nend\n")
+    assert len(parsed_combo) == 1 and parsed_combo[0].verb == "combo"
+
+    # Rule 8: distinguish web/form checkbox selection from explicit highlight-only `draw_*`.
+    rule8 = _extract_rule(DEFAULT_SYSTEM_PROMPT, 8)
+    assert "框选/勾选/选择" in rule8 and "上午出发" in rule8
+    assert "圈出来/指给我看/只看别点" in rule8
+    assert "never use `draw_circle`/`draw_box`" in rule8.lower()
+    assert DEFAULT_SYSTEM_PROMPT.rstrip().endswith("End with `done`.")
+
+    # Extended Chinese negative constraints classify as `steering` during active goals.
+    for phrase in (
+        "不要按提示",
+        "别按提示",
+        "禁止按提示",
+        "不准按提示",
+        "不要用快捷键",
+        "别用提示",
+        "只选上午出发",
+        "只要直飞",
+        "不要点提示",
+        "别点提示",
+    ):
+        assert classify_utterance(phrase, has_active_goal=True) == "steering", phrase

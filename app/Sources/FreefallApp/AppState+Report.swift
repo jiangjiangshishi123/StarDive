@@ -44,7 +44,8 @@ extension AppState {
             permissions: currentPermissions(now: now), lastTask: last,
             lastProblem: answerIsProblem ? answer : nil,
             mediaStats: mediaStats,
-            finalReviewStats: finalReviewStats)
+            finalReviewStats: finalReviewStats,
+            confirmations: confirmRisky)
     }
 
     private static let raixisSessionAccounts = ["RAIXIS_SESSION", "RAIXIS_TEST_SESSION"]

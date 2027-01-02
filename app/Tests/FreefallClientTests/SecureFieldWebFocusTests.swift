@@ -379,13 +379,12 @@ import FreefallCore
         #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .webArea(page: 3))
     }
 
-    /// N2: any read on the web path that fails (not merely absent) cannot
-    /// tell, so the frame is held.
+    /// N2: non-degradable reads on the web path that fail stay fail-closed (`.unknown` / `.noAccess`);
+    /// canvas/WebGL/cross-origin iframe reads on `focused(area)` / `caret(area)` degrade to `.webArea`
+    /// for whole-page `checkPage` verification ONLY when `!secureInput`, and stay `.unknown` under `secureInput`.
     @Test func anyFailedReadOnTheWebPathIsUnknown() {
-        let failures: [(String, (Tree) -> Void)] = [
-            ("page focus", { $0.focused[2] = .failed(.cannotComplete) }),
-            ("caret", { $0.caret[2] = .failed(.cannotComplete) }),
-            ("caret type", { $0.caret[2] = .failed(.illegalArgument) }),
+        let hardFailures: [(String, (Tree) -> Void)] = [
+            ("caret cannotComplete", { $0.caret[2] = .failed(.cannotComplete) }),
             ("children", { $0.children[2] = .failed(.cannotComplete) }),
             ("focused element's role", { t in t.focused[2] = .value(10); t.role[10] = .failed(.cannotComplete) }),
             ("caret element's parent", { t in t.caret[2] = .value(11); t.role[11] = .value("AXStaticText")
@@ -393,7 +392,7 @@ import FreefallCore
             ("parent's subrole", { t in t.caret[2] = .value(11); t.role[11] = .value("AXStaticText")
                 t.parent[11] = .value(12); t.role[12] = .value("AXGroup"); t.subrole[12] = .failed(.cannotComplete) }),
         ]
-        for (what, broken) in failures {
+        for (what, broken) in hardFailures {
             let t = page()
             broken(t)
             #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .unknown, "\(what)")
@@ -401,6 +400,34 @@ import FreefallCore
         let t = page()
         t.focused[2] = .failed(.apiDisabled)
         #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .noAccess)
+
+        // Degradable canvas/WebGL/cross-origin iframe errors degrade to .webArea(page: 2) when !secureInput,
+        // and stay strictly .unknown when secureInput == true.
+        let degradableFocusErrors: [AXError] = [.notImplemented, .cannotComplete, .invalidUIElement]
+        for err in degradableFocusErrors {
+            let open = page()
+            open.focused[2] = .failed(err)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), open.ops) == .webArea(page: 2), "focus \(err.rawValue)")
+
+            let secured = page()
+            secured.secureInput = true
+            secured.focused[2] = .failed(err)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), secured.ops) == .unknown, "secure focus \(err.rawValue)")
+        }
+
+        let degradableCaretErrors: [AXError] = [
+            .parameterizedAttributeUnsupported, .attributeUnsupported, .notImplemented, .noValue, .illegalArgument,
+        ]
+        for err in degradableCaretErrors {
+            let open = page()
+            open.caret[2] = .failed(err)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), open.ops) == .webArea(page: 2), "caret \(err.rawValue)")
+
+            let secured = page()
+            secured.secureInput = true
+            secured.caret[2] = .failed(err)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), secured.ops) == .unknown, "secure caret \(err.rawValue)")
+        }
     }
 
     /// A page with no children: its web content is not exposed (the
@@ -570,13 +597,88 @@ import FreefallCore
         #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
     }
 
-    @Test func framesNestedPastTheLimitAreUnknown() {
+    @Test func framesNestedPastTheLimitDegradeToPageCheckUnlessSecureInput() {
         let t = page()
         for id in 2..<8 {
             t.role[id] = .value("AXWebArea")
             t.focused[id] = .value(id + 1)
         }
-        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .unknown)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .webArea(page: 6))
+
+        let secured = page()
+        secured.secureInput = true
+        for id in 2..<8 {
+            secured.role[id] = .value("AXWebArea")
+            secured.focused[id] = .value(id + 1)
+        }
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), secured.ops) == .unknown)
+    }
+
+    @Test func singleDisplaySkipsCrossDisplayWindowFrameIPCsAndBatchesRoleSubrole() {
+        let t = Tree()
+        t.focused[1] = .value(10)
+        t.field(10, secure: false)
+        var windowFrameCalls = 0
+        var frameCalls = 0
+        var batchCalls = 0
+        var ops = t.ops
+        ops.displayCount = { 1 }
+        ops.windowFrame = { _ in windowFrameCalls += 1; return .value(CGRect(x: 0, y: 0, width: 1440, height: 900)) }
+        ops.frame = { _ in frameCalls += 1; return .value(Self.box) }
+        ops.roleAndSubrole = { id in
+            batchCalls += 1
+            return (t.role[id] ?? .absent, t.subrole[id] ?? .absent)
+        }
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        #expect(SecureFieldMask.focusedField(.screen(front: 1, display: display), ops) == .none)
+        #expect(windowFrameCalls == 0 && frameCalls == 0 && batchCalls == 1)
+
+        // Multi-display keeps cross-display isolation intact.
+        ops.displayCount = { 2 }
+        ops.windowFrame = { _ in windowFrameCalls += 1; return .value(CGRect(x: 2000, y: 0, width: 1440, height: 900)) }
+        #expect(SecureFieldMask.focusedField(.screen(front: 1, display: display), ops) == .none)
+        #expect(windowFrameCalls == 1)
+    }
+
+    @Test func checkPageSkipsTransientInvalidUIElementChildrenButFailsClosedOnRootOrTimeout() {
+        // 1) Tree-walk path: transient destroyed child (.invalidUIElement) is skipped cleanly.
+        let t = page()
+        t.kids[2] = .value([3, 4, 5])
+        t.role[3] = .failed(.invalidUIElement)
+        t.role[4] = .value("AXGroup")
+        t.kids[4] = .failed(.invalidUIElement)
+        t.role[5] = .value("AXGroup")
+        t.kids[5] = .value([])
+        #expect(SecureFieldMask.checkPage(2, t.ops) == .clean)
+
+        // A sibling password field is still detected even if another child was destroyed.
+        t.kids[5] = .value([10])
+        t.field(10, secure: true)
+        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
+
+        // Root invalidation, timeout (.cannotComplete), or apiDisabled ALWAYS stays .failed.
+        let rootInvalid = page()
+        rootInvalid.role[2] = .failed(.invalidUIElement)
+        #expect(SecureFieldMask.checkPage(2, rootInvalid.ops) == .failed)
+
+        let childTimeout = page()
+        childTimeout.kids[2] = .value([3])
+        childTimeout.role[3] = .failed(.cannotComplete)
+        #expect(SecureFieldMask.checkPage(2, childTimeout.ops) == .failed)
+
+        let childApiOff = page()
+        childApiOff.kids[2] = .value([3])
+        childApiOff.role[3] = .failed(.apiDisabled)
+        #expect(SecureFieldMask.checkPage(2, childApiOff.ops) == .failed)
+
+        // 2) Search predicate path: transient destroyed match (.invalidUIElement) is skipped, timeout fails.
+        let searchTree = page()
+        searchTree.search[2] = .value([10, 11])
+        searchTree.role[10] = .failed(.invalidUIElement)
+        searchTree.field(11, secure: false)
+        #expect(SecureFieldMask.checkPage(2, searchTree.ops) == .clean)
+        searchTree.role[10] = .failed(.cannotComplete)
+        #expect(SecureFieldMask.checkPage(2, searchTree.ops) == .failed)
     }
 
     @Test func aNonWebFocusIsNeverAskedForACaret() {
@@ -602,6 +704,7 @@ import FreefallCore
         let c = Clock()
         m.now = { c.t }
         m.trusted = { true }
+        m.isSecureInput = { false }
         m.background = { c.queued.append($0) }
         m.focused = { _ in .webArea(page: page) }
         m.scan = { _ in .init(rects: [CGRect(x: 1, y: 2, width: 30, height: 10)]) }  // another field of the app
@@ -625,26 +728,74 @@ import FreefallCore
         let (m, c) = mask()
         _ = m.verdict(.screen(front: 42))
         runAll(c)
-        c.t = 0.6
+        c.t = 1.0
         _ = m.verdict(.screen(front: 42))
         runAll(c)
-        #expect(c.checked == [2])  // fresh (< pageRefresh 1.0s): not checked again
-        c.t = 1.1
+        #expect(c.checked == [2])  // fresh (< pageRefresh 1.5s): not checked again
+        c.t = 1.6
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held while re-checked"); return }
         #expect(c.checked == [2])
         runAll(c)
         #expect(c.checked == [2, 2])  // checked again in the background
-        // A verified-clean check stays valid through pageTTL (3.0s) and holds once older than pageTTL.
+        // A verified-clean check stays valid through pageTTL (5.0s) and holds once older than pageTTL.
         let (late, lc) = mask()
         _ = late.verdict(.screen(front: 42))
         runAll(lc)
-        lc.t = 1.1
+        lc.t = 1.6
         _ = late.verdict(.screen(front: 42))
         lc.queued.removeAll()  // the re-check never comes back
-        lc.t = 2.5
+        lc.t = 4.5
         guard case .mask = late.verdict(.screen(front: 42)) else { Issue.record("held before pageTTL expiry"); return }
-        lc.t = 3.1
+        lc.t = 5.1
         #expect(late.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(late.lastHoldDetail == .webPageExpired)
+    }
+
+    @Test func cleanPageCacheInvalidatesImmediatelyOnSecureInputOrFocusLeave() {
+        var currentFocus: SecureFieldMask.FocusedField = .webArea(page: 2)
+        var secureNow = false
+        let (m, c) = mask()
+        m.focused = { _ in currentFocus }
+        m.isSecureInput = { secureNow }
+
+        // Establish a fresh clean cache for page 2.
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        runAll(c)
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean page"); return }
+
+        // 1) Turning on Secure Input immediately invalidates cache and holds at 0 ms.
+        secureNow = true
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(m.lastHoldDetail == .secureInput)
+        secureNow = false
+        // Cache was invalidated -> requires fresh checkPage before flowing again.
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        runAll(c)
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected recovery after fresh check"); return }
+
+        // 2) Focus leaving the page (.none) immediately invalidates the page's clean cache.
+        currentFocus = .none
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected plain focus to flow"); return }
+        currentFocus = .webArea(page: 2)
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(m.lastHoldDetail == .webPageUnchecked)
+    }
+
+    @MainActor @Test func heldFramesLogsSanitizedDetailSubreason() {
+        var cfg = SessionConfig()
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        defer { session.close() }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("hold-detail-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let store = ClientLogStore(logURL: logDir.appendingPathComponent("client.log"), maxFileBytes: 64 * 1024, keepRotations: 2, mirrorToOSLog: false)
+        session.logger = store
+        session.heldFrames(.focusedUnknown, since: 1.0, detail: .proberTimeout)
+        session.heldFrames(.webFieldUnknown, since: 2.0, detail: .secureInput)
+        let joined = store.logsForReport().map(\.text).joined(separator: "\n")
+        #expect(joined.contains("frames held reason=focusedUnknown detail=prober_timeout"))
+        #expect(joined.contains("frames held reason=webFieldUnknown detail=secure_input"))
     }
 
     @Test func eachPageCheckOutcomeHolds() {

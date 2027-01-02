@@ -3642,7 +3642,7 @@ def test_roi_anti_inflation_generic_slice_cap_and_no_change_fullscreen_exit(monk
                         meta["diff_tiles"] = []
                         meta["diff_tile_overflow"] = False
                     else:
-                        meta["diff_tiles"] = [[360, 64, 180, 12, 10]]
+                        meta["diff_tiles"] = [[360, 640, 180, 32, 20]]
                         meta["diff_tile_overflow"] = False
                     await s.receive(
                         json.dumps(

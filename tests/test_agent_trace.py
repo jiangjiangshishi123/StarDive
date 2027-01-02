@@ -586,6 +586,24 @@ def test_agent_trace_supports_roi_combo_timed_keys_cancel_why_and_barge_counters
         assert "barge=3 barge_abs=1 barge_abt=2 barge_coa=0" in turn_line
         assert sanitize_agent_trace_line(turn_line) == turn_line
 
+    session_end_line = format_agent_trace(
+        ts="2026-12-26T06:00:03Z",
+        agent="stardive",
+        sid="a1b2c3d4",
+        ev="session_end",
+        mode="drive",
+        turns=2,
+        steps=4,
+        barge=1,
+        barge_abs=3,
+        barge_abt=1,
+        barge_coa=0,
+        idle_ff=5,
+        ws_roll=1,
+    )
+    assert "barge_coa=0 idle_ff=5 ws_roll=1" in session_end_line
+    assert sanitize_agent_trace_line(session_end_line) == session_end_line
+
     for verb in ("combo", "timed_keys", "hold_key", "release_key", "hold", "release"):
         assert verb in VERBS
     for rcpt in (
@@ -627,6 +645,8 @@ def test_agent_trace_supports_roi_combo_timed_keys_cancel_why_and_barge_counters
         "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_abs=notanint",
         "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_abt=-1",
         "agent.trace ts=2026-12-26T06:00:02Z agent=stardive ev=turn_end barge_coa=abc",
+        "agent.trace ts=2026-12-26T06:00:03Z agent=stardive ev=session_end idle_ff=-1",
+        "agent.trace ts=2026-12-26T06:00:03Z agent=stardive ev=session_end idle_ff=notanint",
     ):
         assert sanitize_agent_trace_line(bad) is None, bad
 

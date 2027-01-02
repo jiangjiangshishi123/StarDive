@@ -43,7 +43,7 @@ _PAGE_VISIT_LIMIT = 64
 _VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
-_INTERNAL_VERBS = frozenset({"note", "task", "vfs_patch"})
+_INTERNAL_VERBS = frozenset({"note", "task", "vfs_patch", "think"})
 _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 _INTERACTIVE_CONTROL_KEYS = frozenset(
     {
@@ -884,14 +884,15 @@ class TaskProgress:
         click_points: Sequence[tuple[int, int]],
         *,
         frame_size: tuple[int, int] | None = None,
+        k1_threshold: int = 4,
     ) -> bool:
         """Detect short repeating click coordinate loops (k=1..4) across small local UI updates.
 
         Full-screen JPEG hashes vary on every live desktop frame due to cursor position,
         clock ticks, or overlay animations; tracking the click trajectory catches both
-        single-point repeat hammering (k=1: >=4 consecutive clicks on the same spot,
-        while allowing up to 3 legitimate stepper clicks such as zoom/volume x3) and
-        multi-button misclick-and-clear loops (k=2..4).
+        single-point repeat hammering (k=1: >=4 consecutive clicks on the same spot when
+        strong local evidence is present, or >=3 when strong_visual_evidence is False)
+        and multi-button misclick-and-clear loops (k=2..4).
         When frame dimensions are known, physical `AVOID_RADIUS_PX` prevents adjacent dense
         high-DPI controls from being merged as the same button.
         """
@@ -903,8 +904,11 @@ class TaskProgress:
         n = len(trail)
         if len(sizes) != n:
             sizes = [None] * max(0, n - len(sizes)) + sizes[-n:]
-        # Period k=1: >=4 consecutive clicks on the exact same spot without coarse screen progress.
-        if n >= 4 and all(_click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in (n - 4, n - 3, n - 2)):
+        # Period k=1: >=k1_threshold consecutive clicks on the exact same spot without coarse screen progress.
+        eff_k1 = max(2, int(k1_threshold))
+        if n >= eff_k1 and all(
+            _click_pts_near(trail[-1], trail[i], sizes[-1], sizes[i]) for i in range(n - eff_k1, n - 1)
+        ):
             return True
         # Period k=2..4: a multi-button sequence repeated twice back-to-back.
         for period in (2, 3, 4):
@@ -972,6 +976,7 @@ class TaskProgress:
         vfs_write_committed: bool = False,
         verified_write: bool = False,
         verified_pixel_change: bool = False,
+        strong_visual_evidence: bool | None = None,
         click_points: Sequence[tuple[int, int]] = (),
         click_frame_size: tuple[int, int] | None = None,
         had_failure: bool = False,
@@ -979,6 +984,8 @@ class TaskProgress:
     ) -> StepOutcomeVerdict:
         """Assess one completed step and update progress-driven stall budget."""
         norm_verbs = tuple(v for v in verbs if v)
+        effective_verbs = tuple(v for v in norm_verbs if v != "think") or norm_verbs
+        weak_visual_only = strong_visual_evidence is False
         pkey = _normalize_page_key(page_key)
         self._ring_step_seq += 1
 
@@ -1028,7 +1035,7 @@ class TaskProgress:
                 verb in _INTERNAL_VERBS
                 or verb in ("ui", "move", "clear")
                 or verb.startswith("draw_")
-                or status in ("note_in_session", "note_duplicate", "ui_ok", "ignored")
+                or status in ("note_in_session", "note_duplicate", "think_in_session", "ui_ok", "ignored")
             )
 
         replan = (
@@ -1042,6 +1049,8 @@ class TaskProgress:
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
+            if not self._last_page_key[0] and pkey[0]:
+                self._last_page_key = pkey
             if replan:
                 self.consecutive_obs = 0
                 self.consecutive_replans += 1
@@ -1066,11 +1075,11 @@ class TaskProgress:
 
         self.action_steps += 1
         self.consecutive_obs = 0
-        self.consecutive_replans = 0
 
-        # Case 1: Pure internal step (`note` / `task` / `vfs_patch` only, no external desktop action).
+        # Case 1: Pure internal step (`note` / `task` / `vfs_patch` / `think` only, no external desktop action).
         if norm_verbs and all(v in _INTERNAL_VERBS for v in norm_verbs):
             if vfs_write_committed and self.consecutive_internal < DEFAULT_MAX_CONSECUTIVE_VFS_WRITES:
+                self.consecutive_replans = 0
                 self.consecutive_internal += 1
                 self.consecutive_same_action = 0
                 self.consecutive_stalled_same_action = 0
@@ -1083,6 +1092,7 @@ class TaskProgress:
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             if novel_note_written and self.consecutive_internal == 0 and self.had_external_since_note:
+                self.consecutive_replans = 0
                 self.consecutive_internal = 1
                 self.had_external_since_note = False
                 self.consecutive_same_action = 0
@@ -1114,7 +1124,8 @@ class TaskProgress:
 
         no_visual_change = "dispatched_no_visual_change" in statuses
 
-        # Case 3: Pure wait step.
+        # Case 3: Pure wait step. Interleaved `wait` must NOT clear `consecutive_replans`
+        # unless the page genuinely changed, so `replan -> wait -> replan` loops still trip `replan_loop`.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
             self.consecutive_waits += 1
             self.consecutive_same_action = 0
@@ -1131,6 +1142,7 @@ class TaskProgress:
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             if page_changed:
+                self.consecutive_replans = 0
                 self.consecutive_waits = 0
                 self.consecutive_stalled_waits = 0
                 self._action_sig_trail.clear()
@@ -1234,6 +1246,7 @@ class TaskProgress:
             )
 
         # Case 4: External acting step (click/type/key/scroll/drag/open/move/overlay).
+        self.consecutive_replans = 0
         self.consecutive_waits = 0
         self.consecutive_stalled_waits = 0
         self.consecutive_internal = 0
@@ -1303,8 +1316,8 @@ class TaskProgress:
             # establish progress when the client acknowledged delivery without an effect.
             background_animation = coarse_changed and no_visual_change
             changed = verified_pixel_change or (coarse_changed and not no_visual_change)
-            is_pure_click_step = bool(norm_verbs) and all(v in _CLICK_VERBS for v in norm_verbs)
-            is_interactive_control = _is_interactive_control_step(norm_verbs, action_signatures, receipts)
+            is_pure_click_step = bool(effective_verbs) and all(v in _CLICK_VERBS for v in effective_verbs)
+            is_interactive_control = _is_interactive_control_step(effective_verbs, action_signatures, receipts)
             localized_area_change = _frame_stalled(
                 before_jpeg,
                 after_jpeg,
@@ -1395,6 +1408,7 @@ class TaskProgress:
                 is_pure_click_step
                 and small_local_change
                 and verified_pixel_change
+                and not weak_visual_only
                 and not no_visual_change
                 and not background_animation
                 and not no_progress
@@ -1457,6 +1471,7 @@ class TaskProgress:
             elif (
                 not no_progress
                 and small_local_change
+                and not weak_visual_only
                 and click_points
                 and self._watchdog_fired
                 and self._watchdog_reason == "same_zone_click"
@@ -1474,7 +1489,7 @@ class TaskProgress:
                     self.consecutive_stalled_same_action = 1 if stalled_or_local else 0
             elif no_progress and click_points:
                 self._append_small_clicks(click_points, click_frame_size)
-            if norm_verbs == ("scroll",) and no_progress:
+            if effective_verbs == ("scroll",) and no_progress:
                 # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
                 # fail fast instead of burning full scroll budget.
                 stall_delta = 1.5
@@ -1546,7 +1561,9 @@ class TaskProgress:
                     zone.first_hit_charged = stall_delta
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(
-                    click_points, frame_size=click_frame_size
+                    click_points,
+                    frame_size=click_frame_size,
+                    k1_threshold=3 if weak_visual_only else 4,
                 ):
                     stall_delta = 2.0
                     self.stall_score += stall_delta
@@ -1605,6 +1622,30 @@ class TaskProgress:
                     stall_delta = 1.5
                     self.stall_score += stall_delta
                     self.stall_reason = "localized_click_thrash"
+                elif (
+                    is_pure_click_step
+                    and small_local_change
+                    and weak_visual_only
+                    and not page_changed
+                    and not novel_note_written
+                    and not vfs_write_committed
+                    and (
+                        self._watchdog_fired
+                        or (
+                            self.stall_score > 0.0
+                            and bool(click_points)
+                            and previous_click is not None
+                            and (click_points[-1][0] - previous_click[0]) ** 2
+                            + (click_points[-1][1] - previous_click[1]) ** 2
+                            <= 64 * 64
+                        )
+                    )
+                ):
+                    # Post-Watchdog (or already-stalled slight coordinate drift) click with only
+                    # weak remote visual evidence (e.g. distant timer tick): never clear stall_score.
+                    stall_delta = 1.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = self.stall_reason or "no_progress"
                 else:
                     self.stall_score = 0.0
                     self.stall_reason = ""
@@ -1760,6 +1801,7 @@ class TaskProgress:
         frame_luma: bytes | None = None,
         after_luma: bytes | None = None,
         verified_pixel_change: bool = False,
+        strong_visual_evidence: bool | None = None,
     ) -> ClickZoneState | None:
         """Track click/double_click/right_click outcomes inside a 16px pixel radius."""
         if action.verb not in _CLICK_VERBS:
@@ -1769,7 +1811,7 @@ class TaskProgress:
         y_norm = int(action.args["y"])
 
         receipt = _receipt_status(receipt)
-        if not failed and verified_pixel_change:
+        if not failed and verified_pixel_change and (strong_visual_evidence is not False):
             self.click_zones.clear()
             return None
 

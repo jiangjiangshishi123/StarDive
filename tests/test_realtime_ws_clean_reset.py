@@ -1215,9 +1215,9 @@ def test_continuous_barge_in_option_c_and_safety_invariants(monkeypatch):
             await _until(lambda: any(e["type"] == "response.create" for e in peer1.sent))
             assert agent._busy is True
 
-            # 100ms onset -> HOLD engages immediately!
+            # 100ms (5 frames) short pulse must NOT prematurely engage HOLD (< 160ms barge_in_ready).
             await mic.feed(5, VOICE)
-            assert agent.holding_input() is True
+            assert agent.holding_input() is False
             # 3 scattered 20ms blips separated by 100ms silences -> total voiced_ms=160,
             # but continuous streak resets at 80ms so barge_in_ready() stays False!
             await mic.feed(5, SILENCE)
@@ -1226,6 +1226,7 @@ def test_continuous_barge_in_option_c_and_safety_invariants(monkeypatch):
             await mic.feed(1, VOICE)
             await mic.feed(5, SILENCE)
             await mic.feed(1, VOICE)
+            assert agent.holding_input() is False
             await mic.feed(14, SILENCE)
             await _until(lambda: agent.native_vad.current is None and not agent.holding_input())
 
@@ -1721,12 +1722,18 @@ def test_round2_codex_adversarial_regressions(monkeypatch):
             vad_trigger_audio_bytes=3200,
         )
         async with _native_live(monkeypatch, [peer_wd], client=client_wd) as (agent, _, mic, _dial):
+            async def _wd_probe(_pcm: bytes) -> str:
+                return "嗯"
+
+            agent.native_vad._busy_probe_transcriber = _wd_probe
             await mic.feed(12, VOICE)
             await _until(lambda: any(e["type"] == "response.create" for e in peer_wd.sent))
-            # 100ms voiced (< 160ms), then mic completely stops sending packets!
+            # 100ms (5 frames) short pulse does NOT engage HOLD yet; 160ms (8 frames) meets barge_in_ready -> HOLD engages!
             await mic.feed(5, VOICE)
+            assert agent.holding_input() is False
+            await mic.feed(3, VOICE)
             assert agent.holding_input() is True
-            # Independent watchdog unlocks HOLD within ~0.08s without any more packets!
+            # Mic completely stops sending packets -> independent watchdog unlocks HOLD within ~0.08s!
             await _until(lambda: not agent.holding_input(), timeout_s=1.0)
             hold_wd.set()
             await _until(lambda: client_wd.answers == ["正常结束"] and not agent._busy)
@@ -2614,5 +2621,214 @@ def test_slow_brain_running_voice_steer_and_abort_via_busy_probe(monkeypatch):
 
             agent.s._active_slow_brain_task = None
             agent._busy = False
+
+    asyncio.run(run())
+
+
+def test_0996_live_gift_sensitivity_sticky_context_escalation_and_dynamic_hint(monkeypatch):
+    """0.99.6 Block 1 E2E:
+    1. First voice turn '去抖音直播间给美女送亲吻' immediately sets `sensitive_intent=True` on step 0,
+       records zero-raw-text `_recent_sensitive_kind='spend'` (TTL 120s), keeps static `system_prompt`
+       byte-identical (zero Prefix Cache break), and injects `_SPEND_SENSITIVE_HINT` in dynamic user hint.
+    2. Follow-up short deictic turn ('点这个') within 120s inherits `sensitive_intent=True` + spend hint.
+    3. Foreground `s.state` live-room context escalates '送这个'/'刷一个' to `sensitive_intent=True`.
+    4. Explicit switch to unrelated new task ('去帮我订去云南的机票') clears `_recent_sensitive_kind`."""
+
+    async def run():
+        seen_steps: list[dict] = []
+
+        class _SensitiveInspectClient(_RecordingClient):
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "computer.commands":
+                    for item in (msg.get("data") or {}).get("cmds") or []:
+                        seen_steps.append(dict(item))
+                await super().send(raw)
+
+        client1 = _SensitiveInspectClient("success")
+        peer1 = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "去抖音直播间给美女送亲吻", "reply": "click 500 500\n"},
+                {"transcript": "点这个", "reply": "click 600 600\n"},
+            ],
+            manual_replies=[
+                "ask 确认要给主播赠送亲吻礼物（消耗抖币）吗？ | 确认赠送 | 取消\n",
+                "done 已停下等待确认\n",
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, _dial):
+            base_sys_prompt = agent.context.system_prompt
+            # Turn 1: live-stream gift voice turn
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 1 and agent.turn is not None and agent.turn.done())
+
+            assert agent._recent_sensitive_kind == "spend"
+            assert agent._recent_sensitive_until > 0.0
+            # Static system prompt never mutated (Prefix Cache preserved!)
+            assert agent.context.system_prompt == base_sys_prompt
+            # Raw sensitive transcript never persisted into active/pinned goal
+            assert "送亲吻" not in (agent.context.active_primary_goal_text or "")
+            assert "送亲吻" not in (agent.adapter._active_voice_goal or "")
+            assert "送亲吻" not in (agent.adapter._pinned_voice_transcript or "")
+            # Step 0 click carried sensitive_intent=True on the wire
+            assert seen_steps and seen_steps[0].get("sensitive_intent") is True
+            # Step 1 dynamic user hint injected strong spend red-line reminder
+            p1_wire = json.dumps(peer1.sent, ensure_ascii=False)
+            assert "安全红线提醒" in p1_wire and "必须先输出 ask" in p1_wire
+
+            # Turn 2: short deictic follow-up inherits sticky spend sensitivity (within 120s TTL)
+            peer1._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn is not None and agent.turn.done())
+            assert len(seen_steps) >= 2
+            assert seen_steps[1].get("sensitive_intent") is True
+            p2_wire = json.dumps(peer1.sent, ensure_ascii=False)
+            assert p2_wire.count("安全红线提醒") >= 2
+
+            # Explicit switch to unrelated new task clears sticky sensitivity
+            agent._handle_unrelated_task_switch_if_needed("去帮我订去云南的机票")
+            assert agent._recent_sensitive_kind is None
+
+        # Foreground live-room `s.state` escalates short '送这个' on a fresh agent
+        client2 = _SensitiveInspectClient("success")
+        seen_steps.clear()
+        peer_live = _NativeVadPeer(
+            vad_replies=[{"transcript": "送这个", "reply": "click 450 550\n"}],
+            manual_replies=["done 已询问\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer_live], client=client2) as (agent2, _, mic2, _dial2):
+            agent2.s.state = {"frontmost_app": "抖音", "window_title": "热门美女主播直播间"}
+            await mic2.feed(12, VOICE)
+            await _until(lambda: agent2.stats["turns"] >= 1 and agent2.turn is not None and agent2.turn.done())
+            assert agent2._recent_sensitive_kind == "spend"
+            assert seen_steps and seen_steps[0].get("sensitive_intent") is True
+            assert "安全红线提醒" in json.dumps(peer_live.sent, ensure_ascii=False)
+
+    asyncio.run(run())
+
+
+def test_0996_session_constraints_persist_across_ws_clean_reset_short_ack_and_task_switch_isolation(monkeypatch):
+    """0.99.6 Block 5 E2E:
+    1. Negative constraint ('玩扫雷，不要按提示') survives short-ack `done 好的，明白了` (0 external actions)
+       AND is re-injected as `[当前生效约束（必须严格遵守）]` after `ws_clean_reset` on Turn 2.
+    2. Pure-voice barge-in steering syncs to `context._steering_notes` and merges into `_active_voice_goal`.
+    3. Explicit unrelated new task switch ('去土耳其看热气球' -> '去帮我订去云南的机票，只选上午出发')
+       isolates `recent_dialogue_block()`, clears old-task constraints, and records the new constraint."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer1 = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "不要按提示", "reply": "done 好的，明白了\n"}],
+            video_tokens_on_vad=620,
+            video_tokens_on_manual=0,
+            vad_trigger_audio_bytes=3200,
+        )
+        peer2 = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "继续帮我点下一步", "reply": "done 已继续\n"}],
+            video_tokens_on_vad=0,
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer1, peer2], client=client) as (agent, _, mic, dial):
+            # Turn 1: constraint utterance + short ack done (0 actions) -> constraint preserved!
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 1 and agent.turn is not None and agent.turn.done())
+            assert any("不要按提示" in c for c, _ in agent._session_constraints)
+
+            # Turn 2: fresh WS via ws_clean_reset -> constraint MUST be re-injected on peer2!
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn is not None and agent.turn.done())
+            assert dial.call_count == 2
+            p2_wire = json.dumps(peer2.sent, ensure_ascii=False)
+            assert "[当前生效约束（必须严格遵守）]" in p2_wire
+            assert "不要按提示" in p2_wire
+
+            # Pure-voice steering helper syncs `_steering_notes` and merges into `_active_voice_goal`
+            agent.adapter._active_voice_goal = "帮我玩扫雷"
+            agent._merge_voice_steering_goal("禁止按提示", sensitive_intent=False)
+            assert any("禁止按提示" in n.text for n in agent.context._steering_notes)
+            assert "禁止按提示" in agent.adapter._active_voice_goal
+
+            # Seed prior task dialogue ('去土耳其看热气球'), then explicitly switch to unrelated new task
+            agent.context.record_dialogue_turn(
+                user_text="去土耳其看热气球",
+                assistant_text="好的，已帮你看土耳其热气球攻略。",
+                actions=["open 浏览器 [已派发]"],
+                source="voice",
+                persist=False,
+            )
+            assert "土耳其" in agent.context.recent_dialogue_block()
+
+            switched = agent._handle_unrelated_task_switch_if_needed("去帮我订去云南的机票，只选上午出发")
+            assert switched is True
+            assert "土耳其" not in agent.context.recent_dialogue_block()
+            assert agent._session_constraints == []
+            agent._record_session_constraint("去帮我订去云南的机票，只选上午出发")
+            assert any("只选上午出发" in c for c, _ in agent._session_constraints)
+            assert "只选上午出发" in agent.context.session_constraints_block()
+
+    asyncio.run(run())
+
+
+def test_0996_session_end_idle_ff_trace_and_provisional_owner_rms_hooks(monkeypatch, capsys):
+    """0.99.6 Block 6 E2E:
+    1. `session_end` `agent.trace` emits `idle_ff=<int>` reflecting `idle_farfield_filtered`.
+    2. Cold-start provisional owner RMS rolls back on zero-action plain reply / empty `done` / cancel
+       and commits cleanly once on an effective action turn."""
+
+    from test_qwen_native_vad import _tone
+
+    async def run():
+        farfield_pcm = _tone(600)
+        published: list[float] = []
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "杂音回复", "reply": "抱歉我没听清楚\n"},
+                {"transcript": "空结束", "reply": "done\n"},
+                {"transcript": "点中间按钮", "reply": "click 500 500\ndone 已点击\n"},
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        capsys.readouterr()
+        async with _native_live(monkeypatch, [peer], client=client) as (agent, _, mic, _dial):
+            nv = agent.native_vad
+            assert nv is not None
+            nv._on_owner_rms_update = published.append
+
+            # Turn 1: zero-action plain reply -> provisional rolled back to 0.0
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert nv._owner_rms_provisional is False
+            assert published == []
+
+            # Turn 2: empty `done` -> provisional rolled back to 0.0
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 == 0.0
+            assert nv._owner_rms_provisional is False
+            assert published == []
+
+            # Turn 3: effective click -> provisional committed & published once
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 3 and agent.turn is not None and agent.turn.done())
+            assert nv._owner_speech_rms_p50 > 1500.0
+            assert nv._owner_rms_provisional is False
+            assert len(published) == 1
+
+            # Trigger 2 idle far-field filtered events after baseline is established
+            for _ in range(2):
+                await mic.feed(10, farfield_pcm)
+                await mic.feed(20, SILENCE)
+                await _until(lambda: nv.current is None)
+            assert nv.idle_farfield_filtered == 2
+
+        err = capsys.readouterr().err
+        session_end_lines = [ln for ln in err.splitlines() if "ev=session_end" in ln]
+        assert session_end_lines and "idle_ff=2" in session_end_lines[-1], session_end_lines
 
     asyncio.run(run())

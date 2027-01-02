@@ -842,6 +842,10 @@ class Session:
         # Optional gateway-owned store. No Keychain access for unconfigured sessions.
         self.mac_speaker_store = None
         self.windows_speaker_store = None
+        # In-memory numeric owner speech RMS baseline cache keyed by mic_uid (no audio/text persisted).
+        self._runtime_owner_rms_p50: dict[str, float] = {}
+        self._active_mic_uid: str = "default"
+        self._initial_owner_speech_rms: float = 0.0
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.agent_os_store = None
@@ -1043,6 +1047,54 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+
+    @property
+    def initial_owner_speech_rms(self) -> float:
+        return float(self._initial_owner_speech_rms)
+
+    @initial_owner_speech_rms.setter
+    def initial_owner_speech_rms(self, value: float) -> None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0.0
+        ):
+            self._initial_owner_speech_rms = 0.0
+            return
+        self._initial_owner_speech_rms = min(float(value), 32768.0)
+
+    def _resolve_initial_owner_speech_rms(
+        self,
+        mic_uid: str | None = None,
+        *,
+        calibrated: bool = False,
+        profile_rms: float = 0.0,
+    ) -> float:
+        uid = (mic_uid.strip() if isinstance(mic_uid, str) else "") or "default"
+        self._active_mic_uid = uid
+        if (
+            calibrated
+            and not isinstance(profile_rms, bool)
+            and isinstance(profile_rms, (int, float))
+            and math.isfinite(profile_rms)
+            and profile_rms > 0.0
+        ):
+            resolved = min(float(profile_rms), 32768.0)
+        else:
+            resolved = float(self._runtime_owner_rms_p50.get(uid, 0.0) or 0.0)
+        self._initial_owner_speech_rms = resolved
+        return resolved
+
+    def record_owner_speech_rms(self, val: float, *, mic_uid: str | None = None) -> None:
+        """Cache numeric owner speech RMS p50 in Session memory per mic_uid."""
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+            return
+        clamped = min(float(val), 32768.0)
+        uid = (mic_uid.strip() if isinstance(mic_uid, str) else "") or self._active_mic_uid or "default"
+        self._runtime_owner_rms_p50[uid] = clamped
+        if uid == self._active_mic_uid:
+            self._initial_owner_speech_rms = clamped
 
     async def emit(self, kind, /, **data):
         if kind == "error":
@@ -4477,6 +4529,11 @@ class Session:
                             speaker_lock_enabled=bool(loaded),
                         )
                         native_vad_mode = _default_native_vad_mode(self.stream_audio_live_client, record_replay)
+                        self._resolve_initial_owner_speech_rms(
+                            mic.mic_uid,
+                            calibrated=mic.calibrated,
+                            profile_rms=mic.speech_rms_p50,
+                        )
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
@@ -4523,6 +4580,11 @@ class Session:
                             speaker_lock_enabled=bool(loaded),
                         )
                         native_vad_mode = _default_native_vad_mode(self.stream_audio_live_client, record_replay)
+                        self._resolve_initial_owner_speech_rms(
+                            mic.mic_uid,
+                            calibrated=mic.calibrated,
+                            profile_rms=mic.speech_rms_p50,
+                        )
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
@@ -4530,6 +4592,8 @@ class Session:
                             eou_default_silence_ms=600,
                             eou_speculate_without_probe=True,
                         )
+                    else:
+                        self._resolve_initial_owner_speech_rms(self._active_mic_uid)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,

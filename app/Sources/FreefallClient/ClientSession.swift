@@ -409,19 +409,35 @@ public final class ClientSession {
         let isFocusKey: Bool
         let createdAt: Double
     }
+    enum Gate3AnimatedKind: Equatable, Sendable {
+        case namedControl
+        case webCanvasSurface
+    }
+    struct Gate3TopWindowIdentity: Equatable, Sendable {
+        let windowNumber: Int
+        let ownerPID: pid_t
+        let layer: Int
+        let title: String
+        let bounds: CGRect
+    }
     private struct Gate3AnimatedTargetMemo: Sendable {
+        let kind: Gate3AnimatedKind
         let point: CGPoint
         let frameSeq: UInt32
         let surface: UUID
         let generation: UUID
         let recipient: ProcessIdentity
+        let topWindow: Gate3TopWindowIdentity?
         let snapshot: AXTargetSnapshot
         let recordedAt: Double
     }
     private static let animatedGate3MaxDistancePt: Double = 24.0
-    private static let animatedGate3TTL: Double = 5.0
+    private static let animatedGate3TTL: Double = 6.0
     private static let animatedGate3ExcludedRoles: Set<String> = [
         "AXWebArea", "AXScrollArea", "AXWindow", "AXApplication", "Document", "Pane", "Window",
+    ]
+    private static let animatedGate3WebCanvasRoles: Set<String> = [
+        "AXWebArea", "AXGroup", "AXImage", "AXGenericElement",
     ]
     private static func isEligibleAnimatedGate3Target(_ snap: AXTargetSnapshot) -> Bool {
         guard !animatedGate3ExcludedRoles.contains(snap.role) else { return false }
@@ -429,6 +445,45 @@ public final class ClientSession {
         guard LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) == nil else { return false }
         return true
     }
+    private static func animatedGate3Kind(for snap: AXTargetSnapshot) -> Gate3AnimatedKind? {
+        guard LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) == nil else { return nil }
+        if isEligibleAnimatedGate3Target(snap) {
+            return .namedControl
+        }
+        if animatedGate3WebCanvasRoles.contains(snap.role),
+           snap.dialog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .webCanvasSurface
+        }
+        return nil
+    }
+    static func liveTopWindowIdentity(at point: CGPoint, excluding ownPID: pid_t = getpid()) -> Gate3TopWindowIdentity? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        for w in info {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                  ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
+                  let pid = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init),
+                  pid != ownPID,
+                  let num = (w[kCGWindowNumber as String] as? Int) ?? (w[kCGWindowNumber as String] as? NSNumber)?.intValue,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+            else { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if r.width >= 1, r.height >= 1, r.contains(point) {
+                let title = (w[kCGWindowName as String] as? String) ?? ""
+                let qRect = CGRect(
+                    x: r.origin.x.rounded(),
+                    y: r.origin.y.rounded(),
+                    width: r.size.width.rounded(),
+                    height: r.size.height.rounded()
+                )
+                return Gate3TopWindowIdentity(windowNumber: num, ownerPID: pid, layer: layer, title: title, bounds: qRect)
+            }
+        }
+        return nil
+    }
+    var readTopWindowIdentity: (CGPoint) -> Gate3TopWindowIdentity? = { ClientSession.liveTopWindowIdentity(at: $0) }
 
     private var _pendingConfirmApproval: PendingConfirmApproval?
     private var pendingConfirmApproval: PendingConfirmApproval? {
@@ -789,6 +844,10 @@ public final class ClientSession {
     private var invalidThrough: UInt32?
     private var surfaceEpoch: UUID { generationLock.withLock { _surfaceEpoch } }
 
+    func bumpSurfaceEpochForTest() {
+        generationLock.withLock { _surfaceEpoch = UUID() }
+    }
+
     private func invalidateSharedSurface(_ epoch: UUID = UUID()) {
         lastFocus = nil
         lastFocusAfter = nil
@@ -845,8 +904,9 @@ public final class ClientSession {
         permissionFrames.reset(at: clock.now())
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
-        c.onHold = { [weak self] why, since in
-            DispatchQueue.main.async { self?.heldFrames(why, since: since) }
+        c.onHold = { [weak self, weak c] why, since in
+            let detail = c?.lastHoldDetail
+            DispatchQueue.main.async { self?.heldFrames(why, since: since, detail: detail) }
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
@@ -886,6 +946,13 @@ public final class ClientSession {
     /// sets the next one's delay.
     var captureRestarts = 0
     var captureRestart: DispatchWorkItem?
+    /// Session-clock timestamp of the latest display wake / screen unlock / session reactivation.
+    var lastWakeOrUnlockAt: Double?
+    /// Bounded automatic retries for transient post-wake `SCStreamErrorDomain -3817` (`framesSeen == 0`).
+    var wakeStoppedRetries = 0
+    static let wakeTransientStopWindow: TimeInterval = 10.0
+    static let wakeTransientStopDelays: [TimeInterval] = [2.0, 4.0]
+    static let wakeRestartDelay: TimeInterval = 1.5
     /// The displays sleep, screen is locked, or fast-user-switch session is inactive:
     /// capture cannot run until all three clear.
     var displayAsleep = false
@@ -906,6 +973,7 @@ public final class ClientSession {
     static let screenLockedNotification = Notification.Name("com.apple.screenIsLocked")
     static let screenUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
     private var wakeRestartScheduled = false
+    private var transientWakeRetryScheduled = false
     private var screenObservers: [NSObjectProtocol] = []
     private var screenObserverCenter: NotificationCenter?
     private var screenLockObservers: [NSObjectProtocol] = []
@@ -928,7 +996,7 @@ public final class ClientSession {
     func captureStopped(_ source: ScreenCapturer, error: Error? = nil) {
         guard restartsCapture(source) else { return }
         if let error, ScreenCaptureInterruption.reason(for: error) != nil {
-            captureStartFailed(source, error: error, permitted: false)
+            captureStartFailed(source, error: error, permitted: source.options.preflight())
             return
         }
         guard captureRestart == nil else { return }
@@ -968,10 +1036,12 @@ public final class ClientSession {
         captureRestart?.cancel()
         captureRestart = nil
         wakeRestartScheduled = false
+        transientWakeRetryScheduled = false
     }
 
     private func stopCaptureRetries() {
         cancelCaptureRestart()
+        wakeStoppedRetries = 0
         let center = screenObserverCenter ?? NSWorkspace.shared.notificationCenter
         screenObservers.forEach { center.removeObserver($0) }
         screenObservers.removeAll()
@@ -990,7 +1060,13 @@ public final class ClientSession {
     func captureRecovered() {
         guard captureRestart == nil else { return }
         captureRestarts = 0
+        wakeStoppedRetries = 0
+        lastWakeOrUnlockAt = nil
         lastCaptureFailure = nil
+    }
+
+    private static func formatRestartDelay(_ delay: TimeInterval) -> String {
+        delay.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(delay))" : String(format: "%.1f", delay)
     }
 
     /// Restart the same sharing scope once the display system has settled.
@@ -1001,8 +1077,9 @@ public final class ClientSession {
         cancelCaptureRestart()
         let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
         captureRestarts += 1
-        logger.log(.capture, "capture restart scheduled attempt=\(captureRestarts) delay_s=\(Int(wait)) reason=\(why)")
-        events.log("\(why); restarting in \(Int(wait)) s")
+        let delayText = Self.formatRestartDelay(wait)
+        logger.log(.capture, "capture restart scheduled attempt=\(captureRestarts) delay_s=\(delayText) reason=\(why)")
+        events.log("\(why); restarting in \(delayText) s")
         let work = DispatchWorkItem { [weak self, weak source] in
             guard let self else { return }
             self.captureRestart = nil
@@ -1105,6 +1182,7 @@ public final class ClientSession {
     /// gates clear.
     private func pauseForScreenUnavailable() {
         wakeRestartScheduled = false
+        wakeStoppedRetries = 0
         if captureRestart != nil {
             cancelCaptureRestart()
             capturing = false
@@ -1123,15 +1201,32 @@ public final class ClientSession {
     }
 
     /// The displays woke (and neither screen lock nor inactive session remains):
-    /// a capture the system stopped, waiting or failed, starts again after a
-    /// second, not after its next wait.
+    /// a capture the system stopped, waiting or failed, starts again after 1.5 s,
+    /// not after its next backoff wait.
     func screensWoke() {
         displayAsleep = false
         guard !screensAsleep else { return }
+        if captureRestart != nil && transientWakeRetryScheduled { return }
+        lastWakeOrUnlockAt = clock.now()
+        wakeStoppedRetries = 0
         guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
         if captureRestart != nil && wakeRestartScheduled { return }
-        scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
+        scheduleCaptureRestart(of: c, after: Self.wakeRestartDelay, why: "capture: the displays woke")
         wakeRestartScheduled = captureRestart != nil
+    }
+
+    private func transientWakeStopDelay(for source: ScreenCapturer, error: Error, permitted: Bool) -> TimeInterval? {
+        guard ScreenCaptureInterruption.reason(for: error) == .stopped,
+              permitted,
+              !closed,
+              source.framesSeen == 0,
+              let wakeAt = lastWakeOrUnlockAt else {
+            return nil
+        }
+        let elapsed = clock.now() - wakeAt
+        guard elapsed >= 0, elapsed <= Self.wakeTransientStopWindow else { return nil }
+        guard wakeStoppedRetries < Self.wakeTransientStopDelays.count else { return nil }
+        return Self.wakeTransientStopDelays[wakeStoppedRetries]
     }
 
     private var lastCaptureFailure: String?
@@ -1142,6 +1237,16 @@ public final class ClientSession {
         guard capturer === source, !source.stopped else { return }
         capturing = false
         let cause = error as NSError
+        let priorRestarts = captureRestarts
+        let framesSeen = source.framesSeen
+        if let retryDelay = transientWakeStopDelay(for: source, error: error, permitted: permitted) {
+            wakeStoppedRetries += 1
+            logger.log(.capture, level: .warning,
+                       "capture transient wake stop domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) prior_restarts=\(priorRestarts) frames_seen=\(framesSeen) retry=\(wakeStoppedRetries)/\(Self.wakeTransientStopDelays.count) delay_s=\(Self.formatRestartDelay(retryDelay))")
+            scheduleCaptureRestart(of: source, after: retryDelay, why: "capture: transient wake stop")
+            transientWakeRetryScheduled = captureRestart != nil
+            return
+        }
         let message: String
         let interruption = ScreenCaptureInterruption.reason(for: error) ?? (permitted ? nil : .permission)
         if let interruption {
@@ -1149,6 +1254,7 @@ public final class ClientSession {
             // Wait for an explicit reconnect, even if preflight still says yes.
             stopCaptureRetries()
             captureRestarts = 0
+            wakeStoppedRetries = 0
             captureEpoch = UUID()
             source.stop()
             lastScreenFrameAt = nil
@@ -1158,7 +1264,7 @@ public final class ClientSession {
             message = "Screen capture failed. Try reconnecting."
         }
         logger.log(.capture, level: .error,
-                   "capture start failed domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) restarts=\(captureRestarts) interruption=\(interruption?.sharingCode ?? "none")")
+                   "capture start failed domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) restarts=\(captureRestarts) prior_restarts=\(priorRestarts) frames_seen=\(framesSeen) interruption=\(interruption?.sharingCode ?? "none")")
         events.log("capture failed: \(cause.domain) (\(cause.code))")
         if interruption == nil, permitted, !closed {
             let initialStart = captureRestarts == 0
@@ -1882,11 +1988,25 @@ public final class ClientSession {
         lastScreenFrameAt = date
     }
 
-    func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
+    private static func defaultHoldDetail(for why: SecureFieldMask.Hold) -> SecureFieldMask.HoldDetail {
+        switch why {
+        case .noAccess: return .apiDisabled
+        case .noBounds: return .boundsMissing
+        case .webPageHidden: return .webEmptyPage
+        case .webPageTooLarge: return .webPageCapped
+        case .webFieldUnknown: return .webPageUnchecked
+        case .windowScanPending: return .windowScanPending
+        case .focusedUnknown: return .unknown
+        }
+    }
+
+    func heldFrames(_ why: SecureFieldMask.Hold?, since: Double, detail: SecureFieldMask.HoldDetail? = nil) {
         if why != nil { permissionFrames.reset(at: clock.now()) }
         framesHeld = why.map { ($0, since) }
         if let why {
-            logger.log(.capture, level: .warning, "frames held reason=\(why)")
+            let candidate = detail ?? SecureFieldMask.shared.lastHoldDetail
+            let effectiveDetail = candidate == .none ? Self.defaultHoldDetail(for: why) : candidate
+            logger.log(.capture, level: .warning, "frames held reason=\(why) detail=\(effectiveDetail.rawValue)")
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
             overlay?.model.showError(CompanionNotice.screenHold(why.rawValue).short)
         } else {
@@ -3399,7 +3519,8 @@ public final class ClientSession {
             let strictHover = wasApproved || cmd.sensitive_intent == true || failClosedOnAXFailure
             let isSimpleClickForAnimatedGate3: Bool = {
                 switch command {
-                case .click, .double: return true
+                case .click(_, _, let button, _): return button == .left
+                case .double: return true
                 default: return false
                 }
             }()
@@ -3441,59 +3562,116 @@ public final class ClientSession {
                     return .invalidFrame
                 }
             }
+            func resolveTopWindowIdentity(at targetPoint: CGPoint, expectedPID: pid_t) -> Gate3TopWindowIdentity? {
+                guard let win = self.readTopWindowIdentity(targetPoint),
+                      win.ownerPID == expectedPID,
+                      win.bounds.width >= 1, win.bounds.height >= 1 else {
+                    return nil
+                }
+                return win
+            }
+            func webCanvasSnapshotMatches(_ lhs: AXTargetSnapshot, _ rhs: AXTargetSnapshot) -> Bool {
+                lhs.role == rhs.role
+                    && lhs.title == rhs.title
+                    && lhs.label == rhs.label
+                    && lhs.identifier == rhs.identifier
+                    && lhs.dialog == rhs.dialog
+            }
             var allowAnimatedGate3Retry = false
+            var animatedPreMoveKind: Gate3AnimatedKind?
+            var animatedPreMoveRecipient: ProcessIdentity?
+            var animatedPreMoveSnapshot: AXTargetSnapshot?
+            var animatedPreMoveTopWindow: Gate3TopWindowIdentity?
+            func resolveAnimatedGate3Candidate(point: CGPoint) -> (kind: Gate3AnimatedKind, recipient: ProcessIdentity, snap: AXTargetSnapshot, topWindow: Gate3TopWindowIdentity?)? {
+                guard isSimpleClickForAnimatedGate3, !strictHover else { return nil }
+                guard let rec = recipient ?? reviewRecipient(), reviewRecipient() == rec else { return nil }
+                let outcome: AXReadOutcome = reviewClick ? axOutcome : inspectPointer(point)
+                guard !outcome.isFailure, let snap = outcome.snapshot,
+                      let kind = Self.animatedGate3Kind(for: snap) else {
+                    return nil
+                }
+                let topWin: Gate3TopWindowIdentity?
+                if kind == .webCanvasSurface {
+                    guard let win = resolveTopWindowIdentity(at: point, expectedPID: rec.pid) else {
+                        return nil
+                    }
+                    topWin = win
+                } else {
+                    topWin = nil
+                }
+                return (kind, rec, snap, topWin)
+            }
             func matchesAnimatedGate3Memo(_ memo: Gate3AnimatedTargetMemo,
+                                          kind: Gate3AnimatedKind,
                                           point: CGPoint, seq: UInt32,
-                                          recipient: ProcessIdentity, snap: AXTargetSnapshot,
+                                          recipient: ProcessIdentity,
+                                          topWindow: Gate3TopWindowIdentity?,
+                                          snap: AXTargetSnapshot,
                                           now: Double) -> Bool {
-                memo.generation == ticket
-                    && memo.surface == surface
-                    && seq > memo.frameSeq
-                    && hypot(point.x - memo.point.x, point.y - memo.point.y) <= Self.animatedGate3MaxDistancePt
-                    && now >= memo.recordedAt
-                    && now - memo.recordedAt <= Self.animatedGate3TTL
-                    && memo.recipient == recipient
-                    && memo.snapshot == snap
+                guard memo.kind == kind,
+                      memo.generation == ticket,
+                      memo.surface == surface,
+                      seq > memo.frameSeq,
+                      hypot(point.x - memo.point.x, point.y - memo.point.y) <= Self.animatedGate3MaxDistancePt,
+                      now >= memo.recordedAt,
+                      now - memo.recordedAt <= Self.animatedGate3TTL,
+                      memo.recipient == recipient else {
+                    return false
+                }
+                switch kind {
+                case .namedControl:
+                    return memo.snapshot == snap
+                case .webCanvasSurface:
+                    return memo.topWindow != nil
+                        && memo.topWindow == topWindow
+                        && webCanvasSnapshotMatches(memo.snapshot, snap)
+                }
             }
             func passesPreDispatchGate3() -> Bool {
                 let state = evaluatePatchState(afterMove: false)
-                let eligibleAnimated = isSimpleClickForAnimatedGate3
-                    && !strictHover
-                    && !axOutcome.isFailure
-                    && target.map(Self.isEligibleAnimatedGate3Target) == true
                 if state == .unchanged || state == .moderateHoverHighlight {
-                    if eligibleAnimated,
-                       let point,
+                    if let point,
                        let seq = cmd.frame_seq,
-                       let recipient,
-                       let snap = target,
                        let memo = self.gate3AnimatedMemo,
-                       matchesAnimatedGate3Memo(memo, point: point, seq: seq, recipient: recipient, snap: snap, now: self.clock.now()) {
+                       let candidate = resolveAnimatedGate3Candidate(point: point),
+                       matchesAnimatedGate3Memo(memo, kind: candidate.kind, point: point, seq: seq,
+                                                recipient: candidate.recipient, topWindow: candidate.topWindow,
+                                                snap: candidate.snap, now: self.clock.now()) {
                         allowAnimatedGate3Retry = true
+                        animatedPreMoveKind = candidate.kind
+                        animatedPreMoveRecipient = candidate.recipient
+                        animatedPreMoveSnapshot = candidate.snap
+                        animatedPreMoveTopWindow = candidate.topWindow
                     }
                     self.gate3AnimatedMemo = nil
                     return true
                 }
                 if state == .pixelMutated,
-                   eligibleAnimated,
                    let point,
                    let seq = cmd.frame_seq,
-                   let recipient,
-                   let snap = target {
+                   let candidate = resolveAnimatedGate3Candidate(point: point) {
                     let now = self.clock.now()
                     if let memo = self.gate3AnimatedMemo,
-                       matchesAnimatedGate3Memo(memo, point: point, seq: seq, recipient: recipient, snap: snap, now: now) {
+                       matchesAnimatedGate3Memo(memo, kind: candidate.kind, point: point, seq: seq,
+                                                recipient: candidate.recipient, topWindow: candidate.topWindow,
+                                                snap: candidate.snap, now: now) {
                         self.gate3AnimatedMemo = nil
                         allowAnimatedGate3Retry = true
+                        animatedPreMoveKind = candidate.kind
+                        animatedPreMoveRecipient = candidate.recipient
+                        animatedPreMoveSnapshot = candidate.snap
+                        animatedPreMoveTopWindow = candidate.topWindow
                         return true
                     }
                     self.gate3AnimatedMemo = Gate3AnimatedTargetMemo(
+                        kind: candidate.kind,
                         point: point,
                         frameSeq: seq,
                         surface: surface,
                         generation: ticket,
-                        recipient: recipient,
-                        snapshot: snap,
+                        recipient: candidate.recipient,
+                        topWindow: candidate.topWindow,
+                        snapshot: candidate.snap,
                         recordedAt: now
                     )
                     return false
@@ -3530,6 +3708,7 @@ public final class ClientSession {
                         ]
                     )
                     self.onMainIfCurrent(ticket) { session in
+                        session.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
                         session.overlay?.model.answerConfirm(false)
                         session.pendingConfirmApproval = pending
                         session.finish(cmd, handoff)
@@ -3657,15 +3836,28 @@ public final class ClientSession {
                         let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
                         let postState = evaluatePatchState(afterMove: afterMove)
                         if postState != .unchanged && postState != .moderateHoverHighlight {
-                            let verifiedPostSnap: AXTargetSnapshot? = {
+                            let verifiedPost: (kind: Gate3AnimatedKind, recipient: ProcessIdentity, snap: AXTargetSnapshot, topWindow: Gate3TopWindowIdentity?)? = {
                                 guard postState == .pixelMutated,
                                       !strictHover,
                                       isSimpleClickForAnimatedGate3,
-                                      !axOutcome.isFailure,
-                                      let point,
-                                      let expectedRecipient = recipient,
-                                      let expectedSnap = target,
-                                      Self.isEligibleAnimatedGate3Target(expectedSnap) else {
+                                      let point else {
+                                    return nil
+                                }
+                                let expectedKind: Gate3AnimatedKind
+                                let expectedRecipient: ProcessIdentity
+                                let expectedSnap: AXTargetSnapshot
+                                let expectedTopWin: Gate3TopWindowIdentity?
+                                if let k = animatedPreMoveKind, let r = animatedPreMoveRecipient, let s = animatedPreMoveSnapshot {
+                                    expectedKind = k
+                                    expectedRecipient = r
+                                    expectedSnap = s
+                                    expectedTopWin = animatedPreMoveTopWindow
+                                } else if let candidate = resolveAnimatedGate3Candidate(point: point) {
+                                    expectedKind = candidate.kind
+                                    expectedRecipient = candidate.recipient
+                                    expectedSnap = candidate.snap
+                                    expectedTopWin = candidate.topWindow
+                                } else {
                                     return nil
                                 }
                                 guard self.generation == ticket, !self.hasPendingTakeoverStop,
@@ -3673,27 +3865,40 @@ public final class ClientSession {
                                       reviewRecipient() == expectedRecipient else { return nil }
                                 let postAX = inspectPointer(point)
                                 guard !postAX.isFailure, let postSnap = postAX.snapshot,
-                                      postSnap == expectedSnap,
-                                      Self.isEligibleAnimatedGate3Target(postSnap) else { return nil }
+                                      let postKind = Self.animatedGate3Kind(for: postSnap),
+                                      postKind == expectedKind else { return nil }
+                                let postTopWin: Gate3TopWindowIdentity?
+                                switch expectedKind {
+                                case .namedControl:
+                                    guard postSnap == expectedSnap else { return nil }
+                                    postTopWin = nil
+                                case .webCanvasSurface:
+                                    guard webCanvasSnapshotMatches(postSnap, expectedSnap),
+                                          let curWin = resolveTopWindowIdentity(at: point, expectedPID: expectedRecipient.pid),
+                                          expectedTopWin == curWin else { return nil }
+                                    postTopWin = curWin
+                                }
                                 guard self.generation == ticket, !self.hasPendingTakeoverStop,
                                       self.surfaceEpoch == surface || !needsView,
                                       reviewRecipient() == expectedRecipient else { return nil }
-                                return postSnap
+                                return (postKind, expectedRecipient, postSnap, postTopWin)
                             }()
-                            let animatedStillValid = allowAnimatedGate3Retry && verifiedPostSnap != nil
+                            let animatedStillValid = allowAnimatedGate3Retry && verifiedPost != nil
                             if !animatedStillValid {
                                 // First-hit post-move hover flyouts (Δ > 48) still strictly veto `stale_target`
                                 // (`R-G3-11`), while recording a one-shot animated target memo when the hovered
-                                // non-risky control's live AX identity and owning process remain unchanged.
-                                if let postSnap = verifiedPostSnap,
-                                   let point, let seq = cmd.frame_seq, let expectedRecipient = recipient {
+                                // harmless control or verified web/canvas surface remains unchanged.
+                                if let post = verifiedPost,
+                                   let point, let seq = cmd.frame_seq {
                                     self.gate3AnimatedMemo = Gate3AnimatedTargetMemo(
+                                        kind: post.kind,
                                         point: point,
                                         frameSeq: seq,
                                         surface: surface,
                                         generation: ticket,
-                                        recipient: expectedRecipient,
-                                        snapshot: postSnap,
+                                        recipient: post.recipient,
+                                        topWindow: post.topWindow,
+                                        snapshot: post.snap,
                                         recordedAt: self.clock.now()
                                     )
                                 } else {

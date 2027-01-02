@@ -139,7 +139,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var display: DisplayGeometry
     /// Session-clock read for capture pacing and timestamps. Replaceable in tests.
     var now: () -> Double
-    public private(set) var framesSeen = 0
+    public internal(set) var framesSeen = 0
     public private(set) var framesSent = 0
     private(set) var framesEncoded = 0
 
@@ -604,6 +604,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Password fields to black out of every frame (SecureFieldMask). A held
     /// verdict sends nothing. Replaceable in tests.
     var secureFields: (SecureFieldMask.Scope) -> SecureFieldMask.Verdict = { SecureFieldMask.shared.verdict($0) }
+    /// Sanitized sub-reason for the latest hold verdict (never carries app names or text).
+    var holdDetail: () -> SecureFieldMask.HoldDetail = { SecureFieldMask.shared.lastHoldDetail }
+    private(set) var lastHoldDetail: SecureFieldMask.HoldDetail = .none
     /// The last reason frames were held, so the log says it once per change.
     var lastHold: SecureFieldMask.Hold?
     /// When the current hold began (session clock), and whether it was
@@ -625,6 +628,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let beforeGen = SecureFieldMask.lastProbedFocusedPID.generation
         switch secureFields(scope) {
         case .mask(let fields):
+            lastHoldDetail = .none
             let probed = SecureFieldMask.lastProbedFocusedPID
             if probed.generation != beforeGen {
                 lastMaskFocusedPID = probed.pid
@@ -636,6 +640,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             holdReported = nil
             return fields
         case .hold(let why):
+            lastHoldDetail = holdDetail()
             cancelPending()
             cancelActionFallback()
             let now = self.now()

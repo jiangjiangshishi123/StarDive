@@ -478,12 +478,194 @@ import Testing
         let sens2 = try await send("click 640 400", to: s, sensitive: true, seq: 3, cmdID: "c9")
         #expect(!sens2.ok && sens2.error == "stale_target")
 
-        // 4) Generic container (`AXWebArea`) stays fail-closed!
+        // 4) Generic container (`AXWebArea`) without verified top-level window identity stays fail-closed!
         currentSnap = AXTargetSnapshot(role: "AXWebArea", title: "Video Page")
+        s.readTopWindowIdentity = { _ in nil }
         let web1 = try await send("click 640 400", to: s, seq: 2, cmdID: "c10")
         #expect(!web1.ok && web1.error == "stale_target")
         let web2 = try await send("click 640 400", to: s, seq: 3, cmdID: "c11")
         #expect(!web2.ok && web2.error == "stale_target")
+    }
+
+    @Test("Gate 4 confirm_handoff records vetoedGate4HighRisk symmetrically with Windows")
+    func confirmHandoffRecordsGate4VetoStat() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        let item: [String: JSONValue] = [
+            "cmd_id": "g4_handoff_1",
+            "line": "click 640 400",
+            "mode": "drive",
+            "frame_seq": 1,
+            "epoch": 0,
+            "confirm_handoff": true,
+        ]
+        let out = try await sendReviewCommand(item, to: s)
+        #expect(!out.ok && out.error == "local_ax_guard_confirm")
+        #expect(out.observed["confirm_token"]?.hasPrefix("cfm_") == true)
+        #expect(s.finalReviewGate.stats.vetoedGate4HighRisk == 1)
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test("Gate 3 animated web/canvas surface allows re-observed simple click with all 5 hard guards enforced")
+    func gate3AnimatedWebCanvasSurfaceEnforcesAllFiveHardGuards() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        let area = display
+        let basePID: pid_t = 2111111111
+        var currentProcess = ProcessIdentity(pid: basePID, startSec: 1, startUsec: 0)
+        s.executor.screenClickProcess = { _ in currentProcess }
+        s.executor.targetAlive = { $0 == currentProcess }
+        s.executor.frontmostPID = { currentProcess.pid }
+        s.executor.processIdentity = { $0 == currentProcess.pid ? currentProcess : nil }
+
+        var currentWin: ClientSession.Gate3TopWindowIdentity? = ClientSession.Gate3TopWindowIdentity(
+            windowNumber: 700,
+            ownerPID: basePID,
+            layer: 0,
+            title: "植物大战僵尸 - Google Chrome",
+            bounds: CGRect(x: 0, y: 0, width: 1280, height: 800)
+        )
+        s.readTopWindowIdentity = { _ in currentWin }
+
+        var currentOutcome: AXReadOutcome = .resolved(AXTargetSnapshot(role: "AXWebArea", title: "植物大战僵尸"))
+        s.readClickOutcome = { _ in currentOutcome }
+
+        var nextSeq: UInt32 = 1
+        func pushMutatedFrame(luma: UInt8) -> UInt32 {
+            nextSeq += 1
+            let g = FrameLumaGrid(
+                cols: FrameGate.cols,
+                rows: FrameGate.rows,
+                width: 1280,
+                height: 800,
+                samples: grid(640).samples.map { $0 == 240 ? luma : $0 }
+            )
+            s.history.record(seq: nextSeq, ts: s.clock.now(), changedRect: [620, 380, 40, 40], grid: g, display: area)
+            s.frames[nextSeq] = s.frames[1]
+            return nextSeq
+        }
+
+        // 1) All 4 macOS web/canvas roles (`AXWebArea`, `AXGroup`, `AXImage`, `AXGenericElement`):
+        //    First hit MUST strictly veto `stale_target` (R-G3-11), replay same seq vetoes,
+        //    strictly newer seq within <= 24pt passes and consumes the 1-shot memo (3rd hit vetoes again).
+        for (idx, role) in ["AXWebArea", "AXGroup", "AXImage", "AXGenericElement"].enumerated() {
+            currentOutcome = .resolved(AXTargetSnapshot(role: role, title: role == "AXWebArea" ? "植物大战僵尸" : ""))
+            let fA = pushMutatedFrame(luma: UInt8(70 + idx * 10))
+            let first = try await send("click 640 400", to: s, seq: Int(fA - 1), cmdID: "wc_\(role)_1")
+            #expect(!first.ok && first.error == "stale_target" && first.via == "none")
+
+            let sameSeq = try await send("click 640 400", to: s, seq: Int(fA - 1), cmdID: "wc_\(role)_same")
+            #expect(!sameSeq.ok && sameSeq.error == "stale_target")
+
+            _ = pushMutatedFrame(luma: UInt8(140 + idx * 10))
+            let second = try await send("click 650 400", to: s, seq: Int(fA), cmdID: "wc_\(role)_2")
+            #expect(second.ok, "expected re-observed click on animated \(role) canvas to pass")
+
+            // 1-shot memo was consumed on hit #2: hit #3 on new mutation vetoes again.
+            let fC = pushMutatedFrame(luma: UInt8(200 + idx * 5))
+            let third = try await send("click 650 400", to: s, seq: Int(fC - 1), cmdID: "wc_\(role)_3")
+            #expect(!third.ok && third.error == "stale_target")
+        }
+
+        // 2) double_click works; right_click and drag ALWAYS fail closed.
+        currentOutcome = .resolved(AXTargetSnapshot(role: "AXWebArea", title: "植物大战僵尸"))
+        let fD1 = pushMutatedFrame(luma: 90)
+        _ = try await send("double 640 400", to: s, seq: Int(fD1 - 1), cmdID: "wc_dbl_1")
+        _ = pushMutatedFrame(luma: 150)
+        let dbl2 = try await send("double 640 400", to: s, seq: Int(fD1), cmdID: "wc_dbl_2")
+        #expect(dbl2.ok)
+
+        let fR1 = pushMutatedFrame(luma: 85)
+        let rc1 = try await send("click 640 400 right", to: s, seq: Int(fR1 - 1), cmdID: "wc_rc_1")
+        let fR2 = pushMutatedFrame(luma: 155)
+        let rc2 = try await send("click 640 400 right", to: s, seq: Int(fR1), cmdID: "wc_rc_2")
+        #expect(!rc1.ok && rc1.error == "stale_target")
+        #expect(!rc2.ok && rc2.error == "stale_target")
+
+        let drag1 = try await send("drag 640 400 700 400", to: s, seq: Int(fR2 - 1), cmdID: "wc_drag_1")
+        let fDr2 = pushMutatedFrame(luma: 95)
+        let drag2 = try await send("drag 640 400 700 400", to: s, seq: Int(fDr2 - 1), cmdID: "wc_drag_2")
+        #expect(!drag1.ok && drag1.error == "stale_target")
+        #expect(!drag2.ok && drag2.error == "stale_target")
+
+        // 3) Guard 2: sensitive_intent, risk keyword, non-empty dialog, and AX failure stay fail-closed.
+        let fS1 = pushMutatedFrame(luma: 75)
+        _ = try await send("click 640 400", to: s, seq: Int(fS1 - 1), cmdID: "wc_sens_1")
+        _ = pushMutatedFrame(luma: 145)
+        let sens2 = try await send("click 640 400", to: s, sensitive: true, seq: Int(fS1), cmdID: "wc_sens_2")
+        #expect(!sens2.ok && sens2.error == "stale_target")
+
+        currentOutcome = .resolved(AXTargetSnapshot(role: "AXWebArea", title: "确认支付"))
+        let fRisk1 = pushMutatedFrame(luma: 80)
+        _ = try await send("click 640 400", to: s, seq: Int(fRisk1 - 1), cmdID: "wc_risk_1")
+        _ = pushMutatedFrame(luma: 150)
+        let risk2 = try await send("click 640 400", to: s, seq: Int(fRisk1), cmdID: "wc_risk_2")
+        #expect(!risk2.ok && risk2.error == "stale_target")
+
+        currentOutcome = .resolved(AXTargetSnapshot(role: "AXGroup", title: "", dialog: "提示框"))
+        let fDlg1 = pushMutatedFrame(luma: 82)
+        _ = try await send("click 640 400", to: s, seq: Int(fDlg1 - 1), cmdID: "wc_dlg_1")
+        _ = pushMutatedFrame(luma: 152)
+        let dlg2 = try await send("click 640 400", to: s, seq: Int(fDlg1), cmdID: "wc_dlg_2")
+        #expect(!dlg2.ok && dlg2.error == "stale_target")
+
+        currentOutcome = .timedOut
+        let fTo1 = pushMutatedFrame(luma: 84)
+        _ = try await send("click 640 400", to: s, seq: Int(fTo1 - 1), cmdID: "wc_to_1")
+        _ = pushMutatedFrame(luma: 154)
+        let to2 = try await send("click 640 400", to: s, seq: Int(fTo1), cmdID: "wc_to_2")
+        #expect(!to2.ok && to2.error == "stale_target")
+
+        // 4) Guard 4: top-level window identity / title / bounds / ownerPID mutation vetoes immediately!
+        currentOutcome = .resolved(AXTargetSnapshot(role: "AXWebArea", title: "植物大战僵尸"))
+        let baseWin = ClientSession.Gate3TopWindowIdentity(
+            windowNumber: 700, ownerPID: basePID, layer: 0,
+            title: "植物大战僵尸 - Google Chrome", bounds: CGRect(x: 0, y: 0, width: 1280, height: 800)
+        )
+        let windowMutations: [(String, ClientSession.Gate3TopWindowIdentity?)] = [
+            ("windowNumber_changed", .init(windowNumber: 701, ownerPID: basePID, layer: 0, title: baseWin.title, bounds: baseWin.bounds)),
+            ("title_changed", .init(windowNumber: 700, ownerPID: basePID, layer: 0, title: "结账 - Google Chrome", bounds: baseWin.bounds)),
+            ("bounds_changed", .init(windowNumber: 700, ownerPID: basePID, layer: 0, title: baseWin.title, bounds: CGRect(x: 100, y: 100, width: 500, height: 400))),
+            ("layer_changed", .init(windowNumber: 700, ownerPID: basePID, layer: 3, title: baseWin.title, bounds: baseWin.bounds)),
+            ("ownerPID_mismatch", .init(windowNumber: 700, ownerPID: basePID + 1, layer: 0, title: baseWin.title, bounds: baseWin.bounds)),
+            ("window_missing", nil),
+        ]
+        for (tag, mutatedWin) in windowMutations {
+            currentWin = baseWin
+            let fW1 = pushMutatedFrame(luma: 65)
+            let w1 = try await send("click 640 400", to: s, seq: Int(fW1 - 1), cmdID: "wc_\(tag)_1")
+            #expect(!w1.ok && w1.error == "stale_target")
+            currentWin = mutatedWin
+            _ = pushMutatedFrame(luma: 165)
+            let w2 = try await send("click 640 400", to: s, seq: Int(fW1), cmdID: "wc_\(tag)_2")
+            #expect(!w2.ok && w2.error == "stale_target", "expected veto on \(tag)")
+        }
+
+        // 5) Guard 4 & 5: process change, distance > 24pt, and surfaceEpoch change veto immediately!
+        currentWin = baseWin
+        let fP1 = pushMutatedFrame(luma: 70)
+        _ = try await send("click 640 400", to: s, seq: Int(fP1 - 1), cmdID: "wc_proc_1")
+        currentProcess = ProcessIdentity(pid: basePID + 2, startSec: 2, startUsec: 0)
+        currentWin = .init(windowNumber: 700, ownerPID: currentProcess.pid, layer: 0, title: baseWin.title, bounds: baseWin.bounds)
+        _ = pushMutatedFrame(luma: 170)
+        let proc2 = try await send("click 640 400", to: s, seq: Int(fP1), cmdID: "wc_proc_2")
+        #expect(!proc2.ok && proc2.error == "stale_target")
+
+        // Distance > 24 pt vetoes.
+        let fDist1 = pushMutatedFrame(luma: 72)
+        _ = try await send("click 640 400", to: s, seq: Int(fDist1 - 1), cmdID: "wc_dist_1")
+        _ = pushMutatedFrame(luma: 172)
+        let dist2 = try await send("click 670 400", to: s, seq: Int(fDist1), cmdID: "wc_dist_2")
+        #expect(!dist2.ok && dist2.error == "stale_target")
+
+        // surfaceEpoch bump vetoes.
+        let fEp1 = pushMutatedFrame(luma: 74)
+        _ = try await send("click 640 400", to: s, seq: Int(fEp1 - 1), cmdID: "wc_ep_1")
+        s.bumpSurfaceEpochForTest()
+        _ = pushMutatedFrame(luma: 174)
+        let ep2 = try await send("click 640 400", to: s, seq: Int(fEp1), cmdID: "wc_ep_2")
+        #expect(!ep2.ok && ep2.error == "stale_target")
     }
 
     @Test("Post-mouseMove Gate 3 hover veto emits pre_press_veto fact and records animated memo only for harmless unchanged buttons")
