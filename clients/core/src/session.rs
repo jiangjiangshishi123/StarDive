@@ -295,6 +295,7 @@ type StateWireKey = (
     Option<(i64, i64)>,
     Option<String>,
     Option<(String, String, Option<String>, Option<String>)>,
+    Option<bool>,
 );
 
 struct CapturedPost {
@@ -1064,6 +1065,10 @@ impl<T: Transport> Client<T> {
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        self.sync_question_state(false)
+    }
+
+    fn sync_question_state(&mut self, submitting: bool) -> Result<(), String> {
         if self.screens_asleep() {
             self.question_focus = None;
             self.last_ax_focus = None;
@@ -1076,13 +1081,15 @@ impl<T: Transport> Client<T> {
             .as_ref()
             .is_some_and(|k| k.1.is_some() || k.2.is_some() || k.3.is_some() || k.4.is_some());
         let mut probe_front = self.b.probe.frontmost();
+        let mut editing_reply = None;
         if self.question_focus.is_some() {
-            self.refresh_question_focus(probe_front, false);
+            editing_reply = self.refresh_question_focus(probe_front, submitting);
             // A bounded read can still race a foreground change.
             let after = self.b.probe.frontmost();
             if after != probe_front {
                 self.question_focus = None;
                 self.last_ax_focus = None;
+                editing_reply = None;
                 probe_front = after;
             }
         }
@@ -1129,13 +1136,20 @@ impl<T: Transport> Client<T> {
             if !prev_had_state && held_reason.is_none() && wire_bundle.is_none() && ax_focus_key.is_none() {
                 return Ok(());
             }
-            let key = (held.clone(), wire_bundle, None, held_reason, ax_focus_key);
+            let key = (
+                held.clone(),
+                wire_bundle,
+                None,
+                held_reason,
+                ax_focus_key,
+                editing_reply,
+            );
             if self.last_state_wire.as_ref() == Some(&key) {
                 return Ok(());
             }
             self.last_state_wire = Some(key);
             self.last_state_sent_at = Some(Instant::now());
-            return self.send_state_wire(held, None, probe_front);
+            return self.send_state_wire(held, None, probe_front, editing_reply);
         };
         let key = (
             held.clone(),
@@ -1143,6 +1157,7 @@ impl<T: Transport> Client<T> {
             Some((rounded.x as i64, rounded.y as i64)),
             held_reason,
             ax_focus_key,
+            editing_reply,
         );
         let stale = self
             .last_state_sent_at
@@ -1152,7 +1167,7 @@ impl<T: Transport> Client<T> {
         }
         self.last_state_wire = Some(key);
         self.last_state_sent_at = Some(Instant::now());
-        self.send_state_wire(held, Some(rounded), probe_front)
+        self.send_state_wire(held, Some(rounded), probe_front, editing_reply)
     }
 
     /// Force-publish `client.state` bypassing unchanged-state deduplication
@@ -1430,11 +1445,8 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text_with_live_provider(&mut self, text: &str, live_provider: Option<&str>) -> Result<(), String> {
         if self.question_focus.is_some() {
-            self.refresh_question_focus(self.b.probe.frontmost(), true);
-            if self.question_focus.is_none() {
-                // Publish the actual foreground (or loss of focus) before the answer.
-                self.sync_state()?;
-            }
+            // Publish handback (or loss of focus) in wire order before the answer.
+            self.sync_question_state(true)?;
         }
         let mut payload = json!({ "text": text });
         if let Some(ptr) = self.shared_display_pointer() {
@@ -4045,7 +4057,7 @@ impl<T: Transport> Client<T> {
                 .display_bounds(self.cfg.scope.display())
                 .is_some_and(|bounds| privacy::point_in_bounds(pointer, bounds));
         let probe_front = frontmost.map(Some).or_else(|| self.b.probe.frontmost());
-        self.send_state_wire(held, inside.then_some(pointer), probe_front)
+        self.send_state_wire(held, inside.then_some(pointer), probe_front, None)
     }
 
     fn send_state_wire(
@@ -4053,6 +4065,7 @@ impl<T: Transport> Client<T> {
         held: Vec<String>,
         pointer: Option<Point>,
         probe_front: Option<Option<TargetBinding>>,
+        editing_reply: Option<bool>,
     ) -> Result<(), String> {
         let (frames_held, frames_held_since) = match &self.frames_held {
             Some((why, since)) => (Some(why.clone()), Some(*since)),
@@ -4067,6 +4080,7 @@ impl<T: Transport> Client<T> {
             frontmost_app,
             frontmost_bundle,
             pointer,
+            editing_reply,
             ax_focus,
             frames_held,
             frames_held_since,

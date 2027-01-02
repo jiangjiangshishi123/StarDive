@@ -961,6 +961,10 @@ struct ClientContractTests {
         #expect(original.ax_focus?.title == "Page" && original.ax_focus?.after_cmd == "c_000000000001")
         #expect(original.frontmost_bundle == missing.frontmost_bundle && missing.ax_focus == nil)
         #expect(overlay.frontmost_bundle != original.frontmost_bundle && overlay.ax_focus == nil)
+        let editing = try #require(fixture.states["editing"])
+        let restored = try #require(fixture.states["restored"])
+        #expect(editing.editing_reply == true && editing.ax_focus == nil && overlay.editing_reply == nil)
+        #expect(restored.editing_reply == false && restored.ax_focus == original.ax_focus)
         #expect(other.frontmost_bundle == original.frontmost_bundle && other.ax_focus?.title != original.ax_focus?.title)
     }
 

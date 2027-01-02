@@ -16,6 +16,10 @@ const {chromium}=require("playwright");
       window.handlers={};window.calls=[];window.card=null;
       window.__TAURI__={event:{listen:async(name,fn)=>{handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
         calls.push({name,args});
+        if(name==="island_focus"&&!args.focusable&&window.failHandback)
+          throw new Error("handback unavailable");
+        if(name==="island_focus"&&!args.focusable&&window.delayHandback)
+          return new Promise(resolve=>{window.finishHandback=resolve;});
         if(name==="official_build")return location.search!=="?oss";
         if(name==="answer_available")return true;
         if(name==="native_mic_start")return {ok:true};
@@ -375,7 +379,21 @@ const {chromium}=require("playwright");
     await send("answer_action",await action("choose"));
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"继续");
     await island.click("#keyboard");
+    await island.evaluate(()=>{window.failHandback=true;});
+    await island.fill("#prompt","保留输入");await island.click("#sendCommand");
+    await island.waitForSelector("#prompt:visible");
+    assert.equal(await island.inputValue("#prompt"),"保留输入");
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"继续");
+    await island.evaluate(()=>{window.failHandback=false;});
+    await island.evaluate(()=>{window.delayHandback=true;});
+    await island.fill("#prompt","已停止的输入");await island.click("#sendCommand");
+    await send("task-stop");
+    await island.evaluate(()=>finishHandback());
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"继续");
+    await island.click("#keyboard");
     await island.fill("#prompt","请补充说明");await island.click("#sendCommand");
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"继续");
+    await island.evaluate(()=>{window.delayHandback=false;finishHandback();});
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"请补充说明");
     await voice({kind:"transcript",role:"agent",text:"这是补充说明",final:true});
     await display("reply");

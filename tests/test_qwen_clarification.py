@@ -823,6 +823,47 @@ def test_focus_evidence_stays_continuous_through_reply(monkeypatch, case, channe
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change", ["owner", "mode", "receipt", "field", "editor", "missing", "movement", "malformed"])
+def test_editor_marker_cannot_replace_the_original_local_proof(monkeypatch, change):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK], platform="windows", review=True) as (a, ws, adapter):
+
+            async def report(state):
+                await a.s.receive(json.dumps({"type": "client.state", "data": state}))
+
+            states = _CHOICE_CASES["states"]
+            await report(states["original"])
+            await _turn(a, _DELETE)
+            if change == "owner":
+                a.s.owner_proof = None
+            if change == "mode":
+                a.s.mode = "background"
+            await report(states["editing"])
+            assert a.s.state["frontmost_bundle"] == states["editing"]["frontmost_bundle"]
+            assert "ax_focus" not in a.s.state
+            a.s.owner_proof = "verified"
+            a.s.mode = "drive"
+            restored = dict(states["restored"])
+            if change == "receipt":
+                restored["ax_focus"] = dict(restored["ax_focus"], after_cmd="different")
+            elif change == "field":
+                restored["ax_focus"] = states["other_field"]["ax_focus"]
+            elif change == "editor":
+                await report(dict(states["editing"], frontmost_bundle="other.exe"))
+            elif change == "missing":
+                restored.pop("ax_focus")
+            elif change == "movement":
+                a.s.focus_moved_serial += 1
+            elif change == "malformed":
+                restored["editing_reply"] = 0
+            await report(restored)
+            await report(states["original"])
+            await _turn(a, "甲组")
+            assert adapter.idx == 1 and not ws.commands and "重新" in ws.answers[-1]["text"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "focus",
     [

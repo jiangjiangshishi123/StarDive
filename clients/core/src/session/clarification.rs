@@ -8,6 +8,7 @@ const QUESTION_TTL: Duration = Duration::from_secs(120);
 pub(super) struct QuestionFocus {
     display: u32,
     region: [f64; 4],
+    editing: bool,
     stamp: Vec<u8>,
     pub(super) deadline: Instant,
 }
@@ -40,7 +41,7 @@ impl<T: Transport> Client<T> {
         }
         // Only a current, already published command focus can start a binding.
         // A free-form follow-up may inherit that proof, never start one.
-        let Some((_, Some(bundle), _, None, Some(sent))) = &self.last_state_wire else {
+        let Some((_, Some(bundle), _, None, Some(sent), _)) = &self.last_state_wire else {
             return;
         };
         let front = self.b.probe.frontmost();
@@ -58,15 +59,14 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    pub(super) fn refresh_question_focus(&mut self, front: Option<Option<TargetBinding>>, force: bool) {
-        let Some(previous) = self.question_focus.take() else {
-            return;
-        };
-        let Some((_, owner, at)) = &self.last_ax_focus else {
-            return;
-        };
-        if *owner != front
-            || self.frames_held.is_some()
+    pub(super) fn refresh_question_focus(
+        &mut self,
+        front: Option<Option<TargetBinding>>,
+        submitting: bool,
+    ) -> Option<bool> {
+        let mut previous = self.question_focus.take()?;
+        let (_, owner, at) = self.last_ax_focus.as_ref()?;
+        if self.frames_held.is_some()
             || self.frames_held_pending_since.is_some()
             || self.takeover_pending
             || self.stopped()
@@ -75,22 +75,34 @@ impl<T: Transport> Client<T> {
             || previous.display != self.cfg.scope.display()
             || self.b.capture.verify_display().is_err()
             || self.b.capture.display_bounds(previous.display) != Some(previous.region)
+            || Instant::now() >= previous.deadline
+            || self.dialogue_confirm.is_some()
+            || self.app_quit_dispatched
+            || (!previous.editing && at.elapsed() >= FOCUS_TTL)
         {
             self.last_ax_focus = None;
-            return;
+            return None;
         }
-        if Instant::now() >= previous.deadline {
-            return;
+        if *owner != front {
+            if !submitting && front.flatten().is_some() && self.b.probe.editing_reply(&previous.stamp) {
+                previous.editing = true;
+                self.question_focus = Some(previous);
+                return Some(true);
+            }
+            self.last_ax_focus = None;
+            return None;
         }
-        if !force && at.elapsed() < REFRESH_AFTER {
+        if !submitting && !previous.editing && at.elapsed() < REFRESH_AFTER {
             self.question_focus = Some(previous);
-            return;
+            return None;
         }
         self.question_focus = self.read_question_focus(front, Some(&previous), previous.deadline);
         if self.question_focus.is_none() {
             // A failed probe is a gap. Never revive a cached field on return.
             self.last_ax_focus = None;
+            return None;
         }
+        previous.editing.then_some(false)
     }
 
     fn read_question_focus(
@@ -100,7 +112,13 @@ impl<T: Transport> Client<T> {
         deadline: Instant,
     ) -> Option<QuestionFocus> {
         let target = front??;
-        let current = self.active_ax_focus(front)?;
+        // During editing the old observation is only a comparison value. Never
+        // publish it as current. Handback needs a fresh, bracketed UIA read.
+        let restoring = previous.is_some_and(|old| old.editing);
+        let (current, owner, at) = self.last_ax_focus.as_ref()?;
+        if front != *owner || (!restoring && at.elapsed() >= FOCUS_TTL) || self.frames_held.is_some() {
+            return None;
+        }
         if self.cfg.mode != Mode::Drive
             || self.frames_held_pending_since.is_some()
             || self.screens_asleep()
@@ -138,7 +156,7 @@ impl<T: Transport> Client<T> {
         let focus = wire_focus(observation.snapshot()?, current.after_cmd.clone())?;
         // Bracket the normal AX read with the same process/window/control witness.
         // Refuse even a successful late read if the original evidence has expired.
-        if focus != current
+        if &focus != current
             || self.b.probe.question_focus_stamp(target)? != stamp
             || self.b.probe.frontmost() != front
             || self.b.probe.start_time(target.pid) != Some(target.start_time)
@@ -146,7 +164,7 @@ impl<T: Transport> Client<T> {
             || self.b.capture.display_bounds(display) != Some(region)
             || self.screens_asleep()
             || self.stopped()
-            || self.active_ax_focus(front).is_none()
+            || (!restoring && self.active_ax_focus(front).is_none())
             || Instant::now() >= deadline
         {
             return None;
@@ -155,6 +173,7 @@ impl<T: Transport> Client<T> {
         Some(QuestionFocus {
             display,
             region,
+            editing: false,
             stamp,
             deadline,
         })

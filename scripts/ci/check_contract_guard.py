@@ -147,6 +147,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/windows/src/background.rs",
         "clients/windows/packaging/stardive.cmd",
         "clients/windows-app/bridge.py",
+        "clients/windows-app/src-tauri/src/island.rs",  # R-G4-11 local editor focus handback
         "clients/windows-app/src-tauri/src/session_host.rs",
         "clients/windows-app/src-tauri/src/brain_manager.rs",
         "clients/windows-app/src-tauri/src/session_lock.rs",

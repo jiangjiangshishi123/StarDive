@@ -1260,7 +1260,9 @@ def test_clarification_wire_questions_and_focus_observations():
         CLIENT_STATE_VALIDATOR.validate(state)
     for case in data["cases"]:
         assert case["observations"] and set(case["observations"]) <= data["states"].keys()
-        assert case["continue"] is (set(case["observations"]) == {"original"})
+        assert case["continue"] is (case["id"] in {"choice-refreshed", "choice-editor"})
+    assert data["states"]["editing"] == dict(data["states"]["overlay"], editing_reply=True)
+    assert data["states"]["restored"] == dict(data["states"]["original"], editing_reply=False)
 
 
 def test_client_state_cases_validate_real_wire_shapes_and_terminal_gate(monkeypatch):

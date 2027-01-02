@@ -7022,6 +7022,7 @@ class QwenDirectLiveAgent:
                     and self.context.question_goal.status == "asked"
                 )
             )
+            and self.s.state.get("editing_reply") is not True
             and question.scope == self._choice_scope()
             and ("ax_focus" not in self.s.state or named_focus(self.s.state))
             and (question.choices or self._awaiting_ask_reply)

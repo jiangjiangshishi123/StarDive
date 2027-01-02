@@ -1364,6 +1364,10 @@ fn clarification_questions_match_typed_and_spoken_wire_without_approval() {
     assert_eq!(original.frontmost_bundle, state("missing").frontmost_bundle);
     assert!(state("missing").ax_focus.is_none());
     assert_ne!(original.frontmost_bundle, state("overlay").frontmost_bundle);
+    assert_eq!(state("overlay").editing_reply, None);
+    assert_eq!(state("editing").editing_reply, Some(true));
+    assert_eq!(state("restored").editing_reply, Some(false));
+    assert_eq!(original.ax_focus, state("restored").ax_focus);
     assert_ne!(original.ax_focus, state("other_field").ax_focus);
 }
 

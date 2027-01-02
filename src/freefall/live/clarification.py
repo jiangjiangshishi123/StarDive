@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING
+from weakref import ReferenceType, ref
 
 from freefall.stardive.intent import has_desktop_action_intent, is_readonly_intent, is_self_quit_intent
 
@@ -144,3 +145,47 @@ class Clarification:
         # A follow-up question without options still carries the task's
         # restrictions, but it owns its answer (e.g. a page number).
         return matches_option(text, options) if options else bool(text.strip())
+
+
+@dataclass(frozen=True, repr=False)
+class ReplyEdit:
+    """Keep neither the question nor user-visible field text alive while the editor has focus."""
+
+    question: ReferenceType[Clarification]
+    original: int
+    editor: int
+
+    @staticmethod
+    def _target(state: dict) -> int | None:
+        if not named_focus(state) or not state["ax_focus"].get("after_cmd"):
+            return None
+        return hash((focus_identity(state), state["ax_focus"]["after_cmd"]))
+
+    @classmethod
+    def update(
+        cls, pause: ReplyEdit | None, question: Clarification | None, before: dict, after: dict
+    ) -> tuple[ReplyEdit | None, bool]:
+        """Return the outstanding pause and whether the original binding must be invalidated."""
+        if pause is None and "editing_reply" not in after:
+            return None, focus_identity(before) != focus_identity(after)
+        if (
+            question is None
+            or (pause is not None and pause.question() is not question)
+            or before.get("frames_held")
+            or after.get("frames_held")
+            or not 0 <= monotonic() - question.issued_at < CHOICE_TTL_S
+        ):
+            return None, True
+        if after.get("editing_reply") is True:
+            bundle = after.get("frontmost_bundle")
+            if not isinstance(bundle, str) or not bundle.strip() or after.get("ax_focus") is not None:
+                return None, True
+            editor = hash(repr(focus_identity(after)))
+            if pause is not None:
+                return (pause, False) if editor == pause.editor else (None, True)
+            original = cls._target(before)
+            if original is not None and bundle != before.get("frontmost_bundle"):
+                return cls(ref(question), original, editor), False
+        if pause is not None and after.get("editing_reply") is False and cls._target(after) == pause.original:
+            return None, False
+        return None, True

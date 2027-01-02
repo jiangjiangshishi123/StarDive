@@ -75,6 +75,10 @@ pub trait ProcessProbe {
     fn question_focus_stamp(&self, _target: TargetBinding) -> Option<Vec<u8>> {
         None
     }
+    /// The native reply editor took foreground directly from this verified window.
+    fn editing_reply(&self, _stamp: &[u8]) -> bool {
+        false
+    }
     /// Process instance owning the visible top-level window at global physical `(x, y)`.
     /// `None` means unsupported; `Some(None)` means no readable owner at that point.
     fn process_at(&self, _x: i32, _y: i32) -> Option<Option<TargetBinding>> {

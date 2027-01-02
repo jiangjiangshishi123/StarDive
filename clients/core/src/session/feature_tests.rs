@@ -2499,6 +2499,7 @@ fn gate3_web_canvas_animated_surface_allows_reobserved_click_and_enforces_all_ha
 
 #[derive(Clone)]
 struct QuestionDesktop {
+    editor: Rc<Cell<bool>>,
     front: Rc<Cell<Option<TargetBinding>>>,
     stamp: Rc<Cell<Option<u8>>>,
     title: Rc<Cell<&'static str>>,
@@ -2508,6 +2509,9 @@ struct QuestionDesktop {
 }
 
 impl privacy::ProcessProbe for QuestionDesktop {
+    fn editing_reply(&self, stamp: &[u8]) -> bool {
+        self.editor.get() && stamp == [1] && self.front.get().is_some_and(|t| t.pid == 10)
+    }
     fn question_focus_stamp(&self, target: TargetBinding) -> Option<Vec<u8>> {
         assert_eq!(self.front.get(), Some(target));
         self.stamp.get().map(|n| vec![n])
@@ -2551,6 +2555,7 @@ impl Accessibility for QuestionDesktop {
 fn question_client() -> (Client<MemTransport>, MemTransport, QuestionDesktop, Value) {
     let (mut client, peer, _, _) = fixture();
     let desk = QuestionDesktop {
+        editor: Rc::new(Cell::new(false)),
         front: Rc::new(Cell::new(Some(TargetBinding { pid: 5, start_time: 17 }))),
         stamp: Rc::new(Cell::new(Some(1))),
         title: Rc::new(Cell::new("Page")),
@@ -2702,6 +2707,95 @@ fn clarification_checks_the_real_foreground_before_forwarding_text() {
         assert_eq!(input["type"], ev::INPUT_TEXT_APPEND);
         assert_eq!(input["data"], json!({"text":"2"}));
         assert!(peer.recv(Duration::ZERO).unwrap().is_none());
+    }
+}
+
+#[test]
+fn clarification_reports_the_editor_and_only_rebinds_after_verification() {
+    fn take(peer: &mut MemTransport) -> Value {
+        let Some(Incoming::Text(raw)) = peer.recv(Duration::ZERO).unwrap() else {
+            panic!("expected a state or a reply");
+        };
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    for end in [
+        "same", "window", "field", "process", "race", "lost", "other", "expired", "hold", "active",
+    ] {
+        let (mut client, mut peer, desk, cases) = question_client();
+        let original = desk.front.get();
+        assert_eq!(
+            take(&mut peer)["data"]["ax_focus"],
+            cases["states"]["original"]["ax_focus"]
+        );
+        client
+            .handle(&BrainEvent::parse(&cases["questions"][1].to_string()).unwrap())
+            .unwrap();
+        desk.front.set(Some(TargetBinding {
+            pid: 10,
+            start_time: 42,
+        }));
+        desk.editor.set(true);
+        let reads = desk.reads.get();
+        client.sync_state().unwrap();
+        let editing = take(&mut peer);
+        assert_eq!(editing["type"], ev::CLIENT_STATE);
+        assert_eq!(
+            editing["data"]["frontmost_bundle"],
+            cases["states"]["editing"]["frontmost_bundle"]
+        );
+        assert_eq!(editing["data"]["editing_reply"], true);
+        assert!(editing["data"].get("ax_focus").is_none());
+        // No read of the input field while the user spends more than five seconds typing.
+        client.last_ax_focus.as_mut().unwrap().2 = Instant::now() - Duration::from_secs(20);
+        client.sync_state().unwrap();
+        assert_eq!(reads, desk.reads.get());
+        match end {
+            "lost" | "other" | "hold" => {
+                match end {
+                    "lost" => desk.editor.set(false),
+                    "other" => desk.front.set(Some(TargetBinding {
+                        pid: 13,
+                        start_time: 22,
+                    })),
+                    _ => client.frames_held_pending_since = Some(client.now()),
+                }
+                client.sync_state().unwrap();
+                assert!(client.question_focus.is_none());
+                assert!(take(&mut peer)["data"].get("editing_reply").is_none());
+                client.frames_held_pending_since = None;
+            }
+            "expired" => client.question_focus.as_mut().unwrap().deadline = Instant::now(),
+            "field" => desk.title.set("Other"),
+            "window" => desk.stamp.set(Some(2)),
+            "race" => desk.changed_during_read.set(true),
+            _ => {}
+        }
+        if end != "active" {
+            desk.editor.set(false);
+            desk.front.set(if end == "process" {
+                Some(TargetBinding { pid: 5, start_time: 19 })
+            } else {
+                original
+            });
+        }
+        client.send_text("2").unwrap();
+        if !matches!(end, "lost" | "other" | "hold") {
+            let state = take(&mut peer);
+            assert_eq!(state["type"], ev::CLIENT_STATE, "{end}");
+            if end == "same" {
+                assert_eq!(state["data"]["editing_reply"], false);
+                assert_eq!(state["data"]["ax_focus"], cases["states"]["restored"]["ax_focus"]);
+                assert!(desk.reads.get() > reads);
+            } else {
+                assert!(state["data"].get("editing_reply").is_none(), "{end}");
+                assert!(state["data"].get("ax_focus").is_none(), "{end}");
+                assert!(client.question_focus.is_none(), "{end}");
+            }
+        }
+        let input = take(&mut peer);
+        assert_eq!(input["type"], ev::INPUT_TEXT_APPEND);
+        assert_eq!(input["data"], json!({"text":"2"}));
     }
 }
 
