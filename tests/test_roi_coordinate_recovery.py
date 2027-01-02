@@ -22,20 +22,37 @@ from test_form_focus_and_roi_reliability import _jpeg_bytes, _ScriptedRealtimeAd
 _CASES = Path(__file__).parents[1] / "protocol/client-contract/roi_coordinate_cases.json"
 _CLICK = "click 150 150"
 _DONE = "done 已点击绿色方块"
+_WINDOW = [65, 65, 668, 668]
 
 
 @pytest.mark.parametrize("case", json.loads(_CASES.read_text(encoding="utf-8"))["cases"], ids=lambda c: c["id"])
 def test_coordinate_conflict_boundaries(case):
     x, y = case["local"]
     cmd = ActionCommand("click", {"x": x, "y": y})
-    assert _is_roi_fullscreen_coord_echo(cmd, tuple(case["screen"]), tuple(case["crop"])) is case["conflict"]
+    assert (
+        _is_roi_fullscreen_coord_echo(
+            cmd, tuple(case["screen"]), tuple(case["crop"]), adjusted_click=case.get("adjusted_click", False)
+        )
+        is case["conflict"]
+    )
+
+
+def test_adjusted_click_requires_an_origin_and_a_standalone_click():
+    click = ActionCommand("click", {"x": 150, "y": 150})
+    assert not _is_roi_fullscreen_coord_echo(click, None, tuple(_WINDOW), adjusted_click=True)
+    combo = ActionCommand("combo", {"actions": (click,)})
+    assert not _is_roi_fullscreen_coord_echo(combo, (150, 150), tuple(_WINDOW), adjusted_click=True)
+    for verb in ("double_click", "right_click", "draw_label"):
+        cmd = ActionCommand(verb, click.args)
+        assert not _is_roi_fullscreen_coord_echo(cmd, (150, 150), tuple(_WINDOW), adjusted_click=True)
 
 
 class _Screen:
-    """The wrong projection lands on the orange square at half the target coordinates."""
+    """The wrong projection lands on the orange square beside the intended green square."""
 
-    def __init__(self, fault):
+    def __init__(self, fault, returned_crop=None):
         self.fault = fault
+        self.returned_crop = returned_crop
         self.requests = []
         self.dispatched = []
         self.replies = []
@@ -49,15 +66,20 @@ class _Screen:
         ts = s.clock.now() + 0.01
         width, height = (992, 640) if crop else (1376, 896) if hires else (1024, 640)
         x, y, w, h = crop or (0, 0, 1000, 1000)
+        if crop and self.returned_crop:
+            width, height = round(2880 * w / 1000), round(1800 * h / 1000)
         image = Image.new("RGB", (width, height), (40, 52, 60))
         draw = ImageDraw.Draw(image)
-        for center, color in ((75, "orange"), (150, "green" if not self.dispatched else "white")):
+        target, neighbor, radius = (150, 165, 5) if self.returned_crop else (150, 75, 20)
+        if self.fault == "swapped":
+            target, neighbor = neighbor, target
+        for center, color in ((neighbor, "orange"), (target, "green" if not self.dispatched else "white")):
             draw.rectangle(
                 (
-                    (center - x - 20) * width / w,
-                    (center - y - 20) * height / h,
-                    (center - x + 20) * width / w,
-                    (center - y + 20) * height / h,
+                    (center - x - radius) * width / w,
+                    (center - y - radius) * height / h,
+                    (center - x + radius) * width / w,
+                    (center - y + radius) * height / h,
                 ),
                 fill=color,
             )
@@ -84,7 +106,7 @@ class _Screen:
             crop = data.get("region")
             self.requests.append(crop)
             if crop:
-                await self.frame(crop=crop)
+                await self.frame(crop=self.returned_crop or crop)
                 return
             if self.fault == "timeout":
                 return
@@ -128,9 +150,9 @@ class _Adapter(_ScriptedRealtimeAdapter):
             await self.board.frame()
 
 
-def _run(monkeypatch, replies, *, host="macos", fault="", **limits):
+def _run(monkeypatch, replies, *, host="macos", fault="", returned_crop=None, **limits):
     brain_host.as_brain_host(monkeypatch, host)
-    ws = _Screen(fault)
+    ws = _Screen(fault, returned_crop)
     if fault in ("deadline", "late_deadline"):
         clock = SimpleNamespace(monotonic=lambda: ws.now, time=time.time, perf_counter=time.perf_counter)
         monkeypatch.setattr(qwen_direct, "time", clock)
@@ -192,6 +214,59 @@ def test_fixed_point_keeps_the_crop(monkeypatch):
     ws = _run(monkeypatch, ["click 500 500", "click 500 500", _DONE, _DONE])
     assert ws.dispatched == [(2, "click 512 320")]
     assert "roi_coord_frame_mismatch" not in str(ws.history)
+
+
+@pytest.mark.parametrize("host", ["macos", "windows"])
+@pytest.mark.parametrize("echo", [_CLICK, "click 154 147"])
+def test_window_adjusted_click_rechecks_in_full_instead_of_hitting_neighbor(monkeypatch, host, echo):
+    ws = _run(monkeypatch, [_CLICK, echo, _CLICK, _DONE, _DONE], host=host, returned_crop=_WINDOW)
+    assert ws.dispatched == [(3, "click 206 134")]
+    assert ws.requests[:2] == [[0, 0, 500, 500], None]
+    assert ws.adapter.crop_regions[:3] == [None, tuple(_WINDOW), None]
+    assert ws.history[1] == ("", "click->roi_coord_frame_mismatch")
+
+
+def test_window_adjusted_click_accepts_local_projection_without_an_extra_step(monkeypatch):
+    ws = _run(monkeypatch, [_CLICK, "click 127 127", _DONE, _DONE], returned_crop=_WINDOW)
+    # (65 + 127 * .668) / 1000 maps to (153.43, 95.90) on the 1024 x 640 frame.
+    assert ws.dispatched == [(2, "click 153 96")]
+    assert "roi_coord_frame_mismatch" not in str(ws.history)
+
+
+def test_window_adjusted_click_never_substitutes_the_original_screen_point(monkeypatch):
+    ws = _run(monkeypatch, [_CLICK, _CLICK, "click 165 165", _DONE, _DONE], returned_crop=_WINDOW, fault="swapped")
+    assert ws.dispatched == [(3, "click 227 148")]
+
+
+@pytest.mark.parametrize("verb", ["double_click", "right_click"])
+def test_window_adjustment_for_a_different_source_verb_keeps_its_old_tolerance(monkeypatch, verb):
+    ws = _run(monkeypatch, [f"{verb} 150 150", _CLICK, _DONE, _DONE], returned_crop=_WINDOW, fault="swapped")
+    assert ws.dispatched == [(2, "click 169 106")]
+    assert "roi_coord_frame_mismatch" not in str(ws.history)
+
+
+def test_window_adjusted_click_without_observation_budget_stays_unexecuted(monkeypatch):
+    ws = _run(monkeypatch, [_CLICK, _CLICK], returned_crop=_WINDOW, max_steps=1, max_observe_steps=1)
+    assert ws.dispatched == []
+    assert ws.requests == [[0, 0, 500, 500]]
+    assert ws.history[1][1] == "click->roi_coord_frame_mismatch"
+
+
+@pytest.mark.parametrize(("offset", "recheck"), [(5, False), (6, True)])
+def test_only_a_material_crop_adjustment_widens_the_click_check(monkeypatch, offset, recheck):
+    point = "click 32 32"
+    replies = [point, point] + ([point] if recheck else []) + [_DONE, _DONE]
+    ws = _run(monkeypatch, replies, returned_crop=[offset, 5, 500, 500])
+    assert ws.requests[0] == [0, 0, 500, 500]
+    assert len(ws.dispatched) == 1 and ws.dispatched[0][0] == (3 if recheck else 2)
+    assert ("roi_coord_frame_mismatch" in str(ws.history)) is recheck
+
+
+@pytest.mark.parametrize("fault", ["hold", "timeout", "takeover", "target", "old_capture", "stop"])
+def test_window_adjustment_preserves_recovery_interrupts(monkeypatch, fault):
+    ws = _run(monkeypatch, [_CLICK, _CLICK, _CLICK, _DONE, _DONE], returned_crop=_WINDOW, fault=fault)
+    assert ws.requests[:2] == [[0, 0, 500, 500], None]
+    assert ws.dispatched == []
 
 
 def test_explicit_new_crop_rearms_conflict_check_without_replaying(monkeypatch):

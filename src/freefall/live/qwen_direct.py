@@ -656,6 +656,7 @@ _MAX_UI_ERROR_RETRIES = 2
 
 
 _PRE_DRAW_INSPECT_VERBS = frozenset({"draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "callout"})
+_ROI_ECHO_RADIUS = 12.0
 _ROI_ECHO_CHECK_VERBS = frozenset(
     {"click", "double_click", "right_click", "draw_box", "draw_circle", "draw_label", "callout"}
 )
@@ -732,6 +733,8 @@ def _is_roi_fullscreen_coord_echo(
     origin_global: tuple[int, int] | None,
     crop_region: tuple[float, float, float, float] | None,
     origin_globals: Sequence[tuple[int, int]] | None = None,
+    *,
+    adjusted_click: bool = False,
 ) -> bool:
     """Detect when a model copies (or nearly echoes) its preceding full-screen click/draw coords into an offset ROI."""
     origins: tuple[tuple[int, int], ...] = (
@@ -756,12 +759,23 @@ def _is_roi_fullscreen_coord_echo(
     rx, ry = int(cmd.args["x"]), int(cmd.args["y"])
     for gx, gy in origins:
         global_dist = math.hypot(rx - gx, ry - gy)
-        if global_dist > 12.0:
+        if global_dist > _ROI_ECHO_RADIUS:
             continue
         # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
         local_x = (gx - cx) / cw * 1000.0
         local_y = (gy - cy) / ch * 1000.0
         local_dist = math.hypot(rx - local_x, ry - local_y)
+        # The client fitted the requested crop to a window. Even a small offset can
+        # land on the next button. Only recheck a single click whose original target
+        # is in this crop and whose proposal matches the screen but not the local point.
+        if (
+            adjusted_click
+            and cmd.verb == "click"
+            and 0 <= local_x <= 1000
+            and 0 <= local_y <= 1000
+            and local_dist > _ROI_ECHO_RADIUS
+        ):
+            return True
         # Exact echo (<=2 grid units) uses the original 60-unit separation floor; near-echo (<=12)
         # requires a stronger >=80-unit separation from the projected local target to avoid false positives.
         if abs(rx - gx) <= 2 and abs(ry - gy) <= 2:
@@ -981,6 +995,7 @@ class _InspectROIRequest:
     returning_to_parent: bool = False
     sticky: bool = False
     window_snap: bool = False
+    single_click: bool = False
 
 
 @dataclass(frozen=True)
@@ -9244,6 +9259,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_roi_recovery, roi_recovery = roi_recovery, None
+                step_adjusted_click = False
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
                 turn_steps += 1
@@ -9542,6 +9558,12 @@ class QwenDirectLiveAgent:
                             abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 5.0
                             for i in range(4)
                         ):
+                            step_adjusted_click = (
+                                step_requested_region is not None
+                                and step_inspect_src == "pre_click_roi"
+                                and step_roi_request is not None
+                                and step_roi_request.single_click
+                            )
                             step_requested_region = _freeze_crop_region(client_crop_region)
                     else:
                         if step_roi_request is None and marker is None:
@@ -10375,6 +10397,7 @@ class QwenDirectLiveAgent:
                     step_crop_region=step_crop_region,
                     step_last_roi_region=last_roi_region,
                     step_requested_region=step_requested_region,
+                    step_adjusted_click=step_adjusted_click,
                     step_crop_active=step_crop_active,
                     step_roi_recovery=step_roi_recovery,
                     step_tier=step_tier,
@@ -10584,6 +10607,7 @@ class QwenDirectLiveAgent:
                             roi_origin_global_point,
                             step_crop_region,
                             origin_globals=roi_origin_global_points if roi_origin_global_point is not None else (),
+                            adjusted_click=step_adjusted_click,
                         ):
                             # Veto before remapping. The normal turn budget can stop the
                             # next observation, but can never authorize this instruction.
@@ -10969,6 +10993,7 @@ class QwenDirectLiveAgent:
                                 next_inspect_roi = _InspectROIRequest(
                                     focus=roi_origin_global_point,
                                     funnel_level=1,
+                                    single_click=cmd.verb == "click",
                                 )
                                 input_hint = _ROI_PRE_CLICK_CONFIRM_HINT
                                 rcpt, control = "scheduled_inspect", "inspect"

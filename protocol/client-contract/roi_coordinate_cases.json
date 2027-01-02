@@ -12,6 +12,13 @@
     {"id": "drift-separation", "screen": [90, 0], "crop": [0, 0, 500, 500], "local": [100, 0], "conflict": true},
     {"id": "under-drift-separation", "screen": [89, 0], "crop": [0, 0, 500, 500], "local": [99, 0], "conflict": false},
     {"id": "local-projection", "screen": [150, 150], "crop": [0, 0, 500, 500], "local": [300, 300], "conflict": false},
-    {"id": "fixed-point", "screen": [500, 500], "crop": [250, 250, 500, 500], "local": [500, 500], "conflict": false}
+    {"id": "fixed-point", "screen": [500, 500], "crop": [250, 250, 500, 500], "local": [500, 500], "conflict": false},
+    {"id": "adjusted-echo", "screen": [150, 150], "crop": [65, 65, 668, 668], "local": [150, 150], "adjusted_click": true, "conflict": true},
+    {"id": "adjusted-near", "screen": [150, 150], "crop": [65, 65, 668, 668], "local": [154, 147], "adjusted_click": true, "conflict": true},
+    {"id": "adjusted-local", "screen": [150, 150], "crop": [65, 65, 668, 668], "local": [127, 127], "adjusted_click": true, "conflict": false},
+    {"id": "adjusted-beyond-radius", "screen": [150, 150], "crop": [65, 65, 668, 668], "local": [159, 159], "adjusted_click": true, "conflict": false},
+    {"id": "adjusted-local-boundary", "screen": [150, 150], "crop": [81, 75, 500, 500], "local": [150, 150], "adjusted_click": true, "conflict": false},
+    {"id": "adjusted-fixed-point", "screen": [500, 500], "crop": [250, 250, 500, 500], "local": [500, 500], "adjusted_click": true, "conflict": false},
+    {"id": "adjusted-origin-outside", "screen": [20, 100], "crop": [25, 50, 500, 500], "local": [20, 100], "adjusted_click": true, "conflict": false}
   ]
 }
