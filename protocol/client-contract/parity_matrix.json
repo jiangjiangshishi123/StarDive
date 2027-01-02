@@ -811,6 +811,7 @@
           "tests/test_stardive_codex_engine.py",
           "tests/test_smart_memory_and_slowbrain.py",
           "tests/test_realtime_inspect_roi.py",
+          "tests/test_stardive_0998_general_fixes.py",
           "tests/test_client_contract.py"
         ]
       },
