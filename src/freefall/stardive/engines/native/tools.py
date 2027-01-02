@@ -535,6 +535,20 @@ async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> Too
     if art is None:
         return ToolOutcome(ok=False, output="隐私代际已变更，产出物登记已作废。", error="privacy_epoch_stale")
     ctx.registered_artifacts.append(art)
+    if ctx.allow_history:
+        from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
+
+        try:
+            RevisionDeltaEngine(ctx.coordinator.store).on_artifact_registered(
+                artifact=art,
+                path=target,
+                task=ctx.task,
+                loaded_skills=ctx.loaded_skills,
+                critiques=ctx.steer_notes,
+                expected_privacy_epoch=ctx.privacy_epoch,
+            )
+        except Exception as exc:
+            _log.debug("revision_delta_register_err err=%s", type(exc).__name__)
     return ToolOutcome(
         ok=True,
         output=f"产出物已核验并登记：{art.ref}（{art.title}，sha256={digest[:12]}）",
@@ -568,6 +582,12 @@ async def _tool_skill_load(args: dict[str, Any], ctx: ToolContext) -> ToolOutcom
         parts.append("可用校验/渲染脚本：" + "、".join(loaded.scripts))
     if loaded.meta.verify_hint:
         parts.append(f"必做自检要求：{loaded.meta.verify_hint}")
+    if ctx.allow_history:
+        pb = ctx.coordinator.store.get_skill_playbook(loaded.meta.skill_id)
+        if pb is not None:
+            playbook_tail = pb.format_skill_tail()
+            if playbook_tail:
+                parts.append(playbook_tail)
     return ToolOutcome(
         ok=True,
         output="\n\n".join(parts),
@@ -640,6 +660,8 @@ async def _tool_ask_user(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
 
 
 async def _tool_matter_memory_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    if not ctx.allow_history:
+        return ToolOutcome(ok=True, output="当前处于临时会话，已隔离历史事项与个人偏好。")
     section = str(args.get("section") or "all").strip().lower()
     store = ctx.coordinator.store
     parts: list[str] = []
@@ -665,6 +687,13 @@ async def _tool_matter_memory_read(args: dict[str, Any], ctx: ToolContext) -> To
         arts = store.list_artifacts(matter_id=mid, latest_only=True, limit=10)
         if arts:
             parts.append("本事项产出物：\n" + "\n".join(f"- {a.ref}: {a.title} ({a.artifact_type}, {a.location or '无路径'})" for a in arts))
+    if section in ("all", "revisions"):
+        deltas = store.list_revision_deltas(matter_id=mid, limit=4)
+        if deltas:
+            parts.append(
+                "本事项历史改稿复盘：\n"
+                + "\n".join(f"- [{d.source_kind}/{d.skill_id}] {d.delta_summary_md}" for d in deltas)
+            )
     if section in ("all", "events"):
         evs = store.list_events(matter_id=mid, after_seq=matter.summary_covered_seq, limit=25)
         facts = [f"- seq={e.seq} [{e.kind}] {json.dumps(e.payload, ensure_ascii=False)[:180]}" for e in evs]

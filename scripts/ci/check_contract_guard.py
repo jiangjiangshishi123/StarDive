@@ -84,6 +84,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/agent_os/conversation.py",
         "src/freefall/stardive/agent_os/memory_scope.py",
         "src/freefall/stardive/agent_os/models.py",
+        "src/freefall/stardive/agent_os/revision_delta.py",
         "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/intent.py",  # R-G2-08 literal values and independent restrictions

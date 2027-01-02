@@ -209,7 +209,17 @@ class PreFlightAlignment:
                     reason="broad_request_with_personal_context",
                 )
 
-        # Default Case A: Proceed directly.
+        # Default Case A: Check whether the matched skill playbook has a genuine style conflict
+        # (e.g. established concise habit vs last revision switched to detailed) before proceeding silently.
+        conflict_decision = self._check_playbook_conflict(
+            cleaned,
+            coordinator=coordinator,
+            eff_matter=eff_matter,
+            style_hint=style_hint,
+        )
+        if conflict_decision is not None:
+            return conflict_decision
+
         resolved_ref = ""
         if eff_matter:
             ref_res = coordinator.resolve_artifact_reference(cleaned, matter_id=eff_matter)
@@ -221,6 +231,63 @@ class PreFlightAlignment:
             resolved_artifact_ref=resolved_ref,
             style_hint=style_hint,
             reason="clear_default",
+        )
+
+    @staticmethod
+    def _check_playbook_conflict(
+        cleaned: str,
+        *,
+        coordinator: ConversationCoordinator,
+        eff_matter: str | None,
+        style_hint: str,
+    ) -> PreFlightDecision | None:
+        from freefall.stardive.agent_os.revision_delta import extract_critique_style_signals, infer_skill_id
+
+        skill_id = infer_skill_id(goal_text=cleaned)
+        if not skill_id or skill_id == "general":
+            return None
+        pb = coordinator.store.get_skill_playbook(skill_id)
+        if pb is None or not isinstance(pb.conflict, dict):
+            return None
+        dim = str(pb.conflict.get("dim") or "").strip()
+        note = pb.conflict_note
+        default_label = str(pb.conflict.get("default_label") or "").strip()
+        recent_label = str(pb.conflict.get("recent_label") or "").strip()
+        default_rule = str(pb.conflict.get("default_rule") or "").strip()
+        recent_rule = str(pb.conflict.get("recent_rule") or "").strip()
+        if not (dim and note and default_label and recent_label):
+            return None
+        # If the user already explicitly stated this style dimension in the current request, never ask.
+        explicit_dims = {d for d, _, _ in extract_critique_style_signals([cleaned])}
+        if dim in explicit_dims:
+            coordinator.store.clear_skill_playbook_conflict(skill_id)
+            return None
+        opts = (
+            PreFlightOption(
+                option_id="1",
+                label=f"按你常用的「{default_label}」来做",
+                mode="use_playbook_default",
+                matter_id=eff_matter,
+                skill_id=skill_id,
+                style_directive=default_rule or default_label,
+            ),
+            PreFlightOption(
+                option_id="2",
+                label=f"沿用上次改稿的「{recent_label}」",
+                mode="use_recent_override",
+                matter_id=eff_matter,
+                skill_id=skill_id,
+                style_directive=recent_rule or recent_label,
+            ),
+        )
+        opt_lines = "\n".join(f"{i}. {o.label}" for i, o in enumerate(opts, start=1))
+        return PreFlightDecision(
+            action="confirm_scope",
+            question=f"{note}，这次你想按哪种风格做？\n{opt_lines}",
+            options=opts,
+            resolved_matter_id=eff_matter,
+            style_hint=style_hint,
+            reason="playbook_style_conflict",
         )
 
     @staticmethod
@@ -375,6 +442,14 @@ def resolve_preflight_reply(
     if any(k in low for k in ("新开", "独立", "新主题", "不要旧", "不带旧")):
         for opt in decision.options:
             if opt.mode == "fresh_independent":
+                return opt, cleaned
+    if any(k in low for k in ("常用", "平时", "习惯", "默认")):
+        for opt in decision.options:
+            if opt.mode == "use_playbook_default":
+                return opt, cleaned
+    if any(k in low for k in ("上次", "改稿", "沿用上次")):
+        for opt in decision.options:
+            if opt.mode == "use_recent_override":
                 return opt, cleaned
 
     return None, cleaned

@@ -16,13 +16,16 @@ from typing import Any
 
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
+    ArtifactSnapshot,
     EngineRunRecord,
     EventRecord,
     EvidenceState,
     MatterRecord,
     MemoryRule,
+    RevisionDeltaRecord,
     RuleScope,
     RuleStatus,
+    SkillPlaybookRecord,
     TaskRecord,
     UserProfile,
 )
@@ -222,6 +225,50 @@ class AgentOSStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_os_engine_runs_thread
                     ON os_engine_runs(engine_kind, thread_id);
+                CREATE TABLE IF NOT EXISTS os_artifact_snapshots (
+                    artifact_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    matter_id TEXT,
+                    task_id TEXT,
+                    skill_id TEXT NOT NULL DEFAULT '',
+                    artifact_type TEXT NOT NULL DEFAULT '',
+                    location_enc TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    outline_enc TEXT NOT NULL DEFAULT '',
+                    metrics_enc TEXT NOT NULL DEFAULT '{}',
+                    privacy_epoch INTEGER NOT NULL,
+                    captured_at REAL NOT NULL,
+                    PRIMARY KEY (artifact_id, version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_os_artifact_snapshots_recent
+                    ON os_artifact_snapshots(captured_at DESC);
+                CREATE TABLE IF NOT EXISTS os_revision_deltas (
+                    delta_id TEXT PRIMARY KEY,
+                    matter_id TEXT,
+                    task_id TEXT,
+                    artifact_id TEXT NOT NULL,
+                    skill_id TEXT NOT NULL DEFAULT '',
+                    source_kind TEXT NOT NULL,
+                    base_version INTEGER NOT NULL DEFAULT 1,
+                    final_version INTEGER NOT NULL DEFAULT 1,
+                    draft_issues_enc TEXT NOT NULL DEFAULT '',
+                    user_critiques_enc TEXT NOT NULL DEFAULT '',
+                    adopted_traits_enc TEXT NOT NULL DEFAULT '',
+                    summary_md_enc TEXT NOT NULL DEFAULT '',
+                    final_content_hash TEXT NOT NULL DEFAULT '',
+                    privacy_epoch INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_os_revision_deltas_matter
+                    ON os_revision_deltas(matter_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_os_revision_deltas_artifact
+                    ON os_revision_deltas(artifact_id, final_content_hash);
+                CREATE TABLE IF NOT EXISTS os_skill_playbooks (
+                    skill_id TEXT PRIMARY KEY,
+                    payload_enc TEXT NOT NULL DEFAULT '{}',
+                    privacy_epoch INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             self.db.execute("INSERT OR IGNORE INTO os_meta (key, value) VALUES ('privacy_epoch', '1')")
@@ -1242,6 +1289,22 @@ class AgentOSStore:
 
         _atomic_write_text(mdir / "background.md", bg_text)
         _atomic_write_text(mdir / "rules.md", rules_text)
+        deltas = self.list_revision_deltas(matter_id=matter_id, limit=8)
+        rev_file = mdir / "revision_notes.md"
+        if deltas:
+            rev_lines = [
+                f"# 改稿复盘记录：{matter.title}",
+                "",
+                "<!-- 由 StarDive 在后台静默记录人机产出差距与定稿特征，受隐私清空统一管控。 -->",
+                "",
+            ]
+            for d in deltas:
+                rev_lines.append(f"## {d.artifact_id} ({d.source_kind}, v{d.base_version}→v{d.final_version})")
+                rev_lines.append(d.delta_summary_md)
+                rev_lines.append("")
+            _atomic_write_text(rev_file, "\n".join(rev_lines).rstrip() + "\n")
+        elif rev_file.exists():
+            self._atomic_remove_path(rev_file)
         digest = hashlib.sha256(rules_text.encode("utf-8")).hexdigest()[:24]
         with self._lock, self.db:
             self.db.execute("UPDATE os_matters SET md_hash = ? WHERE matter_id = ?", (digest, matter_id))
@@ -1333,12 +1396,15 @@ class AgentOSStore:
             self.db.execute("DELETE FROM os_events WHERE matter_id = ?", (matter_id,))
             self.db.execute("DELETE FROM os_tasks WHERE matter_id = ?", (matter_id,))
             self.db.execute("DELETE FROM os_artifacts WHERE matter_id = ?", (matter_id,))
+            self.db.execute("DELETE FROM os_artifact_snapshots WHERE matter_id = ?", (matter_id,))
+            self.db.execute("DELETE FROM os_revision_deltas WHERE matter_id = ?", (matter_id,))
             self.db.execute(
                 "DELETE FROM os_memory_rules WHERE scope_kind = 'matter' AND scope_id = ?",
                 (matter_id,),
             )
             self.db.execute("DELETE FROM os_engine_runs WHERE matter_id = ?", (matter_id,))
             self.db.execute("DELETE FROM os_matters WHERE matter_id = ?", (matter_id,))
+            self._prune_playbook_candidates_for_matter_locked(matter_id, new_epoch)
         if matter is not None:
             mdir = self.matter_markdown_dir(matter)
             if mdir is not None and mdir.exists():
@@ -1403,6 +1469,9 @@ class AgentOSStore:
                 "os_events",
                 "os_tasks",
                 "os_artifacts",
+                "os_artifact_snapshots",
+                "os_revision_deltas",
+                "os_skill_playbooks",
                 "os_memory_rules",
                 "os_engine_runs",
                 "os_matters",
@@ -1570,3 +1639,414 @@ class AgentOSStore:
             work_domains=eff_domains,
             style_preferences=eff_styles,
         )
+
+    # ------------------------------------------------------------------
+    # Artifact snapshots, revision deltas & personal skill playbooks
+    # ------------------------------------------------------------------
+
+    def upsert_artifact_snapshot(
+        self,
+        snapshot: ArtifactSnapshot,
+        *,
+        expected_privacy_epoch: int | None = None,
+    ) -> ArtifactSnapshot | None:
+        if _is_unsafe_memory_text(snapshot.outline_text):
+            return None
+        safe_outline = redact_memory_text(snapshot.outline_text.strip(), limit=2200, preserve_newlines=True)
+        now = snapshot.captured_at or time.time()
+        with self._lock, self.db:
+            if not self._epoch_valid_locked(expected_privacy_epoch):
+                return None
+            epoch = self.privacy_epoch()
+            self.db.execute(
+                """
+                INSERT INTO os_artifact_snapshots (
+                    artifact_id, version, matter_id, task_id, skill_id, artifact_type,
+                    location_enc, content_hash, outline_enc, metrics_enc, privacy_epoch, captured_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(artifact_id, version) DO UPDATE SET
+                    matter_id = excluded.matter_id,
+                    task_id = excluded.task_id,
+                    skill_id = excluded.skill_id,
+                    artifact_type = excluded.artifact_type,
+                    location_enc = excluded.location_enc,
+                    content_hash = excluded.content_hash,
+                    outline_enc = excluded.outline_enc,
+                    metrics_enc = excluded.metrics_enc,
+                    privacy_epoch = excluded.privacy_epoch,
+                    captured_at = excluded.captured_at
+                """,
+                (
+                    snapshot.artifact_id,
+                    int(snapshot.version),
+                    snapshot.matter_id,
+                    snapshot.task_id,
+                    (snapshot.skill_id or "").strip().lower()[:64],
+                    (snapshot.artifact_type or "").strip().lower()[:32],
+                    self._seal(snapshot.location),
+                    (snapshot.content_hash or "").strip()[:128],
+                    self._seal(safe_outline),
+                    self._seal(json.dumps(snapshot.metrics or {}, ensure_ascii=False)),
+                    epoch,
+                    now,
+                ),
+            )
+        return self.get_artifact_snapshot(snapshot.artifact_id, version=snapshot.version)
+
+    def _row_to_snapshot(self, row: tuple[Any, ...]) -> ArtifactSnapshot:
+        try:
+            metrics = json.loads(self._open(row[9]) or "{}")
+            if not isinstance(metrics, dict):
+                metrics = {}
+        except ValueError:
+            metrics = {}
+        return ArtifactSnapshot(
+            artifact_id=str(row[0]),
+            version=int(row[1]),
+            matter_id=str(row[2]) if row[2] is not None else None,
+            task_id=str(row[3]) if row[3] is not None else None,
+            skill_id=str(row[4] or ""),
+            artifact_type=str(row[5] or ""),
+            location=self._open(row[6]),
+            content_hash=str(row[7] or ""),
+            outline_text=self._open(row[8]),
+            metrics=metrics,
+            privacy_epoch=int(row[10]),
+            captured_at=float(row[11]),
+        )
+
+    def get_artifact_snapshot(self, artifact_id: str, *, version: int | None = None) -> ArtifactSnapshot | None:
+        with self._lock:
+            if version is None:
+                row = self.db.execute(
+                    """
+                    SELECT artifact_id, version, matter_id, task_id, skill_id, artifact_type,
+                           location_enc, content_hash, outline_enc, metrics_enc, privacy_epoch, captured_at
+                    FROM os_artifact_snapshots WHERE artifact_id = ? ORDER BY version DESC LIMIT 1
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    """
+                    SELECT artifact_id, version, matter_id, task_id, skill_id, artifact_type,
+                           location_enc, content_hash, outline_enc, metrics_enc, privacy_epoch, captured_at
+                    FROM os_artifact_snapshots WHERE artifact_id = ? AND version = ?
+                    """,
+                    (artifact_id, int(version)),
+                ).fetchone()
+            return self._row_to_snapshot(row) if row else None
+
+    def list_recent_artifact_snapshots(
+        self,
+        *,
+        matter_id: str | None = None,
+        limit: int = 12,
+        max_age_s: float | None = None,
+    ) -> list[ArtifactSnapshot]:
+        cutoff = (time.time() - max_age_s) if max_age_s is not None else 0.0
+        with self._lock:
+            if matter_id is not None:
+                rows = self.db.execute(
+                    """
+                    SELECT s.artifact_id, s.version, s.matter_id, s.task_id, s.skill_id, s.artifact_type,
+                           s.location_enc, s.content_hash, s.outline_enc, s.metrics_enc, s.privacy_epoch, s.captured_at
+                    FROM os_artifact_snapshots s
+                    INNER JOIN (
+                        SELECT artifact_id, MAX(version) AS max_ver
+                        FROM os_artifact_snapshots
+                        GROUP BY artifact_id
+                    ) latest ON s.artifact_id = latest.artifact_id AND s.version = latest.max_ver
+                    WHERE s.matter_id = ? AND s.captured_at >= ?
+                    ORDER BY s.captured_at DESC
+                    LIMIT ?
+                    """,
+                    (matter_id, cutoff, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    """
+                    SELECT s.artifact_id, s.version, s.matter_id, s.task_id, s.skill_id, s.artifact_type,
+                           s.location_enc, s.content_hash, s.outline_enc, s.metrics_enc, s.privacy_epoch, s.captured_at
+                    FROM os_artifact_snapshots s
+                    INNER JOIN (
+                        SELECT artifact_id, MAX(version) AS max_ver
+                        FROM os_artifact_snapshots
+                        GROUP BY artifact_id
+                    ) latest ON s.artifact_id = latest.artifact_id AND s.version = latest.max_ver
+                    WHERE s.captured_at >= ?
+                    ORDER BY s.captured_at DESC
+                    LIMIT ?
+                    """,
+                    (cutoff, max(1, int(limit))),
+                ).fetchall()
+        return [self._row_to_snapshot(r) for r in rows]
+
+    def has_revision_delta_for_hash(self, artifact_id: str, final_content_hash: str) -> bool:
+        digest = (final_content_hash or "").strip()
+        if not artifact_id or not digest:
+            return False
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM os_revision_deltas WHERE artifact_id = ? AND final_content_hash = ? LIMIT 1",
+                (artifact_id, digest),
+            ).fetchone()
+            return row is not None
+
+    def record_revision_delta(
+        self,
+        delta: RevisionDeltaRecord,
+        *,
+        expected_privacy_epoch: int | None = None,
+    ) -> RevisionDeltaRecord | None:
+        if any(
+            _is_unsafe_memory_text(t)
+            for t in (delta.agent_draft_issues, delta.user_critiques, delta.final_adopted_traits, delta.delta_summary_md)
+        ):
+            return None
+        did = (delta.delta_id or f"D-{uuid.uuid4().hex[:8]}").strip()
+        safe_issues = redact_memory_text(delta.agent_draft_issues.strip(), limit=400, preserve_newlines=True)
+        safe_critiques = redact_memory_text(delta.user_critiques.strip(), limit=400, preserve_newlines=True)
+        safe_traits = redact_memory_text(delta.final_adopted_traits.strip(), limit=400, preserve_newlines=True)
+        safe_md = redact_memory_text(delta.delta_summary_md.strip(), limit=800, preserve_newlines=True)
+        now = delta.created_at or time.time()
+        with self._lock, self.db:
+            if not self._epoch_valid_locked(expected_privacy_epoch):
+                return None
+            epoch = self.privacy_epoch()
+            self.db.execute(
+                """
+                INSERT INTO os_revision_deltas (
+                    delta_id, matter_id, task_id, artifact_id, skill_id, source_kind,
+                    base_version, final_version, draft_issues_enc, user_critiques_enc,
+                    adopted_traits_enc, summary_md_enc, final_content_hash, privacy_epoch, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(delta_id) DO UPDATE SET
+                    draft_issues_enc = excluded.draft_issues_enc,
+                    user_critiques_enc = excluded.user_critiques_enc,
+                    adopted_traits_enc = excluded.adopted_traits_enc,
+                    summary_md_enc = excluded.summary_md_enc,
+                    final_content_hash = excluded.final_content_hash,
+                    privacy_epoch = excluded.privacy_epoch
+                """,
+                (
+                    did,
+                    delta.matter_id,
+                    delta.task_id,
+                    delta.artifact_id,
+                    (delta.skill_id or "").strip().lower()[:64],
+                    delta.source_kind,
+                    int(delta.base_version),
+                    int(delta.final_version),
+                    self._seal(safe_issues),
+                    self._seal(safe_critiques),
+                    self._seal(safe_traits),
+                    self._seal(safe_md),
+                    (delta.final_content_hash or "").strip()[:128],
+                    epoch,
+                    now,
+                ),
+            )
+        if delta.matter_id:
+            self.sync_matter_markdown(delta.matter_id)
+        rows = self.list_revision_deltas(matter_id=delta.matter_id, artifact_id=delta.artifact_id, limit=20)
+        for rec in rows:
+            if rec.delta_id == did:
+                return rec
+        return RevisionDeltaRecord(
+            delta_id=did,
+            matter_id=delta.matter_id,
+            task_id=delta.task_id,
+            artifact_id=delta.artifact_id,
+            skill_id=(delta.skill_id or "").strip().lower()[:64],
+            source_kind=delta.source_kind,
+            base_version=int(delta.base_version),
+            final_version=int(delta.final_version),
+            agent_draft_issues=safe_issues,
+            user_critiques=safe_critiques,
+            final_adopted_traits=safe_traits,
+            delta_summary_md=safe_md,
+            final_content_hash=(delta.final_content_hash or "").strip()[:128],
+            privacy_epoch=self.privacy_epoch(),
+            created_at=now,
+        )
+
+    def _row_to_revision_delta(self, row: tuple[Any, ...]) -> RevisionDeltaRecord:
+        return RevisionDeltaRecord(
+            delta_id=str(row[0]),
+            matter_id=str(row[1]) if row[1] is not None else None,
+            task_id=str(row[2]) if row[2] is not None else None,
+            artifact_id=str(row[3]),
+            skill_id=str(row[4] or ""),
+            source_kind=str(row[5]),
+            base_version=int(row[6]),
+            final_version=int(row[7]),
+            agent_draft_issues=self._open(row[8]),
+            user_critiques=self._open(row[9]),
+            final_adopted_traits=self._open(row[10]),
+            delta_summary_md=self._open(row[11]),
+            final_content_hash=str(row[12] or ""),
+            privacy_epoch=int(row[13]),
+            created_at=float(row[14]),
+        )
+
+    def list_revision_deltas(
+        self,
+        *,
+        matter_id: str | None = None,
+        artifact_id: str | None = None,
+        skill_id: str | None = None,
+        limit: int = 10,
+    ) -> list[RevisionDeltaRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if matter_id is not None:
+            clauses.append("matter_id = ?")
+            params.append(matter_id)
+        if artifact_id is not None:
+            clauses.append("artifact_id = ?")
+            params.append(artifact_id)
+        if skill_id is not None:
+            clauses.append("skill_id = ?")
+            params.append(skill_id.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self.db.execute(
+                f"""
+                SELECT delta_id, matter_id, task_id, artifact_id, skill_id, source_kind,
+                       base_version, final_version, draft_issues_enc, user_critiques_enc,
+                       adopted_traits_enc, summary_md_enc, final_content_hash, privacy_epoch, created_at
+                FROM os_revision_deltas
+                {where}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_revision_delta(r) for r in rows]
+
+    def _row_to_skill_playbook(self, row: tuple[Any, ...]) -> SkillPlaybookRecord:
+        try:
+            payload = json.loads(self._open(row[1]) or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except ValueError:
+            payload = {}
+        patterns = tuple(p for p in (payload.get("patterns") or []) if isinstance(p, dict))
+        candidates = tuple(c for c in (payload.get("candidates") or []) if isinstance(c, dict))
+        conflict = payload.get("conflict") if isinstance(payload.get("conflict"), dict) else None
+        return SkillPlaybookRecord(
+            skill_id=str(row[0]),
+            patterns=patterns,
+            candidates=candidates,
+            conflict=conflict,
+            privacy_epoch=int(row[2]),
+            updated_at=float(row[3]),
+        )
+
+    def get_skill_playbook(self, skill_id: str) -> SkillPlaybookRecord | None:
+        norm = (skill_id or "").strip().lower()
+        if not norm:
+            return None
+        with self._lock:
+            row = self.db.execute(
+                "SELECT skill_id, payload_enc, privacy_epoch, updated_at FROM os_skill_playbooks WHERE skill_id = ?",
+                (norm,),
+            ).fetchone()
+            return self._row_to_skill_playbook(row) if row else None
+
+    def list_skill_playbooks(self) -> list[SkillPlaybookRecord]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT skill_id, payload_enc, privacy_epoch, updated_at FROM os_skill_playbooks ORDER BY skill_id"
+            ).fetchall()
+        return [self._row_to_skill_playbook(r) for r in rows]
+
+    def upsert_skill_playbook(
+        self,
+        playbook: SkillPlaybookRecord,
+        *,
+        expected_privacy_epoch: int | None = None,
+    ) -> SkillPlaybookRecord | None:
+        norm = (playbook.skill_id or "").strip().lower()[:64]
+        if not norm:
+            return None
+        payload = {
+            "patterns": list(playbook.patterns[:8]),
+            "candidates": list(playbook.candidates[:16]),
+            "conflict": playbook.conflict if isinstance(playbook.conflict, dict) else None,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False)
+        if _is_unsafe_memory_text(encoded):
+            return None
+        now = time.time()
+        with self._lock, self.db:
+            if not self._epoch_valid_locked(expected_privacy_epoch):
+                return None
+            epoch = self.privacy_epoch()
+            self.db.execute(
+                """
+                INSERT INTO os_skill_playbooks (skill_id, payload_enc, privacy_epoch, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(skill_id) DO UPDATE SET
+                    payload_enc = excluded.payload_enc,
+                    privacy_epoch = excluded.privacy_epoch,
+                    updated_at = excluded.updated_at
+                """,
+                (norm, self._seal(encoded), epoch, now),
+            )
+        return self.get_skill_playbook(norm)
+
+    def clear_skill_playbook_conflict(
+        self,
+        skill_id: str,
+        *,
+        expected_privacy_epoch: int | None = None,
+    ) -> bool:
+        cur = self.get_skill_playbook(skill_id)
+        if cur is None or cur.conflict is None:
+            return False
+        updated = self.upsert_skill_playbook(
+            SkillPlaybookRecord(
+                skill_id=cur.skill_id,
+                patterns=cur.patterns,
+                candidates=cur.candidates,
+                conflict=None,
+                privacy_epoch=cur.privacy_epoch,
+                updated_at=time.time(),
+            ),
+            expected_privacy_epoch=expected_privacy_epoch,
+        )
+        return updated is not None
+
+    def _prune_playbook_candidates_for_matter_locked(self, matter_id: str, new_epoch: int) -> None:
+        rows = self.db.execute(
+            "SELECT skill_id, payload_enc, privacy_epoch, updated_at FROM os_skill_playbooks"
+        ).fetchall()
+        for row in rows:
+            pb = self._row_to_skill_playbook(row)
+            kept_candidates: list[dict[str, Any]] = []
+            changed = False
+            for cand in pb.candidates:
+                matters = [str(m) for m in (cand.get("matters") or []) if str(m) != matter_id]
+                if len(matters) != len(cand.get("matters") or []):
+                    changed = True
+                tasks = list(cand.get("tasks") or [])
+                if not matters and cand.get("matters"):
+                    changed = True
+                    continue
+                kept_candidates.append({**cand, "matters": matters, "tasks": tasks})
+            conflict = pb.conflict
+            if isinstance(conflict, dict) and conflict.get("source_matter_id") == matter_id:
+                conflict = None
+                changed = True
+            if changed:
+                payload = json.dumps(
+                    {"patterns": list(pb.patterns), "candidates": kept_candidates, "conflict": conflict},
+                    ensure_ascii=False,
+                )
+                self.db.execute(
+                    "UPDATE os_skill_playbooks SET payload_enc = ?, privacy_epoch = ?, updated_at = ? WHERE skill_id = ?",
+                    (self._seal(payload), new_epoch, time.time(), pb.skill_id),
+                )

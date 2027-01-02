@@ -334,6 +334,7 @@ class SlowBrainHost:
         desktop_hooks: DesktopBridgeHooks | None = None,
         allow_tools: bool = True,
         allow_desktop: bool | None = None,
+        allow_history: bool = True,
         initial_frame: Frame | None = None,
         routing_hint: TaskRoutingHint | None = None,
         reasoning_effort: str | None = None,
@@ -343,7 +344,7 @@ class SlowBrainHost:
         cleaned = (utterance or "").strip()
         eff_matter: str | None = (
             None
-            if use_unbound_matter
+            if (use_unbound_matter or not allow_history)
             else (matter_id_override if matter_id_override is not None else self.coord.current_matter_id)
         )
 
@@ -354,6 +355,7 @@ class SlowBrainHost:
                 coordinator=self.coord,
                 current_matter_id=eff_matter,
                 is_pure_longform=False,
+                allow_history=allow_history,
             )
             if decision.action in ("confirm_scope", "clarify_required"):
                 ws = workdir or self._default_workdir(eff_matter)
@@ -412,6 +414,7 @@ class SlowBrainHost:
             desktop_hooks=desktop_hooks,
             allow_tools=allow_tools,
             allow_desktop=(desktop_hooks is not None) if allow_desktop is None else bool(allow_desktop and desktop_hooks is not None),
+            allow_history=allow_history,
             initial_frame=initial_frame,
             routing_hint=routing_hint,
             reasoning_effort=reasoning_effort,
@@ -434,6 +437,7 @@ class SlowBrainHost:
         desktop_hooks: DesktopBridgeHooks | None,
         allow_tools: bool,
         allow_desktop: bool,
+        allow_history: bool = True,
         initial_frame: Frame | None,
         routing_hint: TaskRoutingHint | None,
         reasoning_effort: str | None,
@@ -467,6 +471,7 @@ class SlowBrainHost:
             raw_utterance=utterance,
             intent_hint=utterance,
             target_artifact_ref=target_artifact_ref,
+            allow_history=allow_history,
         )
 
         run = ActiveSlowBrainRun(
@@ -502,6 +507,7 @@ class SlowBrainHost:
             "desktop_hooks": desktop_hooks,
             "allow_tools": allow_tools,
             "allow_desktop": allow_desktop,
+            "allow_history": allow_history,
             "initial_frame": initial_frame,
             "routing_hint": routing_hint,
             "reasoning_effort": reasoning_effort,
@@ -728,8 +734,15 @@ class SlowBrainHost:
                         eff_matter = None
                         eff_ref = None
                         use_unbound = True
+                    elif picked.mode in ("use_playbook_default", "use_recent_override"):
+                        if picked.skill_id:
+                            self.coord.store.clear_skill_playbook_conflict(picked.skill_id)
                 combined = run.raw_utterance
-                if extra and extra != cleaned:
+                if picked is not None and picked.mode in ("use_playbook_default", "use_recent_override") and picked.style_directive:
+                    combined = f"{run.raw_utterance}（风格要求：{picked.style_directive}）"
+                    if extra and extra != cleaned:
+                        combined = f"{combined}，{extra}"
+                elif extra and extra != cleaned:
                     combined = f"{run.raw_utterance}，{extra}"
                 elif picked is None and cleaned:
                     combined = f"{run.raw_utterance}，{cleaned}"

@@ -45,6 +45,7 @@ class ToolContext:
     progress_callback: ProgressCallback | None = None
     desktop_hooks: DesktopBridgeHooks | None = None
     allow_desktop: bool = False
+    allow_history: bool = True
     active_procs: set[Any] = field(default_factory=set)
     cancel_event: asyncio.Event | None = None
     skill_manager: Any | None = None
@@ -52,6 +53,7 @@ class ToolContext:
     observations: dict[str, Any] = field(default_factory=dict)
     loaded_skills: set[str] = field(default_factory=set)
     registered_artifacts: list[ArtifactRecord] = field(default_factory=list)
+    steer_notes: list[str] = field(default_factory=list)
     denied_in_turn: bool = False
     desktop_used: bool = False
 
@@ -98,9 +100,18 @@ class PreFlightOption:
 
     option_id: str
     label: str
-    mode: Literal["update_artifact", "use_profile_new", "fresh_independent", "select_matter"]
+    mode: Literal[
+        "update_artifact",
+        "use_profile_new",
+        "fresh_independent",
+        "select_matter",
+        "use_playbook_default",
+        "use_recent_override",
+    ]
     matter_id: str | None = None
     artifact_ref: str = ""
+    skill_id: str = ""
+    style_directive: str = ""
 
 
 @dataclass(frozen=True)

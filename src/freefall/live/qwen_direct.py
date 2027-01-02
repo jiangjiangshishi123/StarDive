@@ -4674,8 +4674,15 @@ class QwenDirectLiveAgent:
                     elif picked.mode in ("use_profile_new", "fresh_independent"):
                         eff_matter = None
                         use_unbound_matter = True
+                    elif picked.mode in ("use_playbook_default", "use_recent_override"):
+                        if picked.skill_id:
+                            coord.store.clear_skill_playbook_conflict(picked.skill_id)
                     base_q = pending_ask_q or cleaned
-                    if extra and extra != cleaned:
+                    if picked.mode in ("use_playbook_default", "use_recent_override") and picked.style_directive:
+                        cleaned = f"{base_q}（风格要求：{picked.style_directive}）".strip()
+                        if extra and extra != cleaned:
+                            cleaned = f"{cleaned}，{extra}".strip()
+                    elif extra and extra != cleaned:
                         cleaned = f"{base_q}，{extra}".strip()
                     elif picked.mode == "fresh_independent":
                         cleaned = f"{base_q}（独立新主题，不带旧项目内容）".strip()
@@ -4809,6 +4816,7 @@ class QwenDirectLiveAgent:
             raw_utterance=cleaned,
             intent_hint=cleaned,
             target_artifact_ref=eff_target_ref,
+            allow_history=allow_history,
         )
         await self.s.emit(
             "live.transcript",
@@ -4839,6 +4847,8 @@ class QwenDirectLiveAgent:
                 call_kwargs["progress_callback"] = _on_codex_progress
             if "desktop_hooks" in sig.parameters or has_var_kw:
                 call_kwargs["desktop_hooks"] = desktop_hooks
+            if "allow_history" in sig.parameters or has_var_kw:
+                call_kwargs["allow_history"] = allow_history
         except (TypeError, ValueError):
             call_kwargs["progress_callback"] = _on_codex_progress
             call_kwargs["desktop_hooks"] = desktop_hooks

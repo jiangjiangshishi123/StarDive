@@ -42,6 +42,7 @@ from freefall.stardive.agent_os.models import (
     EvidenceState,
     TaskRecord,
 )
+from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
 from freefall.stardive.engines.base import (
     ApprovalCallback,
     EngineProbeResult,
@@ -281,6 +282,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         desktop_hooks: DesktopBridgeHooks | None = None,
         allow_tools: bool = True,
         allow_desktop: bool | None = None,
+        allow_history: bool = True,
         initial_frame: Frame | None = None,
         routing_hint: TaskRoutingHint | None = None,
         reasoning_effort: str | None = None,
@@ -298,6 +300,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             desktop_hooks=desktop_hooks,
             allow_tools=allow_tools,
             allow_desktop=(desktop_hooks is not None) if allow_desktop is None else bool(allow_desktop and desktop_hooks is not None),
+            allow_history=allow_history,
             initial_frame=initial_frame,
             routing_hint=routing_hint,
             reasoning_effort=reasoning_effort,
@@ -316,6 +319,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         desktop_hooks: DesktopBridgeHooks | None = None,
         allow_tools: bool = True,
         allow_desktop: bool | None = None,
+        allow_history: bool = True,
         initial_frame: Frame | None = None,
         routing_hint: TaskRoutingHint | None = None,
         reasoning_effort: str | None = None,
@@ -342,6 +346,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             desktop_hooks=desktop_hooks,
             allow_tools=allow_tools,
             allow_desktop=(desktop_hooks is not None) if allow_desktop is None else bool(allow_desktop and desktop_hooks is not None),
+            allow_history=allow_history,
             initial_frame=initial_frame,
             routing_hint=routing_hint,
             reasoning_effort=reasoning_effort,
@@ -434,6 +439,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
         desktop_hooks: DesktopBridgeHooks | None,
         allow_tools: bool,
         allow_desktop: bool,
+        allow_history: bool,
         initial_frame: Frame | None,
         routing_hint: TaskRoutingHint | None,
         reasoning_effort: str | None,
@@ -521,10 +527,12 @@ class NativeSlowBrainEngine(SlowBrainEngine):
             progress_callback=progress_callback,
             desktop_hooks=desktop_hooks,
             allow_desktop=allow_desktop,
+            allow_history=allow_history,
             active_procs=handle.active_procs,
             cancel_event=handle.cancel_event,
             skill_manager=self.skill_manager,
             config=self.config,
+            steer_notes=[followup_prompt.strip()] if (followup_prompt or "").strip() else [],
         )
         handle.tool_ctx = tool_ctx
 
@@ -577,6 +585,7 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                         except asyncio.QueueEmpty:
                             break
                     if steers:
+                        tool_ctx.steer_notes.extend(steers)
                         merged = "\n".join(f"- {s}" for s in steers)
                         messages.append(
                             AgentMessage(
@@ -784,6 +793,18 @@ class NativeSlowBrainEngine(SlowBrainEngine):
                 if art is not None:
                     registered.append(art)
                     registered_paths.add(fpath)
+                    if allow_history:
+                        try:
+                            RevisionDeltaEngine(self.store).on_artifact_registered(
+                                artifact=art,
+                                path=fpath,
+                                task=task,
+                                loaded_skills=tool_ctx.loaded_skills,
+                                critiques=tool_ctx.steer_notes,
+                                expected_privacy_epoch=snapshot_epoch,
+                            )
+                        except Exception as exc:
+                            _log.debug("revision_delta_auto_harvest_err err=%s", type(exc).__name__)
 
         self._save_checkpoint(run_id, task, thread_id, turn_status, messages, snapshot_epoch)
         self.store.upsert_task(

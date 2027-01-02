@@ -290,33 +290,52 @@ class ContextViewBuilder:
         raw_utterance: str,
         intent_hint: str,
         target_artifact_ref: str | None = None,
+        allow_history: bool = True,
     ) -> SlowBrainContextView:
-        """Strictly isolated task view for Codex: only current matter rules, facts, and authorized threads."""
-        eff_matter = task.matter_id
+        """Strictly isolated task view: only current matter rules, facts, revision deltas, and authorized threads."""
+        eff_matter = task.matter_id if allow_history else None
         epoch = self.store.privacy_epoch()
-        rules = tuple(
-            self.scope.resolve_effective_rules(
-                matter_id=eff_matter,
-                task_id=task.task_id,
-                query_text=f"{raw_utterance} {intent_hint}",
-                include_global=True,
+        rules = (
+            tuple(
+                self.scope.resolve_effective_rules(
+                    matter_id=eff_matter,
+                    task_id=task.task_id,
+                    query_text=f"{raw_utterance} {intent_hint}",
+                    include_global=True,
+                )
             )
+            if allow_history
+            else ()
         )
-        summary_md, covered_seq, facts = self._immediate_facts_for_matter(eff_matter)
+        summary_md, covered_seq, facts = self._immediate_facts_for_matter(eff_matter) if allow_history else ("", 0, ())
         artifacts = tuple(self.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=10)) if eff_matter else ()
         runs = self.store.list_authorized_engine_runs(matter_id=eff_matter) if eff_matter else []
         thread_ids = tuple(dict.fromkeys(r.thread_id for r in runs if r.thread_id))
 
-        target_art = self.store.get_artifact_by_ref(target_artifact_ref) if target_artifact_ref else None
+        target_art = (
+            self.store.get_artifact_by_ref(target_artifact_ref)
+            if (allow_history and target_artifact_ref)
+            else None
+        )
         if target_art is not None and target_art.matter_id != eff_matter:
             target_art = None
+
+        revision_brief = ""
+        if allow_history:
+            from freefall.stardive.agent_os.revision_delta import RevisionDeltaEngine
+
+            delta_engine = RevisionDeltaEngine(self.store)
+            if target_art is not None:
+                delta_engine.scan_manual_edit_for_artifact(target_art)
+            if eff_matter:
+                revision_brief = delta_engine.format_matter_revision_brief(eff_matter, max_chars=520)
 
         sections = [
             f"任务 ID：{task.task_id}（run_id={task.run_id}，target={task.target_id}）",
             f"用户完整原话：{raw_utterance}",
             f"改写后目标：{intent_hint or task.goal}",
         ]
-        profile = self.store.get_user_profile()
+        profile = self.store.get_user_profile(allow_history=allow_history)
         if not profile.is_empty:
             sections.append("用户个人画像与常用风格（仅作背景参考，当前明确要求优先）：\n" + profile.format_brief())
         if target_art is not None:
@@ -334,6 +353,11 @@ class ContextViewBuilder:
             )
         if summary_md:
             sections.append(f"事项历史摘要（截至 seq={covered_seq}）：\n{summary_md}")
+        if revision_brief:
+            sections.append(
+                "本事项历史改稿复盘（记录初稿踩坑与终稿采纳特征，仅限本事项复用，当前明确要求优先）：\n"
+                + revision_brief
+            )
         if facts:
             sections.append("摘要之后的最新实时事实（优先级高于旧摘要）：\n" + "\n".join(facts))
         if artifacts:

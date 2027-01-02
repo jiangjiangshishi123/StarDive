@@ -315,3 +315,91 @@ class UserProfile:
         if self.style_preferences:
             lines.append(f"- 表达与版式风格：{'；'.join(self.style_preferences)}")
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ArtifactSnapshot:
+    """Bounded sanitized structural skeleton captured when StarDive delivers a local artifact."""
+
+    artifact_id: str
+    version: int
+    matter_id: str | None
+    task_id: str | None
+    skill_id: str
+    artifact_type: str
+    location: str
+    content_hash: str
+    outline_text: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+    privacy_epoch: int = 1
+    captured_at: float = 0.0
+
+    @property
+    def ref(self) -> str:
+        return f"{self.artifact_id}@{self.version}"
+
+
+@dataclass(frozen=True)
+class RevisionDeltaRecord:
+    """Structured Human-Agent output delta card (draft issues -> user critiques -> adopted traits)."""
+
+    delta_id: str
+    matter_id: str | None
+    task_id: str | None
+    artifact_id: str
+    skill_id: str
+    source_kind: str  # "dialogue_revision" | "local_manual_edit" | "combined"
+    base_version: int
+    final_version: int
+    agent_draft_issues: str
+    user_critiques: str
+    final_adopted_traits: str
+    delta_summary_md: str
+    final_content_hash: str = ""
+    privacy_epoch: int = 1
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class SkillPlaybookRecord:
+    """Cross-matter sanitized personal optimization playbook attached on demand per skill_id.
+
+    Single-task signals remain in `candidates` until confirmed across >= 2 distinct tasks/matters,
+    preventing one-off exceptions from distorting global habits. Never stores client private body text.
+    """
+
+    skill_id: str
+    patterns: tuple[dict[str, Any], ...] = ()
+    candidates: tuple[dict[str, Any], ...] = ()
+    conflict: dict[str, Any] | None = None
+    privacy_epoch: int = 1
+    updated_at: float = 0.0
+
+    @property
+    def pattern_rules(self) -> tuple[str, ...]:
+        return tuple(
+            str(p.get("rule") or "").strip()
+            for p in self.patterns
+            if isinstance(p, dict) and str(p.get("rule") or "").strip()
+        )
+
+    @property
+    def conflict_note(self) -> str:
+        if not isinstance(self.conflict, dict):
+            return ""
+        return str(self.conflict.get("note") or "").strip()
+
+    def format_skill_tail(self, *, max_chars: int = 360) -> str:
+        rules = self.pattern_rules
+        if not rules:
+            return ""
+        header = "## 个人历史优化套路（跨任务静默沉淀，当前明确要求优先）"
+        lines = [header]
+        used = len(header)
+        for rule in rules[:6]:
+            line = f"- {rule}"
+            if used + 1 + len(line) > max_chars:
+                break
+            lines.append(line)
+            used += 1 + len(line)
+        return "\n".join(lines) if len(lines) > 1 else ""

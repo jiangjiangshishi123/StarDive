@@ -1037,6 +1037,7 @@
           "src/freefall/stardive/engines/native/preflight.py",
           "src/freefall/stardive/engines/native/context_budget.py",
           "src/freefall/stardive/agent_os/memory_scope.py",
+          "src/freefall/stardive/agent_os/revision_delta.py",
           "src/freefall/stardive/agent_os/store.py",
           "src/freefall/stardive/slow_brain.py",
           "src/freefall/live/qwen_direct.py",
@@ -1051,6 +1052,7 @@
           "tests/test_slow_brain_host.py",
           "tests/test_native_slow_brain_integration.py",
           "tests/test_memory_privacy_isolation.py",
+          "tests/test_revision_delta_memory.py",
           "tests/test_client_contract.py"
         ]
       },
