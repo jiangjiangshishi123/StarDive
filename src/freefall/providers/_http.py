@@ -533,13 +533,18 @@ async def sse_json(
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
     timeout: httpx.Timeout | float | None = None,
+    follow_redirects: Literal[False] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
-    c = client(base_url or _origin(url))
     extra: dict[str, Any] = {}
+    if follow_redirects is not None:
+        if follow_redirects is not False:
+            raise ValueError("Streaming requests cannot enable redirects")
+        extra["follow_redirects"] = False
     if timeout is not None:
         extra["timeout"] = timeout
+    c = client(base_url or _origin(url))
     async with AsyncExitStack() as reply:
         resp = await reply.enter_async_context(c.stream("POST", url, headers=headers, json=payload, **extra))
         if timing:

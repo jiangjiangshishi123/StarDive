@@ -696,6 +696,7 @@ struct ClientContractTests {
         #expect(budgetFile.schema == 1 && budgetFile.token_budget.default_max_tokens == 0)
         #expect(budgetFile.visual_advisor == [
             "ordinary_rounds": 4, "strategy_rounds": 10, "shared_round_seconds": 10,
+            "primary_with_fallback_seconds": 6,
             "cooldown_seconds": 8, "short_cooldown_seconds": 3, "max_tokens": 1200,
         ])
         #expect(gate1File.cases.count >= 12)
@@ -911,6 +912,21 @@ struct ClientContractTests {
         }
         let schema: Int
         let cases: [Case]
+    }
+
+    @Test("R-TIME-12: keep only content-free Live step causes in local diagnostic reports")
+    func liveStepCauses() throws {
+        struct Cases: Decodable {
+            let rule: String
+            let accepted: [String]
+            let rejected: [String]
+        }
+        let cases: Cases = try Self.load("live_step_cause_cases.json")
+        #expect(cases.rule == "R-TIME-12")
+        let lines = (cases.accepted + cases.rejected).joined(separator: "\n")
+        let safe = DiagnosticReport.safeLines(lines, secrets: [], home: "")
+        #expect(safe.lines == cases.accepted)
+        #expect(safe.left == cases.rejected.count)
     }
 
     @Test("Swift CommandParser matches all shared timed_input_cases.json fixtures")

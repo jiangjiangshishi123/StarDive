@@ -314,15 +314,51 @@ def test_real_timeout_cancels_and_reaps_the_only_active_request(play):
     assert r.calls == [0] and not r.dispatches and r.paused
 
 
+def test_primary_timeout_reaps_the_stream_and_reserves_the_remaining_round(play):
+    # The provider advances the loop past its subdeadline, without a real sleep.
+    r = play([("hang", 6.25), ("ok", 0.5)])
+    assert r.streams == [("hang", 0), ("ok", 6.25)]
+    assert r.timeouts == [6, 3.75]
+    assert r.successes == 1 and r.hints[0]
+    assert r.dispatches == [6.75]
+
+
+@pytest.mark.parametrize("result", ["fail", "empty", "timeout"])
+def test_early_failure_returns_unused_primary_time_to_fallback(play, result):
+    r = play([(result, 0.25), ("ok", 0.5)])
+    assert r.timeouts == [6, 9.75]
+    assert r.streams == [(result, 0), ("ok", 0.25)]
+    assert r.successes == 1 and r.hints[0]
+
+
+def test_single_provider_keeps_the_full_round(play):
+    r = play([("ok", 8)])
+    assert r.timeouts == [10] and r.streams == [("ok", 0)]
+    assert r.successes == 1 and r.hints[0]
+
+
+def test_late_success_does_not_supplant_the_backup_or_reset_the_round(play):
+    r = play([("ok", 6.25), ("ok", 0.5)], limit=8)
+    assert r.timeouts == [6, 1.75]
+    assert r.streams == [("ok", 0), ("ok", 6.25)]
+    assert r.successes == 1 and r.hints[0]
+
+
+def test_cancelled_primary_never_starts_the_backup(play):
+    r = play([("cancelled", 0), ("ok", 0)])
+    assert r.streams == [("cancelled", 0)]
+    assert not r.successes and not any(r.hints)
+
+
 def test_primary_exhausting_the_round_leaves_only_the_main_model(play):
     r = play([("timeout", 10), ("ok", 0)], limit=12)
-    assert r.timeouts == [10] and r.streams == [("timeout", 0)]
+    assert r.timeouts == [6] and r.streams == [("timeout", 0)]
     assert r.dispatches == [10] and not r.paused
 
 
 def test_without_turn_limit_the_round_still_ends_at_ten_seconds(play):
     r = play([("fail", 8), ("ok", 2)])
-    assert r.timeouts == [10, 2]
+    assert r.timeouts == [6, 2]
     assert r.successes == 0 and not any(r.hints)
     assert r.dispatches == [10] and not r.paused
 

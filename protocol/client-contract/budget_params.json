@@ -6,6 +6,7 @@
     "ordinary_rounds": 4,
     "strategy_rounds": 10,
     "shared_round_seconds": 10,
+    "primary_with_fallback_seconds": 6,
     "cooldown_seconds": 8,
     "short_cooldown_seconds": 3,
     "max_tokens": 1200

@@ -1146,6 +1146,7 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
         budget_file.visual_advisor,
         serde_json::json!({
             "ordinary_rounds": 4, "strategy_rounds": 10, "shared_round_seconds": 10,
+            "primary_with_fallback_seconds": 6,
             "cooldown_seconds": 8, "short_cooldown_seconds": 3, "max_tokens": 1200
         })
     );
@@ -1299,6 +1300,25 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
         "unlisted Rust contract divergences:\n{}",
         tracker.unlisted_divergences.join("\n")
     );
+}
+
+#[test]
+fn local_live_timing_diagnostics_are_never_wire_events() {
+    use freefall_client_core::protocol::{BrainEvent, brain::Incoming};
+
+    // Windows reports use the Python bridge's shared allowlist. Neither
+    // direction of the native transport can consume a local diagnostic.
+    let cases: Value = load_contract_json("live_step_cause_cases.json");
+    assert_eq!(cases["rule"], "R-TIME-12");
+    for group in ["accepted", "rejected"] {
+        let lines = cases[group].as_array().unwrap();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let text = line.as_str().unwrap();
+            assert!(BrainEvent::parse(text).is_err());
+            assert!(Incoming::parse(text).is_err());
+        }
+    }
 }
 
 #[test]

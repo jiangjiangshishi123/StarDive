@@ -30,6 +30,7 @@ from freefall.stardive.agent_os.models import EvidenceState
 from freefall.stardive.dsl import parse_dsl_line
 from freefall.stardive.engines.base import EngineApprovalRequest, sha256_file
 from freefall.stardive.engines.desktop_mcp import translate_desktop_dsl_to_wire
+from freefall.stardive.engines.document_evidence import repair_hint_for_error, validate_document_structure
 from freefall.stardive.engines.native.context_budget import SCRATCH_DIR_NAME
 from freefall.stardive.engines.native.protocol import ToolContext, ToolDefinition, ToolOutcome
 
@@ -167,9 +168,15 @@ def validate_artifact_file(path: Path) -> tuple[bool, str]:
                     return False, f"empty_office_archive:{ext}"
         except zipfile.BadZipFile:
             return False, f"corrupt_office_archive:{ext}"
+        ok_doc, doc_err = validate_document_structure(path)
+        if not ok_doc:
+            return False, doc_err
     elif ext == ".pdf":
         if not head.startswith(b"%PDF-"):
             return False, "invalid_pdf_header"
+        ok_doc, doc_err = validate_document_structure(path)
+        if not ok_doc:
+            return False, doc_err
     elif ext == ".png":
         if not head.startswith(b"\x89PNG\r\n\x1a\n"):
             return False, "invalid_png_header"
@@ -501,7 +508,12 @@ async def _tool_artifact_register(args: dict[str, Any], ctx: ToolContext) -> Too
 
     valid, v_err = validate_artifact_file(target)
     if not valid:
-        return ToolOutcome(ok=False, output=f"产出物核验未通过：{v_err}", error=v_err)
+        hint = repair_hint_for_error(v_err)
+        return ToolOutcome(
+            ok=False,
+            output=f"产出物核验未通过（{v_err}）：{hint} 请修复并重新保存后再调用 artifact_register。",
+            error=v_err,
+        )
 
     digest = sha256_file(target)
     eff_type = art_type or target.suffix.lstrip(".").lower() or "file"

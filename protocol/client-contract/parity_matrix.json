@@ -38,10 +38,10 @@
       "id": "CAP-PROTO-03",
       "area": "protocol",
       "rule": "R-SESS-13",
-      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited). One long-form attempt per transcript in a voice turn. A draft stays visible across transcript corrections until replaced by an answer or a non-final interruption notice. A late connection from the same audio pump or utterance prewarm preserves the draft and single final answer. Recheck ownership after cleanup and leave successor sockets untouched. Before a draft, report a hold or scope change once to the original request. Stop, takeover, revocation and replacement suppress late feedback.",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited). One long-form attempt per transcript in a voice turn. A draft stays visible across transcript corrections until replaced by an answer or a non-final interruption notice. A late connection from the same audio pump or utterance prewarm preserves the draft and single final answer. Recheck ownership after cleanup and leave successor sockets untouched. Before a draft, report a hold or scope change once to the original request. Stop, takeover, revocation and replacement suppress late feedback. Spoken step directions and matched choices apply to the current turn only while explicit constraints survive reconnects (including async late final transcripts) and choices grant no approval.",
       "brain": {
-        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_duplex.py", "src/freefall/stardive/lazy_transport.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/stardive/slow_brain.py"],
-        "tests": ["tests/test_live_longform_handoff.py", "tests/test_smart_memory_and_slowbrain.py"]
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_duplex.py", "src/freefall/stardive/context.py", "src/freefall/stardive/arbiter.py", "src/freefall/stardive/agent_os/memory_scope.py", "src/freefall/stardive/lazy_transport.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/stardive/slow_brain.py"],
+        "tests": ["tests/test_live_longform_handoff.py", "tests/test_voice_steering.py", "tests/test_voice_asr_internal_anchor.py", "tests/test_realtime_ws_clean_reset.py", "tests/test_smart_memory_and_slowbrain.py"]
       },
       "macos": {
         "status": "implemented",
@@ -269,6 +269,43 @@
       }
     },
     {
+      "id": "CAP-DIAG-01",
+      "area": "protocol",
+      "rule": "R-TIME-12",
+      "summary": "Optional local step_cause on Live timing records uses a closed, content-free vocabulary aligned across Python, macOS DiagnosticReport, and Windows bridge/wire exclusion. Unknown or mixed transitions remain unknown, and labels never authorize actions, declare completion, or leak user content.",
+      "brain": {
+        "code": [
+          "src/freefall/agent_trace.py",
+          "src/freefall/live/qwen_direct.py"
+        ],
+        "tests": [
+          "tests/test_frame_stage_timing.py",
+          "tests/test_agent_trace.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/DiagnosticReport.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/ClientContractTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/bridge.py",
+          "src/freefall/agent_trace.py"
+        ],
+        "tests": [
+          "tests/test_agent_trace.py",
+          "clients/core/tests/client_contract.rs"
+        ]
+      }
+    },
+    {
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
@@ -402,7 +439,7 @@
       "id": "CAP-BUDGET-01",
       "area": "budget",
       "rule": "R-PROD-04",
-      "summary": "Task token limit (default 0 unlimited, presets 0 / 1M / 2M / 5M, deferred apply). A visual advisor round starts at the first usable stream. Primary and fallback share 10 seconds bounded by any active turn deadline. Failed and empty attempts count toward the 4 or 10 rounds and use the same cooldown as successful advice.",
+      "summary": "Task token limit (default 0 unlimited, presets 0 / 1M / 2M / 5M, deferred apply). A visual advisor round starts at the first usable stream. Primary and fallback share 10 seconds bounded by any active turn deadline. With a usable fallback, the first stream is limited to 6 seconds. Failed and empty attempts count toward the 4 or 10 rounds and use the same cooldown as successful advice.",
       "brain": {
         "code": ["src/freefall/live/qwen_direct.py"],
         "tests": ["protocol/client-contract/budget_params.json", "tests/test_client_contract.py", "tests/test_visual_advisor_budget.py", "tests/test_brain_0997_fixes.py"]
@@ -801,10 +838,11 @@
       "id": "CAP-AX-INSPECT-01",
       "area": "protocol",
       "rule": "R-AX-INSPECT-01",
-      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, immediate rejection of echoed screen coordinates including ambiguous single clicks after client crop adjustment, and one fresh full-screen recovery within the existing budget, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
+      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, immediate rejection of echoed screen coordinates including ambiguous single clicks after client crop adjustment, one budgeted full-screen recovery with no success on unverified repeat claims, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
       "brain": {
         "code": [
           "src/freefall/stardive/ax_inspect.py",
+          "src/freefall/stardive/no_change.py",
           "src/freefall/stardive/roi_guard.py",
           "src/freefall/live/qwen_direct.py",
           "src/freefall/stardive/slow_brain.py",
@@ -817,6 +855,7 @@
         ],
         "tests": [
           "tests/test_local_ax_inspect_summary.py",
+          "tests/test_qwen_no_change_recovery.py",
           "tests/test_raixis_qwen4_gateway.py",
           "tests/test_stardive_web_search.py",
           "tests/test_stardive_slow_brain.py",
@@ -908,6 +947,7 @@
           "src/freefall/raixis_auth.py",
           "src/freefall/providers/tool_stream.py",
           "src/freefall/stardive/engines/__init__.py",
+          "src/freefall/stardive/engines/document_evidence.py",
           "src/freefall/stardive/engines/host.py",
           "src/freefall/stardive/engines/native/engine.py",
           "src/freefall/stardive/engines/native/tools.py",
@@ -923,10 +963,12 @@
         ],
         "tests": [
           "tests/test_tool_stream.py",
+          "tests/test_document_evidence.py",
           "tests/test_slow_brain_skills_and_preflight.py",
           "tests/test_native_slow_brain.py",
           "tests/test_slow_brain_host.py",
           "tests/test_native_slow_brain_integration.py",
+          "tests/test_memory_privacy_isolation.py",
           "tests/test_client_contract.py"
         ]
       },
