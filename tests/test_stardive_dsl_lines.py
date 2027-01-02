@@ -624,3 +624,67 @@ def test_prompt_promotes_combo_and_timed_keys_examples_and_no_visual_change_hint
     h_up = _no_visual_change_hint(up_cmd, timed_keys_enabled=True)
     assert "hold_key up 400" in h_up and "up+up" not in h_up
     assert "hold_key" not in _no_visual_change_hint(tab_cmd, timed_keys_enabled=True)
+
+
+def test_dsl_think_primitive_parsing_streaming_and_plain_reply_guard():
+    """Fast-brain optional single-line `think <text>` parses as a side-effect-free draft,
+    never collapses into `plain_reply`, chains cleanly before click/combo/ask/done, and
+    never leaks into wire lines or user-facing `done` replies."""
+    from freefall.live.qwen_direct import dsl_to_stardive_line
+    from freefall.stardive.dsl import (
+        ActionCommand,
+        DSLStreamParser,
+        VERBS,
+        extract_multiline_terminal_text,
+        parse_dsl_line,
+        parse_dsl_text,
+        plain_reply,
+    )
+    from freefall.stardive.progress import action_command_signature
+
+    assert "think" in VERBS
+
+    # Single-line parsing (plain and quoted) + unclosed quote rejection
+    c_plain = parse_dsl_line("think 已点击 2/5 格，下一步点中间")
+    assert c_plain == ActionCommand(
+        "think", {"text": "已点击 2/5 格，下一步点中间"}, raw="think 已点击 2/5 格，下一步点中间"
+    )
+    c_quoted = parse_dsl_line('think "先核对目标坐标"')
+    assert c_quoted == ActionCommand("think", {"text": "先核对目标坐标"}, raw='think "先核对目标坐标"')
+    assert parse_dsl_line('think "unclosed quote') is None
+    assert parse_dsl_line("Think about this option") is None
+
+    # No OS wire action and empty anti-loop action signature
+    assert dsl_to_stardive_line(c_plain, 1000, 1000) is None
+    assert action_command_signature(c_plain) == ""
+
+    # Never mistaken for plain_reply ending a turn, while capitalized English prose still passes
+    assert plain_reply("think 先数一下已点击次数") == ""
+    assert plain_reply("think 核对价格\nask 确认支付 50 元吗？") == ""
+    assert plain_reply("Think about these two trade-offs.") == "Think about these two trade-offs."
+
+    # Chaining before click, combo, ask, and done
+    seq_click = parse_dsl_text("think 第 3/5 次点击\nclick 420 530\n")
+    assert [c.verb for c in seq_click] == ["think", "click"]
+    assert seq_click[1].args == {"x": 420, "y": 530}
+
+    seq_combo = parse_dsl_text("think 连选两张牌并出牌\ncombo\nclick 360 840\nclick 440 840\nclick 520 680\nend\n")
+    assert [c.verb for c in seq_combo] == ["think", "combo"]
+    assert len(seq_combo[1].args["actions"]) == 3
+
+    seq_ask = parse_dsl_text("think 涉及直播礼物消耗，先确认\nask 确认赠送 1 个玫瑰吗？ | 确认 | 取消\n")
+    assert [c.verb for c in seq_ask] == ["think", "ask"]
+    assert seq_ask[1].args["options"] == ["确认", "取消"]
+
+    raw_done = "think 已完成全部 5 次并标雷\ndone 已完成 5 次点击并标出雷。\n第二行说明\nthink trailing internal"
+    seq_done = parse_dsl_text(raw_done)
+    assert [c.verb for c in seq_done] == ["think", "done", "think"]
+    assert extract_multiline_terminal_text(raw_done, seq_done[1]) == "已完成 5 次点击并标出雷。\n第二行说明"
+
+    # Incremental streaming emits ready events in order without leaking partial deltas
+    parser = DSLStreamParser()
+    evs = parser.feed("think 计数 1") + parser.feed("/5\nclick 300 400\n") + parser.finish()
+    ready = [e.command for e in evs if e.kind == "ready" and e.command is not None]
+    assert [c.verb for c in ready] == ["think", "click"]
+    assert ready[0].args == {"text": "计数 1/5"}
+    assert ready[1].args == {"x": 300, "y": 400}

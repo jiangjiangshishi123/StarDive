@@ -10,7 +10,7 @@ extension AXNode: ContextNode {}
 /// "the second result") against these before it pays for a grounding model.
 public enum AXSearch {
     static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
-        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
+        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle", "AXSwitch",
     ])
 
     /// The app AX may read. With a target set, only that target: the process
@@ -111,18 +111,26 @@ public enum AXSearch {
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
                                                                      min(f.maxY, m.display.y + m.display.heightPt - 0.5))
             {
-                let detail = read(n, [kAXIdentifierAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXValueAttribute])
+                let detailAttrs = role == "AXTab"
+                    ? [kAXIdentifierAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXSelectedAttribute]
+                    : [kAXIdentifierAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXValueAttribute, kAXEnabledAttribute]
+                let detail = read(n, detailAttrs)
                 let id = detail.string(kAXIdentifierAttribute) ?? ""
                 listedID = id
                 let placeholder = detail.string("AXPlaceholderValue") ?? ""
                 let help = String((detail.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
-                let value = String((detail.string(kAXValueAttribute) ?? "").prefix(120))
+                var value = String((detail.string(kAXValueAttribute) ?? "").prefix(120))
+                if value.isEmpty, role == "AXTab", let selected = detail.values[kAXSelectedAttribute] as? Bool {
+                    value = selected ? "1" : "0"
+                }
+                let enabled = detail.values[kAXEnabledAttribute] as? Bool
                 let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
-                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor) {
+                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role) || role == "AXSwitch", help: help, ancestor: ancestor) {
                     let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
                     out.append((n, AXElementInfo(role: reportedRole(role: role, subrole: subrole), title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
                                                  id: id.nilIfEmpty, value: value.nilIfEmpty,
                                                  x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y),
+                                                 enabled: enabled,
                                                  help: help.nilIfEmpty, ancestor: unnamed ? ancestor.nilIfEmpty : nil,
                                                  dialog: dialog.nilIfEmpty, layer: layer), rowID))
                 }

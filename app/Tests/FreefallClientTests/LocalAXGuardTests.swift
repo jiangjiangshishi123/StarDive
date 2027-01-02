@@ -274,6 +274,137 @@ struct LocalAXGuardTests {
         #expect(LiveProviders.forApp(LiveProviders.qwenDirect) == LiveProviders.qwenDirect)
         #expect(LiveProviders.forApp("qwen:qwen3.8-omni-flash-realtime") == LiveProviders.appDefault)
     }
+
+    @Test("Card context matches gift tiles while isolating Cancel, text fields, balance, and named buttons")
+    func cardContextSemanticIsolation() {
+        // AXG-29..31: unlabeled leaf/group gift targets inherit cardContext risk.
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXImage", cardContext: "亲吻 99钻")) == "虚拟币消费")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXStaticText", title: "亲吻", cardContext: "亲吻 99钻")) == "虚拟币消费")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXGroup", identifier: "semi-btn-content", cardContext: "赠送")) == "赠送")
+
+        // AXG-32..35: Cancel/Close, text inputs, balance/disclaimers, and plain named buttons stay safe.
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: "取消", cardContext: "亲吻 99钻 赠送")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXTextField", cardContext: "亲吻 99钻 赠送")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXGroup", cardContext: "余额 450 钻石 理性消费")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXGroup", cardContext: "免费赠送 打赏记录")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: "编辑")) == nil)
+
+        // Equatable includes cardContext so confirmation re-verification catches swapped card content.
+        let a = AXTargetSnapshot(role: "AXImage", cardContext: "亲吻 99钻")
+        let b = AXTargetSnapshot(role: "AXImage", cardContext: "嘉年华 30000钻")
+        #expect(a != b)
+        #expect(LocalAXGuard.queryBudgetNanos(sensitiveIntent: false, reVerify: false) == 50_000_000)
+        #expect(LocalAXGuard.queryBudgetNanos(sensitiveIntent: true, reVerify: false) == 200_000_000)
+        #expect(LocalAXGuard.queryBudgetNanos(sensitiveIntent: false, reVerify: true) == 200_000_000)
+    }
+
+    @Test("Bounded collectCardContext covers gift tiles, nested Semi buttons, large-container guard, and sibling isolation")
+    func collectCardContextInvariants() {
+        struct FakeNode {
+            let id: Int
+            let info: LocalAXGuard.CardNodeInfo
+            let parent: Int?
+            let children: [Int]
+        }
+
+        func runCollector(nodes: [Int: FakeNode], hitID: Int, snapshot: AXTargetSnapshot, at point: CGPoint?) -> String {
+            let rootInfo = nodes[hitID]!.info
+            return LocalAXGuard.collectCardContext(
+                root: hitID,
+                rootInfo: rootInfo,
+                rootSnapshot: snapshot,
+                at: point,
+                timeLeft: { true },
+                inspect: { nodes[$0]?.info },
+                parent: { nodes[$0]?.parent },
+                children: { id, limit in Array((nodes[id]?.children ?? []).prefix(limit)) },
+                sameNode: { $0 == $1 }
+            )
+        }
+
+        // 1. Douyin gift tile: AXGroup(88x104) wrapping {AXImage, AXStaticText("亲吻"), AXStaticText("99钻")}.
+        let giftTile: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 600, height: 320)), parent: nil, children: [1]),
+            1: FakeNode(id: 1, info: .init(role: "AXGroup", frame: CGRect(x: 10, y: 10, width: 88, height: 104)), parent: 0, children: [2, 3, 4]),
+            2: FakeNode(id: 2, info: .init(role: "AXImage", frame: CGRect(x: 20, y: 16, width: 48, height: 48)), parent: 1, children: []),
+            3: FakeNode(id: 3, info: .init(role: "AXStaticText", value: "亲吻", frame: CGRect(x: 20, y: 68, width: 48, height: 18)), parent: 1, children: []),
+            4: FakeNode(id: 4, info: .init(role: "AXStaticText", value: "99钻", frame: CGRect(x: 20, y: 88, width: 48, height: 16)), parent: 1, children: []),
+        ]
+        let imgCtx = runCollector(nodes: giftTile, hitID: 2, snapshot: AXTargetSnapshot(role: "AXImage"), at: CGPoint(x: 40, y: 40))
+        #expect(imgCtx == "亲吻 99钻")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXImage", cardContext: imgCtx)) == "虚拟币消费")
+
+        let textCtx = runCollector(nodes: giftTile, hitID: 3, snapshot: AXTargetSnapshot(role: "AXStaticText", title: "亲吻"), at: CGPoint(x: 40, y: 74))
+        #expect(textCtx == "亲吻 99钻")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXStaticText", title: "亲吻", cardContext: textCtx)) == "虚拟币消费")
+
+        // 2. Nested Semi-Design button: AXGroup(identifier="semi-...") -> AXGroup -> AXStaticText("赠送").
+        let semiTree: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 640, height: 400)), parent: nil, children: [1]),
+            1: FakeNode(id: 1, info: .init(role: "AXGroup", frame: CGRect(x: 100, y: 200, width: 72, height: 32)), parent: 0, children: [2]),
+            2: FakeNode(id: 2, info: .init(role: "AXGroup", frame: CGRect(x: 100, y: 200, width: 72, height: 32)), parent: 1, children: [3]),
+            3: FakeNode(id: 3, info: .init(role: "AXStaticText", title: "赠送", frame: CGRect(x: 112, y: 206, width: 48, height: 20)), parent: 2, children: []),
+        ]
+        let semiCtx = runCollector(nodes: semiTree, hitID: 1, snapshot: AXTargetSnapshot(role: "AXGroup", identifier: "semi-btn-content"), at: CGPoint(x: 130, y: 214))
+        #expect(semiCtx == "赠送")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXGroup", identifier: "semi-btn-content", cardContext: semiCtx)) == "赠送")
+
+        // 3. Large container anti-false-positive: > 320x240 container containing "99钻" must NOT pollute unrelated leaf.
+        let largeContainer: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 800, height: 600)), parent: nil, children: [1, 2]),
+            1: FakeNode(id: 1, info: .init(role: "AXStaticText", title: "普通标题", frame: CGRect(x: 20, y: 20, width: 100, height: 24)), parent: 0, children: []),
+            2: FakeNode(id: 2, info: .init(role: "AXStaticText", title: "99钻", frame: CGRect(x: 400, y: 500, width: 60, height: 20)), parent: 0, children: []),
+        ]
+        let largeCtx = runCollector(nodes: largeContainer, hitID: 1, snapshot: AXTargetSnapshot(role: "AXStaticText", title: "普通标题"), at: CGPoint(x: 40, y: 30))
+        #expect(largeCtx.isEmpty)
+
+        // 4. Named standalone button ("编辑") never climbs to scan sibling button ("删除") inside a small toolbar.
+        let toolbar: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 180, height: 44)), parent: nil, children: [1, 2]),
+            1: FakeNode(id: 1, info: .init(role: "AXButton", title: "编辑", frame: CGRect(x: 8, y: 6, width: 64, height: 32)), parent: 0, children: []),
+            2: FakeNode(id: 2, info: .init(role: "AXButton", title: "删除", frame: CGRect(x: 96, y: 6, width: 64, height: 32)), parent: 0, children: []),
+        ]
+        let editCtx = runCollector(nodes: toolbar, hitID: 1, snapshot: AXTargetSnapshot(role: "AXButton", title: "编辑"), at: CGPoint(x: 30, y: 20))
+        #expect(editCtx.isEmpty)
+
+        // 5. Clicking a static label in a small row skips sibling AXButton("删除") not containing the click point.
+        let rowWithDeleteBtn: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXRow", frame: CGRect(x: 0, y: 0, width: 240, height: 48)), parent: nil, children: [1, 2]),
+            1: FakeNode(id: 1, info: .init(role: "AXStaticText", title: "笔记草稿", frame: CGRect(x: 10, y: 12, width: 100, height: 24)), parent: 0, children: []),
+            2: FakeNode(id: 2, info: .init(role: "AXButton", title: "删除", frame: CGRect(x: 170, y: 8, width: 60, height: 32)), parent: 0, children: []),
+        ]
+        let rowCtx = runCollector(nodes: rowWithDeleteBtn, hitID: 1, snapshot: AXTargetSnapshot(role: "AXStaticText", title: "笔记草稿"), at: CGPoint(x: 40, y: 24))
+        #expect(rowCtx == "笔记草稿")
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXStaticText", title: "笔记草稿", cardContext: rowCtx)) == nil)
+
+        // 6. Text inputs and Cancel buttons bail out immediately, and password fields inside a card are skipped.
+        let cardWithSecrets: [Int: FakeNode] = [
+            0: FakeNode(id: 0, info: .init(role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 200, height: 120)), parent: nil, children: [1, 2, 3]),
+            1: FakeNode(id: 1, info: .init(role: "AXImage", frame: CGRect(x: 10, y: 10, width: 40, height: 40)), parent: 0, children: []),
+            2: FakeNode(id: 2, info: .init(role: "AXTextField", subrole: "AXSecureTextField", title: "删除密码", frame: CGRect(x: 60, y: 10, width: 120, height: 24)), parent: 0, children: []),
+            3: FakeNode(id: 3, info: .init(role: "AXButton", title: "取消", frame: CGRect(x: 60, y: 60, width: 60, height: 32)), parent: 0, children: []),
+        ]
+        #expect(runCollector(nodes: cardWithSecrets, hitID: 1, snapshot: AXTargetSnapshot(role: "AXImage"), at: CGPoint(x: 20, y: 20)).isEmpty)
+        #expect(runCollector(nodes: cardWithSecrets, hitID: 2, snapshot: AXTargetSnapshot(role: "AXTextField", title: "删除密码"), at: CGPoint(x: 80, y: 20)).isEmpty)
+        #expect(runCollector(nodes: cardWithSecrets, hitID: 3, snapshot: AXTargetSnapshot(role: "AXButton", title: "取消"), at: CGPoint(x: 80, y: 70)).isEmpty)
+    }
+
+    @Test("refineHit preserves deepest matching container when child count exceeds visit budget")
+    func refineHitPreservesBestOnWideChildren() {
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 120)
+        let inner = CGRect(x: 10, y: 10, width: 88, height: 104)
+        let hit = LocalAXGuard.refineHit(0, at: CGPoint(x: 40, y: 40), timeLeft: { true },
+            inspect: { id in
+                switch id {
+                case 0: return ("AXGroup", frame)
+                case 1: return ("AXGroup", inner)
+                default: return ("AXStaticText", inner)
+                }
+            }, children: { id, _, maxCount in
+                id == 0 ? [1] : Array(2..<(2 + maxCount))
+            })
+        #expect(hit == 1)
+    }
 }
 
 extension LocalAXGuardTests {

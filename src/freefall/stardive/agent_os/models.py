@@ -106,6 +106,16 @@ def evidence_from_receipt(
                 "bad_command",
                 "screen_unavailable",
                 "local_ax_guard_confirm",
+                "frame_held",
+                "open_not_found",
+                "open_unavailable",
+                "open_needs_location",
+                "target_not_frontmost",
+                "run_revoked",
+                "user_takeover_active",
+                "own_floating_window",
+                "skipped_roi_mutated",
+                "skipped_stale_context",
             )
         ):
             return EvidenceState.NOT_EXECUTED
@@ -115,7 +125,16 @@ def evidence_from_receipt(
         return EvidenceState.DISPATCHED
     if any(tok in rcpt for tok in ("effect_unknown", "unverified", "timeout")):
         return EvidenceState.UNKNOWN
-    if rcpt in ("ok", "verified", "field_value_verified", "clipboard_copied", "open_verified"):
+    if rcpt in (
+        "ok",
+        "verified",
+        "field_value_verified",
+        "clipboard_copied",
+        "open_verified",
+        "already_open_foreground",
+        "released",
+        "held",
+    ) or rcpt.startswith("waited("):
         return EvidenceState.VERIFIED
     if rcpt == "":
         return EvidenceState.DISPATCHED

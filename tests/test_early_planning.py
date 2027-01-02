@@ -298,6 +298,11 @@ def test_a_passing_score_can_only_wait_for_its_own_matching_tail(monkeypatch, ev
                     scored.append(kwargs["images"][0].seq)
                     session.media(frame(3, "blue"))
                     await meta(3)
+                    # Deliver the scripted event inside the pairing window even
+                    # if the event loop is descheduled while draining the plan.
+                    # The next test advances this clock across the actual limits.
+                    at_tail = brain.clock.now()
+                    monkeypatch.setattr(brain.clock, "now", lambda: at_tail)
                     if event not in ("during_cancel", "takeover_during_cancel"):
                         session.media(frame(4, "blue"))
                 return await decide(questions, **kwargs)

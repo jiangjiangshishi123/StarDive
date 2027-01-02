@@ -310,7 +310,9 @@ struct AgentIsland: View {
                 .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if state.live || paused {
-                    typeButton
+                    if !(session.phase == .problem && state.isSharingStopped) {
+                        typeButton
+                    }
                     more
                 } else if state.listening && !session.heldToTalk {
                     icon("stop.circle.fill", tr("说完直接执行", "Finish speaking and run")) { session.send(.endSpeech) }
@@ -339,8 +341,9 @@ struct AgentIsland: View {
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
             let pausedInPlace = (phase == .listening || inPlaceTyping) && isPausedListening && !state.listening && !state.awaitingLiveStart
+            let showResumeSharing = session.phase == .problem && state.isSharingStopped && !taskStop && !state.live
             let showResume = !state.live && state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart
-                && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready)
+                && !state.needsRaixisSignIn && !showResumeSharing && (phase == .listening || inPlaceTyping || phase == .ready)
             if taskStop {
                 if state.live {
                     pauseListeningButton
@@ -348,6 +351,8 @@ struct AgentIsland: View {
                     resumeListeningButton
                 }
                 stopTaskButton
+            } else if showResumeSharing {
+                resumeSharingButton
             } else if state.live {
                 pauseListeningButton
             } else if pausedInPlace {
@@ -357,6 +362,24 @@ struct AgentIsland: View {
                 if showResume { resumeListeningButton }
             }
         }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+    }
+
+    private var resumeSharingButton: some View {
+        Button {
+            state.retryArkAccess()
+        } label: {
+            Label(tr("恢复屏幕共享", "Resume"), systemImage: "arrow.clockwise")
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(P.signal, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tr("恢复屏幕共享", "Resume screen sharing"))
+        .help(tr("恢复屏幕共享", "Resume screen sharing"))
     }
 
     private var pauseListeningButton: some View {
@@ -586,12 +609,21 @@ struct AgentIsland: View {
         ])
 
         var actionItems: [SeedMenuItem] = []
+        if state.isSharingStopped {
+            actionItems.append(SeedMenuItem(id: "resume-sharing", title: tr("恢复屏幕共享", "Resume screen sharing"), symbol: "arrow.clockwise") {
+                state.retryArkAccess()
+            })
+        } else if state.offersReconnect && !state.needsRaixisSignIn && !state.needsScreenPermissionHelp {
+            actionItems.append(SeedMenuItem(id: "reconnect", title: tr("重新连接", "Reconnect"), symbol: "arrow.clockwise") {
+                state.retryArkAccess()
+            })
+        }
         if state.live {
             actionItems.append(SeedMenuItem(id: "stop-live", title: tr("暂停聆听", "Pause listening"), symbol: "mic.slash") {
                 if state.live { session.toggleLive() }
             })
         }
-        if phase == .reply && !state.answerIsProblem {
+        if (phase == .reply || session.phase == .reply) && !state.answerIsProblem {
             actionItems.append(SeedMenuItem(id: "draft", title: tr("放入草稿", "Edit as a draft"), symbol: "square.and.pencil",
                                             isDisabled: !state.draft.isEmpty) {
                 state.useReplyAsDraft()
@@ -603,7 +635,7 @@ struct AgentIsland: View {
                 state.insertAnswer()
             })
         }
-        if phase == .problem && state.answerIsProblem {
+        if (phase == .problem || session.phase == .problem) && state.answerIsProblem {
             actionItems.append(SeedMenuItem(id: "feedback", title: tr("反馈此问题", "Report issue"), symbol: "exclamationmark.bubble") {
                 state.showFeedback(UserFeedback.Context(
                     source: .problem,

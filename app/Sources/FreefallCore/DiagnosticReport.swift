@@ -45,11 +45,14 @@ public enum DiagnosticReport {
         public var mediaStats: MediaStats?
         /// Pure-memory FinalReviewGate veto statistics for the current session, if any.
         public var finalReviewStats: FinalReviewStats?
+        /// Whether local high-risk confirmation prompts (`confirmRisky`) are enabled.
+        public var confirmations: Bool?
 
         public init(appVersion: String, macOS: String, macModel: String, mode: String, captureMode: String,
                     provider: String, model: String, modelKey: String, brain: String,
                     permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil,
-                    mediaStats: MediaStats? = nil, finalReviewStats: FinalReviewStats? = nil) {
+                    mediaStats: MediaStats? = nil, finalReviewStats: FinalReviewStats? = nil,
+                    confirmations: Bool? = nil) {
             self.appVersion = appVersion
             self.macOS = macOS
             self.macModel = macModel
@@ -64,7 +67,16 @@ public enum DiagnosticReport {
             self.lastProblem = lastProblem
             self.mediaStats = mediaStats
             self.finalReviewStats = finalReviewStats
+            self.confirmations = confirmations
         }
+    }
+
+    private static let defaultConfirmationsLock = NSLock()
+    nonisolated(unsafe) private static var _defaultConfirmations: Bool?
+    /// Host-app default for `Confirmations: on/off` when `Facts.confirmations` is omitted.
+    public static var defaultConfirmations: Bool? {
+        get { defaultConfirmationsLock.withLock { _defaultConfirmations } }
+        set { defaultConfirmationsLock.withLock { _defaultConfirmations = newValue } }
     }
 
     public struct LastTask: Equatable, Sendable {
@@ -130,6 +142,9 @@ public enum DiagnosticReport {
         out.append("macOS: \(f.macOS)")
         out.append("Mac: \(f.macModel)")
         out.append("Mode: \(f.mode), capture: \(f.captureMode)")
+        if let confirmations = f.confirmations ?? Self.defaultConfirmations {
+            out.append("Confirmations: \(onOff(confirmations))")
+        }
         out.append("Model: \(clean(f.provider)) / \(clean(f.model)), key: \(f.modelKey)")
         out.append("Brain: \(clean(f.brain))")
         let p = f.permissions
@@ -586,7 +601,7 @@ public enum DiagnosticReport {
     private static let agentTraceIntKeys: Set<String> = [
         "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
-        "cmds", "roi_blk", "barge", "barge_abs", "barge_abt", "barge_coa", "ws_roll", "compactions",
+        "cmds", "roi_blk", "barge", "barge_abs", "barge_abt", "barge_coa", "ws_roll", "compactions", "idle_ff",
         "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
         "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
         "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",

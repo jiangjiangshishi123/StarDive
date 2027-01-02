@@ -122,11 +122,11 @@
       "id": "CAP-PRIM-04",
       "area": "primitives",
       "rule": "R-PLAN-12",
-      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan), secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS), 1:1 agent.trace allowlist parity between Python agent_trace.py (Brain & Windows diagnostics) and macOS DiagnosticReport.swift (inspect_src, cancel_why, caps, verbs, barge_abs/barge_abt/barge_coa, receipts), and symmetric 16,000-char dual-pool (Brain 75% / Client 25% active-first, crash-restart rotated Brain traceback recovery, chronological newest-tail + Client early [ERROR]/[WARNING] retention) diagnostic report budget trimming across macOS DiagnosticReport.swift and Python/Windows agent_trace.py + bridge.py.",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan), secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs and Confirmations: on/off fact line on macOS matching Windows confirm_risky), 1:1 agent.trace allowlist parity between Python agent_trace.py (Brain & Windows diagnostics) and macOS DiagnosticReport.swift (inspect_src, cancel_why, caps, verbs, barge_abs/barge_abt/barge_coa/idle_ff, receipts), and symmetric 16,000-char dual-pool (Brain 75% / Client 25% active-first, crash-restart rotated Brain traceback recovery, chronological newest-tail + Client early [ERROR]/[WARNING] retention) diagnostic report budget trimming across macOS DiagnosticReport.swift and Python/Windows agent_trace.py + bridge.py.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift", "app/Sources/FreefallCore/DiagnosticReport.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift", "app/Tests/FreefallCoreTests/RunLogReportTests.swift", "tests/test_client_contract.py"]
+        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift", "app/Sources/FreefallCore/DiagnosticReport.swift", "app/Sources/FreefallApp/AppState+Report.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift", "app/Tests/FreefallCoreTests/RunLogReportTests.swift", "app/Tests/FreefallAppTests/DiagnosticReportAppTests.swift", "tests/test_client_contract.py"]
       },
       "windows": {
         "status": "implemented",
@@ -194,15 +194,15 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, and symmetric live-streaming tipping/gifting & virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions (余额 450 钻石/理性消费/打赏记录/免费赠送/已送出/消费明细) plus sensitive_intent generic/empty fail-closed confirm_handoff.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, symmetric bounded local card-context collection (cardContext/card_context with 5 anti-false-positive invariants: text-input/isBacksOut isolation, named standalone controls never scanning siblings, 320x240 pt/DIP & 55,000 area card cap / 120 height & 80,000 area button cap, depth<=3 / visited<=16 / children<=8 / 2 ancestor hops / 120-char cap, 200 ms sensitive query budget, and macOS refineHit wide-container best-node retention verified by AXG-29..35), shared Python colloquial live-gifting intent rules (has_live_gift_intent/is_spend_intent/is_live_room_context), virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions, sensitive_intent generic/empty fail-closed confirm_handoff, and symmetric FinalReviewStats g4 veto accounting on both macOS and Windows.",
       "brain": {
-        "code": ["src/freefall/server/action_approval.py"],
+        "code": ["src/freefall/server/action_approval.py", "src/freefall/decide/local.py"],
         "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py"]
       },
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "code": ["app/Sources/FreefallClient/LocalAXGuard.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/HighRiskKeyboardAndTimeoutTests.swift", "app/Tests/FreefallClientTests/LaneBDispatchTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
@@ -246,7 +246,7 @@
       "id": "CAP-SAFE-05",
       "area": "safety",
       "rule": "R-G3-11",
-      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity while keeping high-risk, closed-curve drag, and first-hit delta > 48 checks strictly vetoing stale_target; macOS post-mouseMove stale_target vetoes before any press/release (posted > 0 && press == 0) preserve R-RCPT-04 (via='hid-events'/'pid-events', posted='1') plus objective observed.pre_press_veto='1' (parsed by Brain WireSink without overwriting delivery facts) and record a one-shot post-move gate3AnimatedMemo for eligible non-high-risk, non-sensitive, non-generic-container clicks with unchanged live AX identity; Windows runs Gate 3 pre-MouseMove (returning zero-delivery via='none', posted='0') with symmetric one-shot gate3_animated_memo for shared Brain re-observation recovery.",
+      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity while keeping high-risk, closed-curve drag, and first-hit delta > 48 checks strictly vetoing stale_target; macOS post-mouseMove stale_target vetoes before any press/release (posted > 0 && press == 0) preserve R-RCPT-04 (via='hid-events'/'pid-events', posted='1') plus objective observed.pre_press_veto='1' (parsed by Brain WireSink without overwriting delivery facts); both macOS (gate3AnimatedMemo) and Windows (gate3_animated_memo, pre-MouseMove zero-delivery) symmetrically implement one-shot continuous-animation re-observation for named controls and harmless web Canvas/WebGL/video/icon overlay surfaces (webCanvasSurface/WebCanvasSurface) under all 5 hard guards (mandatory first-hit stale_target veto, left click/double only, non-sensitive/non-risky/dialog-free with risk keywords scanned on every click, same process + verified top-level window identity + same surfaceEpoch + semantic AX/UIA snapshot matching ignoring recycled identity and live volatile cardContext, <=48 pt/px + strictly newer frame_seq + TTL<=15 s one-shot consumption).",
       "brain": {
         "code": ["src/freefall/server/dispatch.py"],
         "tests": ["tests/test_live.py"]
@@ -259,8 +259,8 @@
       "windows": {
         "status": "pending",
         "code": ["clients/core/src/session.rs", "clients/core/src/tile_diff.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "Windows clients/core runs Gate 3 pre-MouseMove (already returning zero-delivery via='none', posted='0' and enforcing symmetric gate3_animated_memo) without a post-MouseMove hover re-check; align UIA-verified post-hover tolerance (16 < delta <= 48) when post-move re-check is implemented.",
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/src/session/feature_tests.rs"],
+        "reason": "Windows clients/core runs Gate 3 pre-MouseMove (already returning zero-delivery via='none', posted='0' and enforcing symmetric gate3_animated_memo including WebCanvasSurface with all 5 hard guards) without a post-MouseMove hover re-check; align UIA-verified post-hover tolerance (16 < delta <= 48) when post-move re-check is implemented.",
         "tracking": "windows-gate3-post-hover-parity"
       }
     },
@@ -288,7 +288,17 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture; macOS further enforces 4-guard blank editable loaded AXWebArea exemption (childCount==0 && AXLoaded && editable && !secureInput with background multi-window scan preserved), fresh process-trust disambiguation of per-element kAXErrorAPIDisabled as fail-closed focusedUnknown, AXUIElementForTextMarker parameterizedAttributeUnsupported fallback to bounded page scan (clean pageTTL=3.0s / pageRefresh=1.0s), and accurate non-noAccess hold notices cleared symmetrically on heldFrames(nil). Windows UIA resolves focused controls natively without depending on AXWebArea text-marker trees, preserving an equivalent R-HOLD fail-closed security baseline on both OSes.",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 200 ms focus wait / 120 ms AX/UIA messaging timeout, 1500-node/300 ms background scan with per-PID 2 s scan backoff, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture; macOS further compresses hot-path synchronous AX IPCs (async enableManualAccessibility via manualEnableQueue, single-display cross-screen IPC bypass, batched AXUIElementCopyMultipleAttributeValues role+subrole read), enforces 4-guard blank editable loaded AXWebArea exemption (childCount==0 && AXLoaded && editable && !secureInput with background multi-window scan preserved), fresh process-trust disambiguation of per-element kAXErrorAPIDisabled as fail-closed focusedUnknown, non-fatal Canvas/WebGL/iframe AXWebArea sub-read fallback to serialized whole-page checkPage when !secureInput (tolerating transient destroyed DOM children kAXErrorInvalidUIElement and keeping verified activeWebPage/pageChecks intact on transient prober_timeout while keeping isSecureInput/root/apiDisabled fail-closed; clean pageTTL=12.0s / pageRefresh=4.0s invalidated immediately on secureInput or focus change), bounded post-hold recovery delayed retry (<=0.35s in Capture.swift), sanitized HoldDetail detail= hold sub-reason logs, accurate non-noAccess hold notices cleared symmetrically on heldFrames(nil), and Brain qwen_native_vad.py post-hold fresh-frame wait (<=0.45s) + non-silent frame_held voice feedback (2.5s cooldown reset on hold clear/recovery) with 100% fail-closed zero-frame/zero-command privacy. Windows UIA resolves focused controls natively at matching 200 ms / 120 ms bounds without depending on AXWebArea text-marker trees, preserving an equivalent R-HOLD fail-closed security baseline on both OSes.",
+      "brain": {
+        "code": [
+          "src/freefall/live/qwen_native_vad.py",
+          "src/freefall/server/session.py"
+        ],
+        "tests": [
+          "tests/test_qwen_native_vad.py",
+          "tests/test_client_contract.py"
+        ]
+      },
       "macos": {
         "status": "implemented",
         "code": [
@@ -380,11 +390,23 @@
       "id": "CAP-LIFE-01",
       "area": "lifecycle",
       "rule": "R-LIFE-01",
-      "summary": "Automatic stop/mute on OS sleep, display-off, or screen lock, rejecting late commands with canonical zero-delivery screen_unavailable.",
+      "summary": "Automatic stop/mute on OS sleep, display-off, or screen lock, rejecting late commands with canonical zero-delivery screen_unavailable; macOS further schedules 1.5 s post-wake capture recovery, automatically retries transient SCStreamErrorDomain -3817 up to 2 times (2 s -> 4 s backoff) strictly within the <= 10 s wake window when framesSeen==0 and preflight()==true while always honoring user-initiated Stop Sharing on active streams (framesSeen>0), and exposes explicit 'Resume screen sharing' actions in Agent Island, Corner Answer, and menu bar without requiring an app restart.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
+        "code": [
+          "app/Sources/FreefallApp/AppState.swift",
+          "app/Sources/FreefallApp/AgentIsland.swift",
+          "app/Sources/FreefallApp/CornerAnswer.swift",
+          "app/Sources/FreefallApp/PermissionRepair.swift",
+          "app/Sources/FreefallApp/main.swift",
+          "app/Sources/FreefallClient/Capture.swift",
+          "app/Sources/FreefallClient/ClientSession.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift",
+          "app/Tests/FreefallAppTests/CornerOutputTests.swift",
+          "app/Tests/FreefallClientTests/CaptureRestartTests.swift"
+        ]
       },
       "windows": {
         "status": "implemented",
@@ -752,6 +774,131 @@
           "clients/core/tests/client_contract.rs",
           "clients/brain/lines/tests/act_parity.rs",
           "clients/brain/gate/tests/parity.rs"
+        ]
+      }
+    },
+    {
+      "id": "CAP-AUDIO-01",
+      "area": "audio",
+      "rule": "R-AUDIO-01",
+      "summary": "Symmetric 100 Hz second-order Butterworth high-pass biquad filter (24 kHz sample rate, 100 Hz cutoff, Q=1/sqrt(2)) applied to 24 kHz mono microphone PCM before framing/chunking on both macOS (HighPassFilter100Hz in MicRecording/MicStreamer preserving ADR 0002 pure-input AUHAL without VoiceProcessingIO) and Windows (HighPassFilter::new(TARGET_SAMPLE_RATE, 100.0) in WASAPI capture before local AEC and packetization).",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/Audio.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/AudioHighPassFilterTests.swift",
+          "app/Tests/FreefallClientTests/MicRouteChangeTests.swift",
+          "app/Tests/FreefallClientTests/RecordingLifecycleTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows/src/audio.rs",
+          "clients/windows/src/win/audio.rs"
+        ],
+        "tests": [
+          "clients/windows/src/audio.rs",
+          "tests/test_client_contract.py"
+        ]
+      }
+    },
+    {
+      "id": "CAP-AX-INSPECT-01",
+      "area": "protocol",
+      "rule": "R-AX-INSPECT-01",
+      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
+      "brain": {
+        "code": [
+          "src/freefall/stardive/ax_inspect.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/stardive/slow_brain.py",
+          "src/freefall/stardive/web_search.py",
+          "src/freefall/stardive/progress.py",
+          "src/freefall/stardive/engines/codex.py",
+          "src/freefall/stardive/context.py",
+          "src/freefall/config.py",
+          "src/freefall/raixis_auth.py"
+        ],
+        "tests": [
+          "tests/test_local_ax_inspect_summary.py",
+          "tests/test_raixis_qwen4_gateway.py",
+          "tests/test_stardive_web_search.py",
+          "tests/test_stardive_slow_brain.py",
+          "tests/test_stardive_progress.py",
+          "tests/test_stardive_codex_engine.py",
+          "tests/test_smart_memory_and_slowbrain.py",
+          "tests/test_realtime_inspect_roi.py",
+          "tests/test_stardive_0998_general_fixes.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/LiveSupport.swift",
+          "app/Sources/FreefallCore/RaixisAuth.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/AXReadTests.swift",
+          "app/Tests/FreefallCoreTests/RaixisAuthTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows/src/win/ax.rs",
+          "clients/windows/src/uia.rs",
+          "clients/core/src/disclosure.rs"
+        ],
+        "tests": [
+          "clients/windows/src/uia.rs",
+          "clients/core/src/disclosure.rs",
+          "tests/test_client_contract.py"
+        ]
+      }
+    },
+    {
+      "id": "CAP-AGENTOS-02",
+      "area": "safety",
+      "rule": "R-AGENTOS-02",
+      "summary": "StarDive-managed per-run loopback Streamable-HTTP MCP desktop bridge (`stardive_desktop`: observe_screen, act_desktop, report_progress) wiring Codex slow brain through ObservedDesktopToolGate (one-shot observation_id, window-identity validation, single-writer DesktopWriteLease, replay fence, payment_only safety gate with live confirm.request, and client Gate 1-4 across macOS and Windows) while keeping all foreign Codex MCP servers disabled, passing the 256-bit Bearer token strictly in child env, and enforcing instant Step-0 revocation on stop and physical user takeover.",
+      "brain": {
+        "code": [
+          "src/freefall/stardive/engines/desktop_mcp.py",
+          "src/freefall/stardive/engines/base.py",
+          "src/freefall/stardive/engines/codex.py",
+          "src/freefall/stardive/agent_os/context_view.py",
+          "src/freefall/stardive/agent_os/conversation.py",
+          "src/freefall/stardive/agent_os/models.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/server/session.py"
+        ],
+        "tests": [
+          "tests/test_stardive_codex_desktop_mcp.py",
+          "tests/test_stardive_codex_engine.py",
+          "tests/test_agent_os_v2.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/ClientSession.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/session.rs"
+        ],
+        "tests": [
+          "clients/core/tests/client_contract.rs"
         ]
       }
     }

@@ -373,6 +373,11 @@ mod tests {
             recipient("raixis:doubao-seed-2-2-turbo", &none).as_deref(),
             Some("Raixis")
         );
+        assert_eq!(recipient("raixis:qwen4-35b-a3b", &none).as_deref(), Some("Raixis"));
+        assert_eq!(
+            recipient("structured:raixis:qwen4-35b-a3b", &none).as_deref(),
+            Some("Raixis")
+        );
         assert_eq!(
             recipient("structured:openrouter:google/gemini-2.5-flash", &none).as_deref(),
             Some("OpenRouter (Google model)")
@@ -448,6 +453,18 @@ mod tests {
         assert_eq!(
             recipient("raixis:doubao-seed-2-2-turbo", &proxy).as_deref(),
             Some("Raixis")
+        );
+        assert_eq!(recipient("raixis:qwen4-35b-a3b", &proxy).as_deref(), Some("Raixis"));
+    }
+
+    #[test]
+    fn raixis_qwen4_gui_model_names_raixis_recipient() {
+        let model = "raixis:qwen4-35b-a3b";
+        let c = created(model, &format!("structured:{model}"), "off", true);
+        assert_eq!(recipients(&c, &none), ["Raixis"]);
+        assert_eq!(
+            line(&c, &none),
+            "hosted services the brain sends screen, text or audio to: Raixis (planner, safety check)"
         );
     }
 }

@@ -76,12 +76,43 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
+    /// Content-free diagnostic sub-reason for the latest frame hold (never carries app names or text).
+    public enum HoldDetail: String, Equatable, Sendable {
+        case none = "none"
+        case proberAdmissionTimeout = "prober_admission_timeout"
+        case proberBusy = "prober_busy"
+        case proberTimeout = "prober_timeout"
+        case proberCooldown = "prober_cooldown"
+        case focusedAppErr = "focused_app_err"
+        case focusedElemErr = "focused_elem_err"
+        case fallbackNotOnTop = "fallback_not_on_top"
+        case fallbackAbsent = "fallback_absent"
+        case secureInput = "secure_input"
+        case roleReadErr = "role_read_err"
+        case webChildCountErr = "web_child_count_err"
+        case webFocusErr = "web_focus_err"
+        case webCaretErr = "web_caret_err"
+        case webParentErr = "web_parent_err"
+        case webDepthExceeded = "web_depth_exceeded"
+        case webEmptyPage = "web_empty_page"
+        case webPageUnchecked = "web_page_unchecked"
+        case webPageFound = "web_page_found"
+        case webPageFailed = "web_page_failed"
+        case webPageCapped = "web_page_capped"
+        case webPageExpired = "web_page_expired"
+        case boundsMissing = "bounds_missing"
+        case apiDisabled = "api_disabled"
+        case windowScanPending = "window_scan_pending"
+        case unknown = "unknown"
+    }
+
     /// Where the frame comes from: the single shared screen.
     public enum Scope: Equatable, Sendable {
         case screen(front: pid_t?, display: CGRect? = nil)
     }
 
     var trusted: () -> Bool = { AXIsProcessTrusted() }
+    var isSecureInput: () -> Bool = { IsSecureEventInputEnabled() }
     var focused: (Scope) -> FocusedField = { SecureFieldMask.probeFocused($0) }
     var scan: (pid_t) -> Scan = { SecureFieldMask.scanSecure(pid: $0) }
     var pidOnDisplay: (pid_t, CGRect) -> Bool = { SecureFieldMask.pidHasWindowOnDisplay($0, $1) }
@@ -120,8 +151,18 @@ public final class SecureFieldMask: @unchecked Sendable {
     static let visibleScanRetention = 30.0
     /// A verified-clean page check counts for `pageTTL` seconds and is redone after
     /// `pageRefresh`, so a clean page keeps flowing while it is checked again.
-    let pageTTL = 3.0
-    let pageRefresh = 1.0
+    /// Any `secureInput` activation or focus leaving the page invalidates immediately.
+    let pageTTL = 12.0
+    let pageRefresh = 4.0
+    /// Reduced background scan cadence on the front browser PID while its active
+    /// `.webArea` page check is already covering the page.
+    static let webAreaScanTTL = 2.0
+    /// Backoff window to defer redundant background `scan(pid)` after a transient
+    /// prober timeout so background scans do not pile onto a busy AX server.
+    static let proberScanBackoff = 2.0
+    /// Minimum pause before retrying a background page refresh after a transient
+    /// `.failed` refresh while an unexpired `.clean` entry keeps frames flowing.
+    static let pageFailedRefreshRetry = 1.5
 
     private let lock = NSLock()
     /// The last scans keyed by process id so visible background windows keep
@@ -131,22 +172,92 @@ public final class SecureFieldMask: @unchecked Sendable {
     private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
+    private var pageCheckingOwnerByPage: [Int: pid_t] = [:]
+    private var pageRefreshFailedAt: [Int: Double] = [:]
+    private var proberBackoffUntilByPID: [pid_t: Double] = [:]
+    private var deferredInitialScanPIDs = Set<pid_t>()
+    private var activeWebPage: Int?
     private var trust: (at: Double, ok: Bool)?
+    private var _lastHoldDetail: HoldDetail = .none
+    public var lastHoldDetail: HoldDetail {
+        get { lock.withLock { _lastHoldDetail } }
+        set { lock.withLock { _lastHoldDetail = newValue } }
+    }
+
+    private func setHoldDetail(_ detail: HoldDetail) {
+        lock.withLock { _lastHoldDetail = detail }
+    }
+
+    static func isTransientProberDetail(_ detail: HoldDetail) -> Bool {
+        switch detail {
+        case .proberTimeout, .proberBusy, .proberCooldown, .proberAdmissionTimeout:
+            return true
+        default:
+            return false
+        }
+    }
 
     public func verdict(_ scope: Scope) -> Verdict {
-        guard isTrusted() else { return .hold(.noAccess) }
+        guard isTrusted() else {
+            invalidateActiveWebPage()
+            setHoldDetail(.apiDisabled)
+            return .hold(.noAccess)
+        }
+        let frontPID: pid_t? = {
+            switch scope {
+            case .screen(let front, _): return front
+            }
+        }()
         var out: [CGRect]
         var webPage: Int?
-        switch focused(scope) {
-        case .none: out = []
+        let beforeProbeGen = Self.lastProbedHoldDetail.generation
+        let focusedResult = focused(scope)
+        let probedDetail = Self.lastProbedHoldDetail
+        let focusDetail: HoldDetail = (probedDetail.generation != beforeProbeGen) ? probedDetail.detail : .unknown
+        switch focusedResult {
+        case .none:
+            invalidateActiveWebPage()
+            out = []
         case .webArea(let page):
+            updateActiveWebPage(page)
+            if isSecureInput() {
+                invalidateWebPage(page)
+                setHoldDetail(.secureInput)
+                return .hold(.webFieldUnknown)
+            }
             out = []
             webPage = page
-        case .secure(let f): out = [f]
-        case .noBounds: return .hold(.noBounds)
-        case .unknown: return .hold(.focusedUnknown)
-        case .hiddenPage: return .hold(.webPageHidden)
-        case .noAccess: return isTrusted(fresh: true) ? .hold(.focusedUnknown) : .hold(.noAccess)
+        case .secure(let f):
+            invalidateActiveWebPage()
+            out = [f]
+        case .noBounds:
+            invalidateActiveWebPage()
+            setHoldDetail(.boundsMissing)
+            return .hold(.noBounds)
+        case .unknown:
+            let effectiveDetail = focusDetail == .none ? .unknown : focusDetail
+            if Self.isTransientProberDetail(effectiveDetail) {
+                if isSecureInput() {
+                    invalidateActiveWebPage()
+                } else if let frontPID, frontPID > 0 {
+                    lock.withLock {
+                        proberBackoffUntilByPID[frontPID] = now() + Self.proberScanBackoff
+                    }
+                }
+            } else {
+                invalidateActiveWebPage()
+            }
+            setHoldDetail(effectiveDetail)
+            return .hold(.focusedUnknown)
+        case .hiddenPage:
+            invalidateActiveWebPage()
+            setHoldDetail(.webEmptyPage)
+            return .hold(.webPageHidden)
+        case .noAccess:
+            invalidateActiveWebPage()
+            let trustedNow = isTrusted(fresh: true)
+            setHoldDetail(trustedNow ? (focusDetail == .none ? .apiDisabled : focusDetail) : .apiDisabled)
+            return trustedNow ? .hold(.focusedUnknown) : .hold(.noAccess)
         }
         var targetPIDs: [pid_t] = []
         func appendUnique(_ candidate: pid_t) {
@@ -174,8 +285,12 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
         // A page that would not say where its focus is: only once a check of
         // that page alone found no password field in it.
-        let pageHold = webPage.flatMap { self.pageHold($0) }
-        guard !targetPIDs.isEmpty else { return pageHold.map { .hold($0) } ?? .mask(out) }
+        let pageHold = webPage.flatMap { self.pageHold($0, ownerPID: frontPID) }
+        guard !targetPIDs.isEmpty else {
+            if let hold = pageHold { return .hold(hold) }
+            setHoldDetail(.none)
+            return .mask(out)
+        }
         let targetSet = Set(targetPIDs)
         let ownPID = getpid()
         let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
@@ -186,13 +301,23 @@ public final class SecureFieldMask: @unchecked Sendable {
         let t = now()
         lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
         unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
+        proberBackoffUntilByPID = proberBackoffUntilByPID.filter { $0.value > t }
+        deferredInitialScanPIDs = deferredInitialScanPIDs.filter { lastByPID[$0] == nil && targetSet.contains($0) }
+        let activePageCheckPIDs = Set(pageCheckingOwnerByPage.values)
         for pid in targetPIDs {
+            let pidPageChecking = activePageCheckPIDs.contains(pid)
+            let pidInProberBackoff = (proberBackoffUntilByPID[pid] ?? -.infinity) > t
             if let cached = lastByPID[pid] {
                 known += cached.rects
-                if !scanningPIDs.contains(pid), t - cached.at >= ttl {
+                let effectiveTTL = (webPage != nil && pid == frontPID) ? Self.webAreaScanTTL : ttl
+                if !scanningPIDs.contains(pid), !pidPageChecking, !pidInProberBackoff, t - cached.at >= effectiveTTL {
                     scanningPIDs.insert(pid)
                     duePIDs.append(pid)
                 }
+            } else if pidPageChecking {
+                // Avoid overlapping initial `scan(pid)` with an active `checkPage` on the same
+                // browser PID; it runs sequentially once `checkPage` completes `.clean`.
+                deferredInitialScanPIDs.insert(pid)
             } else {
                 if pid != ownPID {
                     if unseenFirstSeenByPID[pid] == nil { unseenFirstSeenByPID[pid] = t }
@@ -209,31 +334,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
         for pid in duePIDs {
             let trackInitial = initialGroup != nil && unseenSet.contains(pid)
-            if trackInitial { initialGroup?.enter() }
-            let refresh: @Sendable () -> Void = { [self] in
-                defer { if trackInitial { initialGroup?.leave() } }
-                let found = scan(pid)
-                lock.lock()
-                lastByPID[pid] = (now(), found.rects)
-                unseenFirstSeenByPID.removeValue(forKey: pid)
-                scanningPIDs.remove(pid)
-                let first = found.capped && cappedLogged.insert(pid).inserted
-                lock.unlock()
-                if first {
-                    onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
-                        + "password fields past it are not hidden")
-                }
-            }
-            // Public #1280: walking our own SwiftUI children from a worker can
-            // wait for main while holding the Accessibility lock the next focus
-            // check needs, so capture stalled on "may be a password field".
-            // Our own windows are scanned on main; other apps stay in the
-            // background. The focus check, the mask and every hold are unchanged.
-            if pid == ownPID {
-                DispatchQueue.main.async(execute: refresh)
-            } else {
-                background(refresh)
-            }
+            scheduleBackgroundScan(pid: pid, initialGroup: trackInitial ? initialGroup : nil)
         }
         if let initialGroup {
             _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
@@ -248,11 +349,77 @@ public final class SecureFieldMask: @unchecked Sendable {
                 }
             }
             lock.unlock()
-            if holdForUnseen { return .hold(.windowScanPending) }
+            if holdForUnseen {
+                setHoldDetail(.windowScanPending)
+                return .hold(.windowScanPending)
+            }
         }
         if let pageHold { return .hold(pageHold) }
+        setHoldDetail(.none)
         out += known
         return .mask(out)
+    }
+
+    private func scheduleBackgroundScan(pid: pid_t, initialGroup: DispatchGroup?) {
+        let ownPID = getpid()
+        if let initialGroup { initialGroup.enter() }
+        let refresh: @Sendable () -> Void = { [self] in
+            defer { initialGroup?.leave() }
+            let found = scan(pid)
+            lock.lock()
+            lastByPID[pid] = (now(), found.rects)
+            unseenFirstSeenByPID.removeValue(forKey: pid)
+            deferredInitialScanPIDs.remove(pid)
+            scanningPIDs.remove(pid)
+            let first = found.capped && cappedLogged.insert(pid).inserted
+            lock.unlock()
+            if first {
+                onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
+                    + "password fields past it are not hidden")
+            }
+        }
+        // Public #1280: walking our own SwiftUI children from a worker can
+        // wait for main while holding the Accessibility lock the next focus
+        // check needs, so capture stalled on "may be a password field".
+        // Our own windows are scanned on main; other apps stay in the
+        // background. The focus check, the mask and every hold are unchanged.
+        if pid == ownPID {
+            DispatchQueue.main.async(execute: refresh)
+        } else if initialGroup != nil && !customBackground {
+            // Avoid QoS priority inversion while the caller is synchronously waiting
+            // up to `initialScanWait` on frame #1 of a newly visible window.
+            DispatchQueue.global(qos: .userInitiated).async(execute: refresh)
+        } else {
+            background(refresh)
+        }
+    }
+
+    private func invalidateActiveWebPage() {
+        lock.lock()
+        if let prev = activeWebPage {
+            pageChecks.removeValue(forKey: prev)
+            pageRefreshFailedAt.removeValue(forKey: prev)
+            activeWebPage = nil
+        }
+        lock.unlock()
+    }
+
+    private func updateActiveWebPage(_ page: Int) {
+        lock.lock()
+        if let prev = activeWebPage, prev != page {
+            pageChecks.removeValue(forKey: prev)
+            pageRefreshFailedAt.removeValue(forKey: prev)
+        }
+        activeWebPage = page
+        lock.unlock()
+    }
+
+    private func invalidateWebPage(_ page: Int) {
+        lock.lock()
+        pageChecks.removeValue(forKey: page)
+        pageRefreshFailedAt.removeValue(forKey: page)
+        if activeWebPage == page { activeWebPage = nil }
+        lock.unlock()
     }
 
     /// Focus is somewhere in this page and the page would not say where. Held
@@ -260,30 +427,106 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// a page check is started when none is under `pageRefresh` old. Held on
     /// the first frames of a page, while a check fails or times out, and
     /// with its own reason when even the page check stops at its limit.
-    private func pageHold(_ page: Int) -> Hold? {
+    private func pageHold(_ page: Int, ownerPID: pid_t? = nil) -> Hold? {
+        if isSecureInput() {
+            invalidateWebPage(page)
+            setHoldDetail(.secureInput)
+            return .webFieldUnknown
+        }
         lock.lock()
+        let tNow = now()
         let cached = pageChecks[page]
-        let age = cached.map { now() - $0.at } ?? .infinity
-        let refresh = cached?.result == .clean ? pageRefresh : 0.5
+        let age = cached.map { tNow - $0.at } ?? .infinity
+        let refresh: Double
+        if cached?.result == .clean {
+            if let failedAt = pageRefreshFailedAt[page], tNow - failedAt < Self.pageFailedRefreshRetry {
+                refresh = .infinity
+            } else {
+                refresh = pageRefresh
+            }
+        } else {
+            refresh = 0.5
+        }
         let due = !pageChecking.contains(page) && age >= refresh
-        if due { pageChecking.insert(page) }
+        if due {
+            pageChecking.insert(page)
+            if let ownerPID, ownerPID > 0 {
+                pageCheckingOwnerByPage[page] = ownerPID
+            }
+        }
         lock.unlock()
         if due {
             background { [self] in
                 let result = checkPage(page)
+                let secureNow = isSecureInput()
+                var deferredPIDToScan: pid_t?
                 lock.lock()
                 let t = now()
-                pageChecks = pageChecks.filter { t - $0.value.at < 10 }
-                pageChecks[page] = (t, result)
+                let owner = pageCheckingOwnerByPage.removeValue(forKey: page)
                 pageChecking.remove(page)
+                let retention = max(10.0, pageTTL * 2.0)
+                pageChecks = pageChecks.filter { t - $0.value.at < retention }
+                pageRefreshFailedAt = pageRefreshFailedAt.filter { pageChecks[$0.key] != nil }
+                if secureNow {
+                    pageChecks.removeValue(forKey: page)
+                    pageRefreshFailedAt.removeValue(forKey: page)
+                    if activeWebPage == page { activeWebPage = nil }
+                } else if result == .found || result == .capped {
+                    // Fail closed immediately whenever a password field or scan cap is observed.
+                    pageChecks[page] = (t, result)
+                    pageRefreshFailedAt.removeValue(forKey: page)
+                } else if result == .failed {
+                    if activeWebPage == page,
+                       let prev = pageChecks[page],
+                       prev.result == .clean,
+                       t - prev.at < pageTTL {
+                        // Keep the existing unexpired `.clean` timestamp (never extend its expiry)
+                        // while pacing background retries during transient AX stalls.
+                        pageRefreshFailedAt[page] = t
+                    } else {
+                        pageChecks[page] = (t, .failed)
+                        pageRefreshFailedAt.removeValue(forKey: page)
+                    }
+                } else {
+                    // Only cache `.clean` while this page is still focused; transient prober
+                    // timeouts leave `activeWebPage` intact so in-flight `.clean` checks land.
+                    if activeWebPage == page {
+                        pageChecks[page] = (t, .clean)
+                        pageRefreshFailedAt.removeValue(forKey: page)
+                        if let owner,
+                           deferredInitialScanPIDs.remove(owner) != nil,
+                           lastByPID[owner] == nil,
+                           !scanningPIDs.contains(owner),
+                           (proberBackoffUntilByPID[owner] ?? -.infinity) <= t {
+                            scanningPIDs.insert(owner)
+                            deferredPIDToScan = owner
+                        }
+                    }
+                }
                 lock.unlock()
+                if let pid = deferredPIDToScan {
+                    scheduleBackgroundScan(pid: pid, initialGroup: nil)
+                }
             }
         }
-        guard let cached else { return .webFieldUnknown }
+        guard let cached else {
+            setHoldDetail(.webPageUnchecked)
+            return .webFieldUnknown
+        }
         switch cached.result {
-        case .clean: return age < pageTTL ? nil : .webFieldUnknown
-        case .capped: return age < 1.0 ? .webPageTooLarge : .webFieldUnknown
-        case .found, .failed: return .webFieldUnknown
+        case .clean:
+            if age < pageTTL { return nil }
+            setHoldDetail(.webPageExpired)
+            return .webFieldUnknown
+        case .capped:
+            setHoldDetail(.webPageCapped)
+            return age < 1.0 ? .webPageTooLarge : .webFieldUnknown
+        case .found:
+            setHoldDetail(.webPageFound)
+            return .webFieldUnknown
+        case .failed:
+            setHoldDetail(.webPageFailed)
+            return .webFieldUnknown
         }
     }
 
@@ -358,9 +601,9 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// AX messaging timeout for every element these checks touch, so a hung
     /// app cannot stall capture. Never set on the system-wide element: that
     /// would change it for every AX call in the app.
-    static let messagingTimeout: Float = 0.08
+    static let messagingTimeout: Float = 0.12
     /// The longest a frame waits for the focused-element answer.
-    static let focusWait = 0.1
+    static let focusWait = 0.2
     private static let prober = Prober()
 
     /// The Accessibility reads the probe makes, as closures so every answer
@@ -379,9 +622,15 @@ public final class SecureFieldMask: @unchecked Sendable {
         var focused: (E) -> AXRead<E>  // kAXFocusedUIElementAttribute
         var role: (E) -> AXRead<String>
         var subrole: (E) -> AXRead<String>
+        /// Batched `(role, subrole)` read (`AXUIElementCopyMultipleAttributeValues` in live AX).
+        /// Nil in unit-test stubs, falling back cleanly to `(role(e), subrole(e))`.
+        var roleAndSubrole: ((E) -> (AXRead<String>, AXRead<String>))? = nil
         var frame: (E) -> AXRead<CGRect>
         /// Enclosing window frame of an app or focused element (for multi-monitor isolation).
         var windowFrame: (E) -> AXRead<CGRect> = { _ in .absent }
+        /// Total connected displays (`<= 1` skips redundant multi-monitor window/frame IPCs).
+        /// Defaults to `2` in unit-test stubs so cross-display isolation tests keep running unchanged.
+        var displayCount: () -> Int = { 2 }
         /// Process identifier of an AX application element (nil in unit-test stubs).
         var appPID: (E) -> pid_t? = { _ in nil }
         /// Whether `pid` has any non-status-item on-screen window intersecting `display`.
@@ -398,6 +647,13 @@ public final class SecureFieldMask: @unchecked Sendable {
         var children: (E) -> AXRead<[E]>
         var search: (E) -> AXRead<[E]>  // text fields under a page; absent when the browser does not support it
         var now: () -> Double
+        /// Optional diagnostic detail sink for sanitized `frames held detail=...` logging.
+        var onHoldDetail: ((HoldDetail) -> Void)? = nil
+
+        func readRoleAndSubrole(_ element: E) -> (role: AXRead<String>, subrole: AXRead<String>) {
+            if let batch = roleAndSubrole { return batch(element) }
+            return (role(element), subrole(element))
+        }
     }
 
     /// The focused field for `scope`. The whole screen asks the focused
@@ -559,6 +815,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     }
 
     static func focusedField<E>(_ scope: Scope, _ ax: AXOps<E>) -> FocusedField {
+        func note(_ d: HoldDetail) { ax.onHoldDetail?(d) }
         var app: AXRead<E>
         var fallback = false
         let sharedDisplay: CGRect?
@@ -569,11 +826,19 @@ public final class SecureFieldMask: @unchecked Sendable {
             if case .failed(.cannotComplete) = app {
                 if let front, ax.frontOnTop(front) {
                     if let display, !ax.pidHasWindowOnDisplay(front, display) {
-                        return ax.secureInput() ? .unknown : .none
+                        if ax.secureInput() {
+                            note(.secureInput)
+                            return .unknown
+                        }
+                        return .none
                     }
                     app = .value(ax.app(front))
                     fallback = true
+                } else {
+                    note(.fallbackNotOnTop)
                 }
+            } else if case .failed(let e) = app {
+                note(e == .apiDisabled ? .apiDisabled : .focusedAppErr)
             }
         }
         // Short-circuit BEFORE sending any AX IPC to a focused app that has zero non-status-item
@@ -589,6 +854,9 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .value(let a):
             ax.setTimeout(a)
             focus = ax.focused(a)
+            if case .failed(let e) = focus {
+                note(e == .apiDisabled ? .apiDisabled : .focusedElemErr)
+            }
         case .absent: focus = .absent
         case .failed(let e): focus = .failed(e)
         }
@@ -597,7 +865,9 @@ public final class SecureFieldMask: @unchecked Sendable {
         // leak frames_held. Once the focused element is proven to intersect the shared display
         // (e.g. a Display 1 popover/sheet owned by an app whose main window is on Display 2),
         // stop immediately and NEVER fall through to the app's main window frame.
-        if let display = sharedDisplay, !(fallback && ax.secureInput()) {
+        // On single-display Macs (`displayCount() <= 1`), skip these redundant cross-display
+        // synchronous IPCs to keep the hot focus probe within 2–3 IPCs.
+        if let display = sharedDisplay, !(fallback && ax.secureInput()), ax.displayCount() > 1 {
             var provenOnShared = false
             if case .value(let f) = focus {
                 ax.setTimeout(f)
@@ -615,30 +885,100 @@ public final class SecureFieldMask: @unchecked Sendable {
                 return .none
             }
         }
-        if fallback, case .absent = focus { return .unknown }
+        if fallback, case .absent = focus {
+            note(.fallbackAbsent)
+            return .unknown
+        }
         if case .value(let e) = focus { ax.setTimeout(e) }
+        // Read `(role, subrole)` once in a single batched IPC when focus resolved so non-web
+        // elements never pay a duplicate `role` read between `webFocus` and `classify`.
         let field: FocusedField
-        switch webFocus(focus, ax) {
-        case .element(let resolved): field = classify(focus: resolved, role: ax.role, subrole: ax.subrole, frame: ax.frame)
-        case .page(let page):
-            ax.onPage(page)
-            field = .webArea(page: ax.identity(page))
-        case .emptyPage:
-            // Its web content is not exposed: ask that app for its tree,
-            // whatever it is (a browser this app does not list).
-            if case .value(let a) = app { ax.emptyPage(a) }
-            field = .hiddenPage
-        case .failed(let e): field = e == .apiDisabled ? .noAccess : .unknown
+        if case .value(let top) = focus {
+            let (topRole, topSubrole) = ax.readRoleAndSubrole(top)
+            if case .value("AXWebArea") = topRole {
+                switch webFocus(area: top, ax) {
+                case .element(let resolved):
+                    field = classifyBatched(focus: resolved, ax: ax, onDetail: note)
+                case .page(let page):
+                    ax.onPage(page)
+                    field = .webArea(page: ax.identity(page))
+                case .emptyPage:
+                    // Its web content is not exposed: ask that app for its tree,
+                    // whatever it is (a browser this app does not list).
+                    if case .value(let a) = app { ax.emptyPage(a) }
+                    note(.webEmptyPage)
+                    field = .hiddenPage
+                case .failed(let e, let detail):
+                    note(e == .apiDisabled ? .apiDisabled : detail)
+                    field = e == .apiDisabled ? .noAccess : .unknown
+                }
+            } else {
+                field = classifyKnown(element: top, role: topRole, subrole: topSubrole, frame: ax.frame, onDetail: note)
+            }
+        } else {
+            field = classifyBatched(focus: focus, ax: ax, onDetail: note)
         }
         // Fallback under Secure Input: a secret is being typed somewhere, and
         // the frontmost app found no password field, so it may be elsewhere.
         if fallback, ax.secureInput() {
             switch field {
-            case .none, .webArea: return .unknown
+            case .none, .webArea:
+                note(.secureInput)
+                return .unknown
             default: break
             }
         }
         return field
+    }
+
+    private static func classifyKnown<E>(element: E, role: AXRead<String>, subrole: AXRead<String>,
+                                         frame: (E) -> AXRead<CGRect>,
+                                         onDetail: (HoldDetail) -> Void) -> FocusedField {
+        func failed(_ e: AXError) -> FocusedField {
+            onDetail(e == .apiDisabled ? .apiDisabled : .roleReadErr)
+            return e == .apiDisabled ? .noAccess : .unknown
+        }
+        let r: String
+        switch role {
+        case .value(let s): r = s
+        case .absent: r = ""
+        case .failed(let e): return failed(e)
+        }
+        let sr: String
+        switch subrole {
+        case .value(let s): sr = s
+        case .absent: sr = ""
+        case .failed(let e): return failed(e)
+        }
+        guard ElementContext.isSecure(role: r, subrole: sr) else { return .none }
+        switch frame(element) {
+        case .value(let f):
+            let parts = [f.origin.x, f.origin.y, f.size.width, f.size.height]
+            guard parts.allSatisfy(\.isFinite), f.size.width > 0, f.size.height > 0 else {
+                onDetail(.boundsMissing)
+                return .noBounds
+            }
+            return .secure(f)
+        case .absent:
+            onDetail(.boundsMissing)
+            return .noBounds
+        case .failed(let e):
+            onDetail(e == .apiDisabled ? .apiDisabled : .boundsMissing)
+            return e == .apiDisabled ? .noAccess : .noBounds
+        }
+    }
+
+    private static func classifyBatched<E>(focus: AXRead<E>, ax: AXOps<E>,
+                                           onDetail: (HoldDetail) -> Void) -> FocusedField {
+        switch focus {
+        case .value(let e):
+            let (r, sr) = ax.readRoleAndSubrole(e)
+            return classifyKnown(element: e, role: r, subrole: sr, frame: ax.frame, onDetail: onDetail)
+        case .absent:
+            return .none
+        case .failed(let e):
+            return e == .apiDisabled ? .noAccess : .unknown
+        }
     }
 
     /// What the web path found: an element to classify, a page that would
@@ -648,48 +988,62 @@ public final class SecureFieldMask: @unchecked Sendable {
         case element(AXRead<E>)
         case page(E)
         case emptyPage
-        case failed(AXError)
+        case failed(AXError, HoldDetail)
     }
-    struct WebReadFailed: Error { let error: AXError }
+    struct WebReadFailed: Error {
+        let error: AXError
+        let detail: HoldDetail
+    }
 
     /// A browser may report the page (AXWebArea) as the focused element. Ask
     /// the page for its focused element (a frame's page is asked in turn), then
     /// for the element at the caret. A caret element inside a password field
-    /// counts as that field. Fails closed: a page with no children (its web
-    /// content is not exposed, or not built yet), any read that fails (not
-    /// merely absent) and frames nested past four levels are `failed`.
+    /// counts as that field. When `!ax.secureInput()`, canvas/WebGL/cross-origin
+    /// iframe read degradations on `focused(area)` / `caret(area)` or deep iframe
+    /// nesting (`>= 4`) fall back to `.page(area)` so `checkPage` verifies the
+    /// whole page has no password fields before releasing frames.
     static func webFocus<E>(_ focus: AXRead<E>, _ ax: AXOps<E>) -> WebFocus<E> {
-        func get<T>(_ r: AXRead<T>) throws -> T? {
+        guard case .value(let top) = focus, case .value("AXWebArea") = ax.role(top) else { return .element(focus) }
+        return webFocus(area: top, ax)
+    }
+
+    private static func webFocus<E>(area top: E, _ ax: AXOps<E>) -> WebFocus<E> {
+        func get<T>(_ r: AXRead<T>, detail: HoldDetail) throws -> T? {
             switch r {
             case .value(let v): return v
             case .absent: return nil
-            case .failed(let e): throw WebReadFailed(error: e)
+            case .failed(let e): throw WebReadFailed(error: e, detail: detail)
             }
         }
-        func isWebArea(_ e: E) throws -> Bool { try get(ax.role(e)) == "AXWebArea" }
+        func isWebArea(_ e: E, detail: HoldDetail) throws -> Bool {
+            try get(ax.role(e), detail: detail) == "AXWebArea"
+        }
         func isSecure(_ e: E) throws -> Bool {
-            ElementContext.isSecure(role: try get(ax.role(e)) ?? "", subrole: try get(ax.subrole(e)) ?? "")
+            let (r, sr) = ax.readRoleAndSubrole(e)
+            return ElementContext.isSecure(
+                role: try get(r, detail: .webParentErr) ?? "",
+                subrole: try get(sr, detail: .webParentErr) ?? ""
+            )
         }
         // The caret may sit in a part of the field (its text): up to three parents.
         func field(_ e: E) throws -> E {
             var cur = e
             for _ in 0..<3 {
-                guard let p = try get(ax.parent(cur)) else { break }
+                guard let p = try get(ax.parent(cur), detail: .webParentErr) else { break }
                 ax.setTimeout(p)
-                if try isWebArea(p) { break }
+                if try isWebArea(p, detail: .webParentErr) { break }
                 if try isSecure(p) { return p }
                 cur = p
             }
             return e
         }
-        guard case .value(let top) = focus, case .value("AXWebArea") = ax.role(top) else { return .element(focus) }
         do {
             var area = top
             for _ in 0..<4 {  // nested frames
-                guard let n = try get(ax.childCount(area)) else { return .emptyPage }
+                guard let n = try get(ax.childCount(area), detail: .webChildCountErr) else { return .emptyPage }
                 if n == 0 {
-                    if try get(ax.loaded(area)) == true,
-                       try get(ax.editable(area)) == true,
+                    if try get(ax.loaded(area), detail: .webChildCountErr) == true,
+                       try get(ax.editable(area), detail: .webChildCountErr) == true,
                        !ax.secureInput() {
                         return .element(.absent)
                     }
@@ -697,23 +1051,43 @@ public final class SecureFieldMask: @unchecked Sendable {
                 }
                 guard n > 0 else { return .emptyPage }
                 var inner: E?
-                if let f = try get(ax.focused(area)), !ax.same(f, area) {
+                switch ax.focused(area) {
+                case .value(let f) where !ax.same(f, area):
                     ax.setTimeout(f)
-                    if try !isWebArea(f) { return .element(.value(try field(f))) }
+                    if try !isWebArea(f, detail: .webFocusErr) { return .element(.value(try field(f))) }
                     inner = f
+                case .value, .absent:
+                    break
+                case .failed(let e):
+                    if e == .apiDisabled { throw WebReadFailed(error: e, detail: .apiDisabled) }
+                    if (e == .notImplemented || e == .cannotComplete || e == .invalidUIElement), !ax.secureInput() {
+                        break  // canvas/WebGL/cross-origin iframe: try caret, else degrade to whole-page checkPage
+                    }
+                    throw WebReadFailed(error: e, detail: ax.secureInput() ? .secureInput : .webFocusErr)
                 }
-                if let c = try get(ax.caret(area)), !ax.same(c, area) {
+                switch ax.caret(area) {
+                case .value(let c) where !ax.same(c, area):
                     ax.setTimeout(c)
-                    if try !isWebArea(c) { return .element(.value(try field(c))) }
+                    if try !isWebArea(c, detail: .webCaretErr) { return .element(.value(try field(c))) }
+                case .value, .absent:
+                    break
+                case .failed(let e):
+                    if e == .apiDisabled { throw WebReadFailed(error: e, detail: .apiDisabled) }
+                    if (e == .parameterizedAttributeUnsupported || e == .attributeUnsupported
+                        || e == .notImplemented || e == .noValue || e == .illegalArgument), !ax.secureInput() {
+                        break  // canvas/WebGL/cross-origin iframe: degrade to whole-page checkPage
+                    }
+                    throw WebReadFailed(error: e, detail: ax.secureInput() ? .secureInput : .webCaretErr)
                 }
                 guard let next = inner else { return .page(area) }
                 area = next
             }
-            return .failed(.failure)
+            if !ax.secureInput() { return .page(area) }
+            return .failed(.failure, .webDepthExceeded)
         } catch let f as WebReadFailed {
-            return .failed(f.error)
+            return .failed(f.error, f.detail)
         } catch {
-            return .failed(.failure)
+            return .failed(.failure, .unknown)
         }
     }
 
@@ -837,6 +1211,40 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
+    static func activeDisplayCount() -> Int {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success else { return 2 }
+        return Int(count)
+    }
+
+    static func roleAndSubrole(_ el: AXUIElement) -> (role: AXRead<String>, subrole: AXRead<String>) {
+        var raw: CFArray?
+        let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+        let err = AXUIElementCopyMultipleAttributeValues(el, names, [], &raw)
+        guard err == .success, let arr = raw as? [CFTypeRef], arr.count == 2 else {
+            switch err {
+            case .notImplemented, .attributeUnsupported, .illegalArgument:
+                return (string(el, kAXRoleAttribute), string(el, kAXSubroleAttribute))
+            default:
+                let fail: AXRead<String> = .failed(err == .success ? .failure : err)
+                return (fail, fail)
+            }
+        }
+        func decode(_ slot: CFTypeRef) -> AXRead<String> {
+            if let s = slot as? String { return .value(s) }
+            if CFGetTypeID(slot) == AXValueGetTypeID(), AXValueGetType(slot as! AXValue) == .axError {
+                var code = AXError.failure
+                if AXValueGetValue(slot as! AXValue, .axError, &code) {
+                    return AXRead(code, nil)
+                }
+                return .failed(.failure)
+            }
+            if CFGetTypeID(slot) == CFNullGetTypeID() { return .absent }
+            return .failed(.illegalArgument)
+        }
+        return (decode(arr[0]), decode(arr[1]))
+    }
+
     static let liveAX = AXOps<AXUIElement>(
         focusedApp: { element(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) },
         frontOnTop: { front in
@@ -850,6 +1258,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         focused: { element($0, kAXFocusedUIElementAttribute) },
         role: { string($0, kAXRoleAttribute) },
         subrole: { string($0, kAXSubroleAttribute) },
+        roleAndSubrole: { roleAndSubrole($0) },
         frame: { frame($0) },
         windowFrame: { el in
             if case .value(let w) = element(el, kAXWindowAttribute) {
@@ -862,6 +1271,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             }
             return .absent
         },
+        displayCount: { activeDisplayCount() },
         appPID: { el in
             var pid: pid_t = 0
             return AXUIElementGetPid(el, &pid) == .success && pid > 0 ? pid : nil
@@ -881,7 +1291,9 @@ public final class SecureFieldMask: @unchecked Sendable {
         onPage: { rememberPage($0) },
         emptyPage: { app in
             var pid: pid_t = 0
-            if AXUIElementGetPid(app, &pid) == .success { enableManualAccessibility(pid: pid, force: true) }
+            if AXUIElementGetPid(app, &pid) == .success, pid != getpid() {
+                manualEnableQueue.async { enableManualAccessibility(pid: pid, force: true) }
+            }
         },
         children: { el in
             var v: CFTypeRef?
@@ -906,34 +1318,42 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// Text fields at most: a search that returns this many may have more.
     static let searchLimit = 1000
 
+    private enum PageNodeSecureRead { case secure, plain, invalidElement, failed }
+
     /// Password fields in one page: one AXUIElementsForSearchPredicate call
     /// for its text fields, then each one's role and subrole. When the
     /// browser does not support the search, only that page's subtree is
-    /// walked, with its own budget. A failed read or a timeout is `failed`:
-    /// it never lets frames through.
+    /// walked, with its own budget. Single destroyed transient DOM child nodes
+    /// (`kAXErrorInvalidUIElement`) are skipped without failing the whole page;
+    /// root invalidation, timeouts (`cannotComplete`), and `apiDisabled` remain `.failed`.
     static func checkPage<E>(_ page: E, _ ax: AXOps<E>, maxNodes: Int = 3000, deadline: Double = 0.3) -> PageCheck {
         ax.setTimeout(page)
-        // nil: a read failed.
-        func secure(_ e: E) -> Bool? {
+        func secure(_ e: E) -> PageNodeSecureRead {
             ax.setTimeout(e)
+            let (roleRead, subroleRead) = ax.readRoleAndSubrole(e)
             let r: String
-            switch ax.role(e) {
+            switch roleRead {
             case .value(let v): r = v
-            case .absent: return false
-            case .failed: return nil
+            case .absent: return .plain
+            case .failed(.invalidUIElement): return .invalidElement
+            case .failed: return .failed
             }
-            switch ax.subrole(e) {
-            case .value(let sr): return ElementContext.isSecure(role: r, subrole: sr)
-            case .absent: return ElementContext.isSecure(role: r, subrole: "")
-            case .failed: return nil
+            switch subroleRead {
+            case .value(let sr): return ElementContext.isSecure(role: r, subrole: sr) ? .secure : .plain
+            case .absent: return ElementContext.isSecure(role: r, subrole: "") ? .secure : .plain
+            case .failed(.invalidUIElement): return .invalidElement
+            case .failed: return .failed
             }
         }
         switch ax.search(page) {
         case .value(let fields):
             if fields.count >= searchLimit { return .capped }
             for f in fields {
-                guard let s = secure(f) else { return .failed }
-                if s { return .found }
+                switch secure(f) {
+                case .secure: return .found
+                case .plain, .invalidElement: continue
+                case .failed: return .failed
+                }
             }
             return .clean
         case .failed:
@@ -942,17 +1362,29 @@ public final class SecureFieldMask: @unchecked Sendable {
             break  // not supported: walk the page
         }
         let end = ax.now() + deadline
-        var stack = [page]
+        var stack: [(el: E, isRoot: Bool)] = [(page, true)]
         var seen = 0
-        while let el = stack.popLast() {
+        while let item = stack.popLast() {
             guard seen < maxNodes, ax.now() < end else { return .capped }
             seen += 1
-            guard let s = secure(el) else { return .failed }
-            if s { return .found }  // nothing under a password field is read
-            switch ax.children(el) {
-            case .value(let kids): stack += kids
-            case .absent: break
-            case .failed: return .failed
+            switch secure(item.el) {
+            case .secure: return .found  // nothing under a password field is read
+            case .plain: break
+            case .invalidElement:
+                if item.isRoot { return .failed }
+                continue
+            case .failed:
+                return .failed
+            }
+            switch ax.children(item.el) {
+            case .value(let kids):
+                for kid in kids { stack.append((kid, false)) }
+            case .absent:
+                break
+            case .failed(.invalidUIElement) where !item.isRoot:
+                continue
+            case .failed:
+                return .failed
             }
         }
         return .clean
@@ -1043,6 +1475,7 @@ public final class SecureFieldMask: @unchecked Sendable {
 
     private static let lastFocusedPIDLock = NSLock()
     nonisolated(unsafe) private static var _lastProbedFocusedPID: (pid: pid_t?, generation: UInt64) = (nil, 0)
+    nonisolated(unsafe) private static var _lastProbedHoldDetail: (detail: HoldDetail, generation: UInt64) = (.none, 0)
 
     /// Latest system-focused PID observed off-main by `probeFocused`, paired with
     /// a monotonic generation so capture can tell whether a fresh probe ran.
@@ -1050,17 +1483,43 @@ public final class SecureFieldMask: @unchecked Sendable {
         lastFocusedPIDLock.withLock { _lastProbedFocusedPID }
     }
 
+    static var lastProbedHoldDetail: (detail: HoldDetail, generation: UInt64) {
+        lastFocusedPIDLock.withLock { _lastProbedHoldDetail }
+    }
+
+    static func recordProbedHoldDetail(_ detail: HoldDetail) {
+        lastFocusedPIDLock.withLock {
+            _lastProbedHoldDetail = (detail, _lastProbedHoldDetail.generation &+ 1)
+        }
+    }
+
+    /// Background queue for non-blocking `AXManualAccessibility` probing so it never
+    /// competes with the 100 ms synchronous `Prober.run` hot path.
+    private static let manualEnableQueue = DispatchQueue(label: "com.starixs.StarDive.manual-accessibility-enable", qos: .utility)
+
     /// The live probe: the focused application's focus scoped to the shared display,
     /// at most `focusWait` seconds.
     static func probeFocused(_ scope: Scope) -> FocusedField {
-        prober.run(limit: focusWait, scope: scope) {
-            switch scope {
-            case .screen(let front, let display):
-                if let front, display == nil || pidHasWindowOnDisplay(front, display!) {
-                    enableManualAccessibility(pid: front)
+        switch scope {
+        case .screen(let front, let display):
+            if let front, front != getpid() {
+                manualEnableQueue.async {
+                    if display == nil || pidHasWindowOnDisplay(front, display!) {
+                        enableManualAccessibility(pid: front)
+                    }
                 }
             }
+        }
+        final class ProbeOutcomeBox: @unchecked Sendable {
+            let lock = NSLock()
             var observedPID: pid_t?
+            var detail: HoldDetail = .none
+        }
+        let outcomeBox = ProbeOutcomeBox()
+        var proberDetail: HoldDetail?
+        let result = prober.run(limit: focusWait, scope: scope, onHoldDetail: { proberDetail = $0 }) {
+            var observedPID: pid_t?
+            var detail: HoldDetail = .none
             var ops = liveAX
             let baseFocusedApp = ops.focusedApp
             ops.focusedApp = {
@@ -1068,13 +1527,25 @@ public final class SecureFieldMask: @unchecked Sendable {
                 if case .value(let el) = r { observedPID = liveAX.appPID(el) }
                 return r
             }
-            let result = focusedField(scope, ops)
+            ops.onHoldDetail = { detail = $0 }
+            let field = focusedField(scope, ops)
             if observedPID == nil, case .screen(let front, _) = scope { observedPID = front }
+            outcomeBox.lock.withLock {
+                outcomeBox.observedPID = observedPID
+                outcomeBox.detail = detail
+            }
+            return field
+        }
+        if let proberDetail {
+            recordProbedHoldDetail(proberDetail)
+        } else {
+            let (observedPID, detail) = outcomeBox.lock.withLock { (outcomeBox.observedPID, outcomeBox.detail) }
             lastFocusedPIDLock.withLock {
                 _lastProbedFocusedPID = (observedPID, _lastProbedFocusedPID.generation &+ 1)
+                _lastProbedHoldDetail = (detail, _lastProbedHoldDetail.generation &+ 1)
             }
-            return result
         }
+        return result
     }
 
     static func caretRead<T>(_ err: AXError, _ value: T?) -> AXRead<T> {
@@ -1391,6 +1862,7 @@ final class Prober: @unchecked Sendable {
     final class Box: @unchecked Sendable { var value = SecureFieldMask.FocusedField.unknown }
 
     func run(limit: Double, scope: SecureFieldMask.Scope? = nil,
+             onHoldDetail: ((SecureFieldMask.HoldDetail) -> Void)? = nil,
              _ work: @escaping () -> SecureFieldMask.FocusedField) -> SecureFieldMask.FocusedField {
         // Display streams can sample on the same refresh. Give each caller
         // its own probe within one budget, including time in the queue.
@@ -1398,16 +1870,24 @@ final class Prober: @unchecked Sendable {
         // rejecting new work immediately. Never reuse a pass verdict: only a
         // same-scope hold after exceeding `limit` is kept for one `limit`.
         let deadline = now() + limit
-        guard admission.wait(timeout: deadline) == .success else { return .unknown }
+        guard admission.wait(timeout: deadline) == .success else {
+            onHoldDetail?(.proberAdmissionTimeout)
+            return .unknown
+        }
         defer { admission.signal() }
         let admitted = now()
-        guard admitted < deadline else { return .unknown }
+        guard admitted < deadline else {
+            onHoldDetail?(.proberAdmissionTimeout)
+            return .unknown
+        }
         if let scope, let prev = timedOut, prev.scope == scope, admitted < prev.until {
+            onHoldDetail?(.proberCooldown)
             return .unknown
         }
         lock.lock()
         if busy {
             lock.unlock()
+            onHoldDetail?(.proberBusy)
             return .unknown
         }
         busy = true
@@ -1426,6 +1906,7 @@ final class Prober: @unchecked Sendable {
         let finished = now()
         guard waited == .success, finished < deadline else {
             if let scope { timedOut = (scope, finished + limit) }
+            onHoldDetail?(.proberTimeout)
             return .unknown
         }
         if let scope, timedOut?.scope == scope { timedOut = nil }
