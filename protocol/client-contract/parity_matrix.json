@@ -551,20 +551,20 @@
       "id": "CAP-PROTO-04",
       "area": "protocol",
       "rule": "R-TAKE-24",
-      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with fail-closed missing-reason semantics so explicit stops never auto-resume after a 2s idle window.",
+      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with explicit stop precedence, fresh read-only scene checks after 2s idle, and run-bound clarification via say or live.transcript without approval. A running read-only job owns its errors and cancellation. Typed and final spoken replies require a fresh target, even after an affirmative.",
       "brain": {
-        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py"],
-        "tests": ["tests/test_agent_os_v2.py"]
+        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py", "src/freefall/stardive/intent.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
+        "tests": ["tests/test_agent_os_v2.py", "tests/test_takeover_resume.py", "tests/test_takeover_handoff.py"]
       },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/core/src/session.rs", "clients/core/src/cursor_aura.rs"],
-        "tests": ["clients/core/tests/spec.rs", "clients/core/src/cursor_aura.rs"]
+        "tests": ["clients/core/tests/spec.rs", "clients/core/tests/client_contract.rs", "clients/core/src/cursor_aura.rs"]
       }
     },
     {

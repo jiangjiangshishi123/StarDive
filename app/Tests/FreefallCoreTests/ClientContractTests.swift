@@ -936,4 +936,26 @@ struct ClientContractTests {
         #expect(CommandParser.parse("timed_keys w:9223372036854775807:20")?.command == nil)
         #expect(CommandParser.parse("timed_keys right:0:400,d:0:400")?.command == nil)
     }
+
+    @Test("R-TAKE-24: takeover questions and follow-ups decode without approval or options")
+    func takeoverQuestions() throws {
+        struct Cases: Decodable {
+            let questions: [Envelope]
+            let followups: [Envelope]
+        }
+        let cases: Cases = try Self.load("takeover_resume_cases.json")
+        for pair in [cases.questions, cases.followups] {
+            #expect(pair.map(\.type) == [EventType.say, EventType.liveTranscript])
+            for event in pair {
+                if event.type == EventType.say {
+                    let say = try event.payload(SayEvent.self)
+                    #expect(say.kind == "question" && !say.text.isEmpty && say.options == nil)
+                } else {
+                    let reply = try event.payload(LiveTranscript.self)
+                    #expect(reply.kind == "question" && reply.role == "agent" && reply.final == true)
+                    #expect(!reply.text.isEmpty && reply.confirm_id == nil && reply.audio_seq == nil && reply.options == nil)
+                }
+            }
+        }
+    }
 }

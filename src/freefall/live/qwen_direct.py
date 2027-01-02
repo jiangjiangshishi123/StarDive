@@ -2286,6 +2286,7 @@ class QwenDirectLiveAgent:
         self._interrupt_seq: int = max(0, int(initial_epoch))
         self._interrupt_reason: str = "nack"
         self._speech_authority: _TurnAuthority | None = None
+        self._speech_started_at: float | None = None
         self._latest_frame: Frame | None = None
         self._frame_arrived = asyncio.Event()
         self._closed = False
@@ -4581,6 +4582,7 @@ class QwenDirectLiveAgent:
             if not was_speaking and self.vad.is_speaking:
                 self._cancel_idle_timer()
                 self._speech_authority = self._capture_authority()
+                self._speech_started_at = now
             if onset and protected and not self._barge_recording:
                 if queued or self._speech_checks or not self._cancel_event.is_set():
                     self._begin_interruption()
@@ -4606,7 +4608,16 @@ class QwenDirectLiveAgent:
         if self.replay is not None and type(speech) is int and speech > 0 and reason in _SPEECH_SKIP_REASONS:
             self.replay.detail("speech_skip", speech=speech, reason=reason)
 
+    def _stop_pending_resume(self) -> None:
+        # Local stop decisions can finish before any transcript reaches the turn.
+        if self.s.live is self and getattr(self.s, "awaiting_resume_reply", False):
+            from freefall.stardive.agent_os.takeover_resume import NackReason
+
+            self.s.cancel_yield_resume(reason=NackReason.EXPLICIT_STOP)
+
     def _interrupt_for_voice(self, stop: bool = False) -> None:
+        if stop:
+            self._stop_pending_resume()
         self.stats["barge_ins"] += 1
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
@@ -4661,7 +4672,7 @@ class QwenDirectLiveAgent:
         if self.flywheel is not None:
             self.flywheel.record_event("barge_in", {"reason": "voice_barge_in"}, ts=self._last_interrupt_ts)
 
-    async def _check_interruption(self, payload: tuple[Any, ...]) -> None:
+    async def _check_interruption(self, payload: tuple[Any, ...], *, started_at: float | None = None) -> None:
         authority = payload[5] if len(payload) > 5 else None
         task = asyncio.current_task()
         blocked = self._authority_block_reason(authority) if authority is not None else None
@@ -4690,7 +4701,7 @@ class QwenDirectLiveAgent:
                 self._skip_speech(self._speech_check_ids.pop(old, None), "superseded")
                 old.cancel()
             self._interrupt_for_voice(stop=text is not None and is_stop(text))
-            self._queue.put_nowait(("utterance", (*payload, text or "")))
+            self._queue.put_nowait(("utterance", (*payload, text or "", started_at)))
         else:
             reason = "filler" if is_filler else blocked
             if reason is not None:
@@ -4733,7 +4744,7 @@ class QwenDirectLiveAgent:
         payload = (utt.pcm, False, seq, cursor, speech, authority)
         if self._barge_recording:
             self._barge_recording = False
-            task = asyncio.create_task(self._check_interruption(payload))
+            task = asyncio.create_task(self._check_interruption(payload, started_at=self._speech_started_at))
             self._speech_checks.append(task)
             if speech is not None:
                 self._speech_check_ids[task] = speech
@@ -5919,6 +5930,7 @@ class QwenDirectLiveAgent:
                         speech=speech,
                         authority=extras[3] if len(extras) > 3 else None,
                         local_transcript=extras[4] if len(extras) > 4 else "",
+                        utterance_started_at=extras[5] if len(extras) > 5 else None,
                     )
                 )
                 self.turn = self._active_turn
@@ -6241,6 +6253,39 @@ class QwenDirectLiveAgent:
     def _reset_replay_state(self) -> None:
         self._replay_lock.reset()
 
+    async def _intercept_takeover_reply(
+        self,
+        text: str,
+        *,
+        started_at: float | None,
+        native: NativeVoiceTurn | None,
+        prestreamed: bool,
+    ) -> bool:
+        """Decide before consuming a prediction, touching a separate confirmation or recording a goal."""
+        if not getattr(self.s, "awaiting_resume_reply", False):
+            return False
+        if self.s.live is not self or self._closed or self._cancel_event.is_set():
+            return True
+        if not await self.s._handle_resume_reply(text, started_at=started_at):
+            await self.s._supersede_yield()
+            return False
+        try:
+            if native is not None and self.native_vad is not None:
+                if not native.cancel_event.is_set():
+                    await self.native_vad.abort_turn(native, "cancelled", preserve_goal=False)
+            elif prestreamed:
+                await self._retire_prestreamed_audio("cancelled")
+            if (
+                not self._closed
+                and not self.s.stopping
+                and not self._cancel_event.is_set()
+                and not self._has_queued_task()
+            ):
+                await self.s.label("Listening")
+            return True
+        finally:
+            self._busy = False
+
     async def _run_utterance(
         self,
         audio_pcm: bytes | None,
@@ -6272,6 +6317,15 @@ class QwenDirectLiveAgent:
                 "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
                 "Never repeat a previous action with an unknown result.]"
             )
+        if audio_pcm or text_input or native_vad_turn is not None:
+            transcript = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
+            if await self._intercept_takeover_reply(
+                user_note if text_input else transcript,
+                started_at=utterance_started_at,
+                native=native_vad_turn,
+                prestreamed=prestreamed_audio,
+            ):
+                return
         self._busy = True
         self._roi_reobserved_target = None
         self._invalid_open_retries = 0

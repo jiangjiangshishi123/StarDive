@@ -1327,7 +1327,9 @@ class QwenDuplex:
                 a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
             )
             duration_s = c.eou.voiced_ms / 1000
-            arbitrate = not self.speaker.too_short(*c.key) and (c.busy or self.rebind or paused_resume_eligible)
+            arbitrate = not self.speaker.too_short(*c.key) and (
+                c.busy or self.rebind or paused_resume_eligible or getattr(a.s, "awaiting_resume_reply", False)
+            )
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
             paused_flush = c.close_reason == "flush" and a._audio_paused
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
@@ -1375,6 +1377,13 @@ class QwenDuplex:
                     return
             self._evaluate(c, "finished", c.close_reason)
             decision = self._decide(c, text)
+            if getattr(a.s, "awaiting_resume_reply", False) and not (fast or decision.clear_mailbox):
+                # A takeover question needs new instructions. Never rebind old
+                # queued speech or register an answer as steering before review.
+                self.rebind = False
+                self.mailbox.clear_stale(self.epoch)
+                a._queue.put_nowait(("duplex", c))
+                return
             if fast or decision.clear_mailbox:
                 had_pending_confirm = a._pending_confirm is not None
                 a._skip_speech(c.replay_id, "cancelled")

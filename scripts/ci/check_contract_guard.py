@@ -70,6 +70,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
+        "src/freefall/stardive/intent.py",  # Shared read-only intent
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",

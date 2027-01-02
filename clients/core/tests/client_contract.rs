@@ -1332,6 +1332,32 @@ fn pending_tracker_enforces_bidirectional_discipline() {
 }
 
 #[test]
+fn takeover_questions_decode_without_approval_or_options() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("takeover_resume_cases.json");
+    for group in ["questions", "followups"] {
+        let questions = fixture[group].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        for (i, event) in questions.iter().enumerate() {
+            match BrainEvent::parse(&event.to_string()).unwrap() {
+                BrainEvent::Say(s) if i == 0 => {
+                    assert_eq!(s.kind.as_deref(), Some("question"));
+                    assert!(!s.text.is_empty() && s.options.is_none());
+                }
+                BrainEvent::LiveTranscript(t) if i == 1 => {
+                    assert_eq!(t.kind.as_deref(), Some("question"));
+                    assert_eq!(t.role, brain::Speaker::Agent);
+                    assert_eq!(t.is_final, Some(true));
+                    assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
+                }
+                _ => panic!("unexpected R-TAKE-24 question"),
+            }
+        }
+    }
+}
+
+#[test]
 fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
     let (client_end, mut peer) = mem_pair();
     let (backends, _handles) = fakes::backends();
