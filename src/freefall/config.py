@@ -322,7 +322,7 @@ class Config:
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
-    safety_profile: str = "strict"  # "strict" | "payment_only"
+    safety_profile: str = "payment_only"  # "payment_only" | "strict"
     # First tier of the risk check: `press #N` on, or `type #N` of one plain
     # line into, an ordinary named text field of the accessibility table
     # skips the decider call; pixel lines never do (docs/safety.md layer 4).
@@ -829,7 +829,7 @@ def load_config(
     if os.environ.get("STARDIVE_SAFETY_PROFILE") and "safety_profile" not in named:
         cfg.safety_profile = os.environ["STARDIVE_SAFETY_PROFILE"].strip().lower()
         named.add("safety_profile")
-    profile = str(cfg.safety_profile or "strict").strip().lower()
+    profile = str(cfg.safety_profile or "payment_only").strip().lower()
     if profile not in ("strict", "payment_only"):
         raise ConfigError(
             f"safety_profile must be strict or payment_only, not {cfg.safety_profile!r} "

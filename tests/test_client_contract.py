@@ -2244,9 +2244,9 @@ def test_python_gate4_matches_shared_ax_guard_cases_and_live_tipping_policy():
     from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
 
     ax_cases = _load_json("ax_guard_cases.json")["cases"]
-    assert len(ax_cases) >= 35, f"expected AXG-01..35 in ax_guard_cases.json, got {len(ax_cases)}"
+    assert len(ax_cases) >= 40, f"expected AXG-01..40 in ax_guard_cases.json, got {len(ax_cases)}"
     target_cases = [c for c in ax_cases if c["kind"] == "target"]
-    assert len(target_cases) >= 29, "expected base + live-tipping + card_context target cases in ax_guard_cases.json"
+    assert len(target_cases) >= 34, "expected base + live-tipping + card_context + payment_only target cases"
 
     seen_card_ids: set[str] = set()
     for case in target_cases:
@@ -2599,4 +2599,45 @@ def test_cap_agentos_03_native_slow_brain_contract_and_config_guards():
     assert "src/freefall/providers/tool_stream.py" in guard.CONTRACTED_EXACT
     assert "src/freefall/stardive/engines/host.py" in guard.CONTRACTED_EXACT
     assert "src/freefall/stardive/engines/native/" in guard.CONTRACTED_PREFIXES
+
+
+def test_cap_agentos_04_streamlined_payment_only_and_dual_platform_gates():
+    """CAP-AGENTOS-04 / R-AGENTOS-04: Default payment_only profile + zero-latency local decider,
+    narrowed dual-platform Gate 4 (AXG-01..40), scoped Gate 3 ROI, and non-freezing SecureFieldMask."""
+    from freefall.config import Config
+    from freefall.safety.gate import resolve_risk_profile
+    from freefall.server.action_approval import sensitive_control
+
+    assert Config().safety_profile == "payment_only"
+    assert resolve_risk_profile(Config()) == "payment_only"
+    assert resolve_risk_profile(Config(safety_profile="strict")) == "strict"
+
+    # Ordinary send & soft delete are released; payment & catastrophic destruction stay blocked.
+    assert sensitive_control({"role": "AXButton", "title": "发送"}) is False
+    assert sensitive_control({"role": "AXButton", "title": "删除"}) is False
+    assert sensitive_control({"role": "AXButton", "title": "永久删除"}) is True
+    assert sensitive_control({"role": "AXButton", "title": "注销账号"}) is True
+    assert sensitive_control({"role": "AXButton", "title": "立即支付"}) is True
+
+    # Dual-platform Gate 3 ROI scoping & non-freezing SecureFieldMask symmetry.
+    swift_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
+    rust_session = (ROOT / "clients/core/src/session.rs").read_text(encoding="utf-8")
+    swift_mask = (ROOT / "app/Sources/FreefallClient/SecureFieldMask.swift").read_text(encoding="utf-8")
+    assert "let validatePatch = strictHover && (checkPatch || (requireSharedSurfaceGuard && directPixels))" in swift_session
+    assert "let enforce_gate3_roi =" in rust_session
+    assert "setHoldDetail(.secureInput)" in swift_mask
+    assert "return .hold(.noBounds)" in swift_mask
+    assert "setHoldDetail(.webPageFound)" in swift_mask
+
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AGENTOS-04" in caps_by_id, "parity_matrix.json missing CAP-AGENTOS-04"
+    cap = caps_by_id["CAP-AGENTOS-04"]
+    assert cap["rule"] == "R-AGENTOS-04"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in ("CAP-AGENTOS-04", "R-AGENTOS-04", "payment_only", "AXG-01..40", "enforce_gate3_roi", "SecureFieldMask"):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
 

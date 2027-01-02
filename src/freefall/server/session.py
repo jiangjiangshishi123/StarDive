@@ -2878,11 +2878,18 @@ class Session:
         gate_direct = self.direct_live_client and (
             live_step is not None or (current_action.get() is not None and not uses_step_confirm_handoff)
         )
+        from freefall.safety.gate import resolve_risk_profile
+
+        risk_profile = resolve_risk_profile(cfg)
         if direct and live_step is not None and not planning and gate_direct:
             # The authorized live gate runs local rules only. Each step still
             # owns its own mutable gate, sink and command bookkeeping.
             decision = None
             model = NoModel()
+        elif risk_profile == "payment_only" and not decider:
+            # Under default payment_only, SafetyGate enforces local payment + catastrophic deny rules
+            # with zero remote Decider round-trips.
+            decision = get_decider("local", cfg)
         elif model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:

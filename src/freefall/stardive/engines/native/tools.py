@@ -32,7 +32,6 @@ from freefall.stardive.engines.base import EngineApprovalRequest, sha256_file
 from freefall.stardive.engines.desktop_mcp import translate_desktop_dsl_to_wire
 from freefall.stardive.engines.native.context_budget import SCRATCH_DIR_NAME
 from freefall.stardive.engines.native.protocol import ToolContext, ToolDefinition, ToolOutcome
-from freefall.stardive.web_search import format_web_search_context, run_raixis_web_search
 
 _log = logging.getLogger(__name__)
 
@@ -570,6 +569,8 @@ async def _tool_web_search(
     *,
     search_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> ToolOutcome:
+    from freefall.stardive.web_search import format_web_search_context, run_raixis_web_search
+
     query = str(args.get("query") or "").strip()
     freshness = str(args.get("freshness") or "oneDay").strip()
     count = max(1, min(10, int(args.get("count", 5) or 5)))
