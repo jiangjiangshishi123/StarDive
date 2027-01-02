@@ -52,6 +52,7 @@ from freefall.stardive.audio import CHUNK_BYTES, SAMPLE_RATE, is_filler_transcri
 from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.stardive.context import contains_sensitive_secret
 from freefall.stardive.intent import is_readonly_intent
+from freefall.stardive.native_transcript import NativeInputTranscript
 from freefall.stardive.progress import _screen_changed
 from freefall.stardive.vision import (
     REALTIME_MAX_IMAGE_BYTES,
@@ -311,6 +312,7 @@ class NativeVoiceTurn:
     sent_cursor: tuple[Any, Any, tuple[int, int]] | None = None
     transcript: str = ""
     transcript_partial: str = ""
+    input_transcript: NativeInputTranscript | None = None
     output_ids: set[str] = field(default_factory=set)
     response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
@@ -3013,6 +3015,10 @@ class QwenNativeVadDuplex:
             prep_ws = prep.get("ws") if isinstance(prep, dict) else getattr(prep, "ws", None)
             if prep_ws is not None:
                 c.session_ws = prep_ws
+            if isinstance(prep, dict):
+                input_transcript = prep.get("input_transcript")
+                if isinstance(input_transcript, NativeInputTranscript):
+                    c.input_transcript = input_transcript
 
             async def _arm_eof_watchdog() -> None:
                 nonlocal eof_watchdog

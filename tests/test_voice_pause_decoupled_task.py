@@ -1319,7 +1319,9 @@ def test_native_vad_idle_manual_keep_task_pause_waits_for_inflight_speaker_verif
             return OWNER
 
         peer = _NativeVadPeer(
-            vad_replies=[{"reply": "click 500 500\n", "trigger_on_silence_bytes": 6400}],
+            vad_replies=[
+                {"reply": "click 500 500\n", "transcript": "请点击中间的按钮", "trigger_on_silence_bytes": 6400}
+            ],
             manual_replies=["done 声纹在途验证后已执行\n"],
             vad_trigger_audio_bytes=3200,
         )

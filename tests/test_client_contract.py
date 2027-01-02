@@ -291,6 +291,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "native_voice_input_cases.json",
         "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",

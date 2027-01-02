@@ -878,6 +878,18 @@ struct ClientContractTests {
         }
     }
 
+    @Test("R-AUDIO-02 asks for a new utterance without a confirmation")
+    func voiceInputNeedsRepetition() throws {
+        struct Fixture: Decodable {
+            let question: Envelope
+        }
+        let fixture: Fixture = try Self.load("native_voice_input_cases.json")
+        #expect(fixture.question.type == EventType.liveTranscript)
+        let reply = try fixture.question.payload(LiveTranscript.self)
+        #expect(reply.role == "agent" && reply.kind == "question" && reply.final == true)
+        #expect(!reply.text.isEmpty && reply.confirm_id == nil && reply.audio_seq == nil && reply.options == nil)
+    }
+
     @Test("Unverified files end a standalone task or display a non-final Live notice")
     func unverifiedFileReply() throws {
         struct Fixture: Decodable {

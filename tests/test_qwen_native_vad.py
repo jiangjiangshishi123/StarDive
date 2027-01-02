@@ -516,7 +516,10 @@ def test_speaker_lock_blocks_non_owner_zero_upload_and_accepts_owner(monkeypatch
     async def run():
         current_vec = [OTHER]
         lock = make_lock(lambda _: current_vec[0], upload_policy="strict_zero_upload")
-        peer = _NativeVadPeer(vad_replies=[{"reply": "click 500 500\ndone 机主指令\n"}], vad_trigger_audio_bytes=3200)
+        peer = _NativeVadPeer(
+            vad_replies=[{"reply": "click 500 500\ndone 机主指令\n", "transcript": "请点击中间的按钮"}],
+            vad_trigger_audio_bytes=3200,
+        )
         async with _native_live(monkeypatch, [peer], lock=lock) as (agent, client, mic, dial):
             # Non-owner speaks 1.2s -> rejected locally with ZERO WS dial and ZERO upload.
             await mic.feed(60, VOICE)
@@ -539,7 +542,7 @@ def test_barge_in_while_busy_interrupts_in_flight_step_and_steers(monkeypatch):
     async def run():
         hold_step1 = asyncio.Event()
         peer1 = _NativeVadPeer(
-            vad_replies=[{"reply": "click 500 500\n"}],
+            vad_replies=[{"reply": "click 500 500\n", "transcript": "请点击中间的按钮"}],
             manual_replies=["click 900 900\n"],
             hold_manual_event=hold_step1,
             vad_trigger_audio_bytes=3200,
@@ -713,12 +716,16 @@ def test_late_readonly_transcript_blocks_click_before_dispatch(monkeypatch):
     asyncio.run(run())
 
 
-def test_no_uploaded_frame_blocks_blind_click_and_triggers_observe(monkeypatch):
+@pytest.mark.parametrize("reject_transcription", [False, True])
+def test_no_uploaded_frame_blocks_blind_click_and_triggers_observe(monkeypatch, reject_transcription):
     """S4: If no frame was actually uploaded to the model, blind coordinates must not execute."""
 
     async def run():
         peer = _NativeVadPeer(
-            vad_replies=[{"reply": "click 500 500\n"}],
+            vad_replies=[
+                {"reply": "click 500 500\n", "transcript": "" if reject_transcription else "请点击中间的按钮"}
+            ],
+            reject_transcription=reject_transcription,
             manual_replies=["done 看到新画面再执行\n"],
             vad_trigger_audio_bytes=3200,
         )
@@ -766,7 +773,7 @@ def test_slow_handshake_does_not_misclassify_short_speech_as_noise(monkeypatch):
 
     async def run():
         peer = _NativeVadPeer(
-            vad_replies=[{"reply": "click 500 500\ndone 慢握手成功\n"}],
+            vad_replies=[{"reply": "click 500 500\ndone 慢握手成功\n", "transcript": "请点击中间的按钮"}],
             vad_trigger_audio_bytes=3200,
         )
         created = peer.inbox.get_nowait()
@@ -1011,7 +1018,10 @@ def test_superseded_begin_drains_old_session_without_killing_new_socket(monkeypa
 
     async def run():
         peer1 = _NativeVadPeer(ignore_vad_audio=True)
-        peer2 = _NativeVadPeer(vad_replies=[{"reply": "click 500 500\ndone 新轮成功\n"}], vad_trigger_audio_bytes=3200)
+        peer2 = _NativeVadPeer(
+            vad_replies=[{"reply": "click 500 500\ndone 新轮成功\n", "transcript": "请点击中间的按钮"}],
+            vad_trigger_audio_bytes=3200,
+        )
         async with _native_live(monkeypatch, [peer1, peer2], unstarted_silence_ms=600) as (agent, client, mic, _dial):
             await mic.feed(8, VOICE)
             await _until(lambda: any(e["type"] == "input_audio_buffer.append" for e in peer1.sent))
@@ -1101,7 +1111,10 @@ def test_open_native_vad_detects_idle_closed_4503_socket_and_redials_fresh(monke
 
     async def run():
         # Part 1: End-to-end idle close (close_code=4503) detected in open_native_vad -> redials cleanly.
-        peer1 = _NativeVadPeer(vad_replies=[{"reply": "click 500 500\ndone 第一轮\n"}], vad_trigger_audio_bytes=3200)
+        peer1 = _NativeVadPeer(
+            vad_replies=[{"reply": "click 500 500\ndone 第一轮\n", "transcript": "请点击中间的按钮"}],
+            vad_trigger_audio_bytes=3200,
+        )
         peer2 = _NativeVadPeer(vad_replies=[{"reply": "done 第二轮成功\n"}], vad_trigger_audio_bytes=3200)
         async with _native_live(monkeypatch, [peer1, peer2]) as (agent, client, mic, dial):
             await mic.feed(12, VOICE)
@@ -1109,6 +1122,7 @@ def test_open_native_vad_detects_idle_closed_4503_socket_and_redials_fresh(monke
             assert dial.call_count == 1
             assert agent.adapter._ws is peer1
 
+            assert client.commands == ["click 320 200"]
             # Upstream closes the idle warm socket with 4503 while quiet.
             peer1.close_code = 4503
             peer1.state = State.CLOSED
@@ -1178,7 +1192,7 @@ def test_mid_prepare_4503_on_warm_socket_self_heals_via_single_retry(monkeypatch
     async def run():
         peer1 = _NativeVadPeer(vad_replies=[{"reply": "done 第一轮\n"}], vad_trigger_audio_bytes=3200)
         peer2 = _NativeVadPeer(
-            vad_replies=[{"reply": "click 500 500\n"}],
+            vad_replies=[{"reply": "click 500 500\n", "transcript": "请点击中间的按钮"}],
             manual_replies=["done 暖连接自愈\n"],
             vad_trigger_audio_bytes=3200,
         )

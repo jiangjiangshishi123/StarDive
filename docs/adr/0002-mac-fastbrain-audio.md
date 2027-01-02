@@ -13,6 +13,12 @@
 
 **巡航尺寸是端侧与网关分工的例外。** macOS StarDive 巡航时，客户端用 `Mapping.alignedFrameSize` 直接采集按 32×32 像素分块对齐的画面，网关可复用尺寸和字节数均合规的 JPEG，避免整帧重编码。显式指定长边上限的高清请求仍按 `Mapping.frameSize` 采集。[Swift 测试](../../app/Tests/FreefallCoreTests/MappingAndPlanTests.swift)和 [Python 测试](../../tests/test_fastbrain_codec_ipc_fastpath.py)用[同一组尺寸样例](../../tests/fixtures/tile_grid_parity.json)逐项核对输出宽高。
 
+## 已启用转写时核对普通语音输入
+
+原生实时语音以当前连接最终接受的转写配置为准。服务端拒绝转写后回退或明确停用时，保留原有纯音频处理。启用时，[共享脑](../design/client-contract.md#37-current-voice-input-before-clicking-or-typing-cap-audio-02-r-audio-02)在普通单击、文字输入或含此类命令的组合开始前，核对当前语音项与完整转写的编号、回答归属和任务权限。沿用原读取协程的 300、350、450 毫秒上限。仅有预览、未收到完整文字、编号缺失或归属冲突时，先请用户重述，整组暂缓，后续取景步骤也沿用本轮判断。不得为此补发请求、画面或记录成功。未改变只答、临时标注、停止、接管和人工确认规则。
+
+[离线合成回归](../../tests/test_native_voice_input.py)覆盖同一连接内的先后顺序、转写降级和跨轮隔离。真实网关的转写延迟与缺失率仍需另行验证。即使用户确实希望操作，转写过慢或编号缺失也可能需要重述。
+
 ## 本机个人声纹
 
 开源版和官方版均在「设置 → 语音」提供可选声纹，不进入首次引导。仅用户点击准备时下载模型并逐文件校验 SHA-256。录入使用 ERes2NetV2 和 Silero v5，流式检测优先使用 FireRedVAD 与配套 CMVN。10 秒录音经内存管道送到本机服务，模板按当前麦克风 UID 的 SHA-256 摘要独立存放在本机专用钥匙串项（`owner-v1-<sha256[:24]>`；未指定或 `default` 时兼容旧槽位 `owner-cam-v1`），避免切换不同麦克风（如领夹麦与 MacBook 内置麦）因信道失配误拒本人声音。单独录入和重录后均关闭，用户须单独开启。Mac 所有者的快脑会话启动时按当前解析出的活跃麦克风 UID 读取对应开关与模板；当前麦克风未录入或关闭时 Session 传入 `None`，快脑内部沿用停用态，不做声纹推理。开启后若组件、权重或模板不可用，停止启动并提示修复或关闭。

@@ -794,6 +794,26 @@
       }
     },
     {
+      "id": "CAP-AUDIO-02",
+      "area": "audio",
+      "rule": "R-AUDIO-02",
+      "summary": "With negotiated native transcription, click and type require a matching final for the current voice item across the whole turn. Otherwise ask for repetition before any batch prefix, frame recovery or retry.",
+      "brain": {
+        "code": ["src/freefall/stardive/native_transcript.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_native_voice_input.py", "tests/test_qwen_native_vad.py", "tests/test_voice_pause_decoupled_task.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["tests/test_native_voice_input.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["src/freefall/live/qwen_direct.py", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["tests/test_native_voice_input.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-AX-INSPECT-01",
       "area": "protocol",
       "rule": "R-AX-INSPECT-01",

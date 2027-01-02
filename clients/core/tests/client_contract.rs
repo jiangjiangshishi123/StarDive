@@ -1334,6 +1334,20 @@ fn pending_tracker_enforces_bidirectional_discipline() {
 }
 
 #[test]
+fn native_voice_input_asks_for_repetition_without_approval() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("native_voice_input_cases.json");
+    let BrainEvent::LiveTranscript(t) = BrainEvent::parse(&fixture["question"].to_string()).unwrap() else {
+        panic!("expected a Live question for R-AUDIO-02");
+    };
+    assert_eq!(t.role, brain::Speaker::Agent);
+    assert_eq!(t.kind.as_deref(), Some("question"));
+    assert_eq!(t.is_final, Some(true));
+    assert!(!t.text.is_empty() && t.confirm_id.is_none() && t.audio_seq.is_none() && t.options.is_none());
+}
+
+#[test]
 fn takeover_questions_decode_without_approval_or_options() {
     use freefall_client_core::protocol::BrainEvent;
 
