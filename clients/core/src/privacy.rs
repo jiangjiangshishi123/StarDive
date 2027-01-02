@@ -70,6 +70,11 @@ pub trait ProcessProbe {
     fn frontmost(&self) -> Option<Option<TargetBinding>> {
         None
     }
+    /// Local-only window and focused-control evidence on the shared display.
+    /// Never include pixels, text or field values. Unsupported backends cannot renew a question.
+    fn question_focus_stamp(&self, _target: TargetBinding) -> Option<Vec<u8>> {
+        None
+    }
     /// Process instance owning the visible top-level window at global physical `(x, y)`.
     /// `None` means unsupported; `Some(None)` means no readable owner at that point.
     fn process_at(&self, _x: i32, _y: i32) -> Option<Option<TargetBinding>> {

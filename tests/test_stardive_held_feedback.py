@@ -326,7 +326,9 @@ def test_second_hold_during_recovery_fails_immediately_without_accepting_later_g
     asyncio.run(run())
 
 
-def test_takeover_during_recovery_wait_cancels_cleanly_without_error_transcript_or_resend():
+@pytest.mark.parametrize("reason", [None, "explicit_stop", "user_takeover"])
+@pytest.mark.parametrize("socket", ["owned", "unopened", "successor"])
+def test_takeover_during_recovery_wait_cancels_cleanly_without_error_transcript_or_resend(reason, socket):
     async def run():
         client = Client("success")
         s = client.session
@@ -338,33 +340,46 @@ def test_takeover_during_recovery_wait_cancels_cleanly_without_error_transcript_
             await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "secure"}}))
             await s.receive(json.dumps({"type": "client.state", "data": {}}))
 
+            # Duplex defers opening until the first turn. Explicitly arrange
+            # ownership before the wait and exercise a successor arriving during it.
+            if socket == "owned":
+                await adapter.open("synthetic")
+            else:
+                adapter._ws = None
+            entered = asyncio.Event()
+            wait_for = s.ring.wait_for
+
+            async def waiting(*args, **kwargs):
+                entered.set()
+                return await wait_for(*args, **kwargs)
+
+            s.ring.wait_for = waiting
             agent._queue.put_nowait(("utterance", (bytes(640), False)))
             async with asyncio.timeout(2):
-                while agent.turn is None:
-                    await asyncio.sleep(0)
-                await asyncio.sleep(0.02)
+                await entered.wait()
+                successor = SimpleNamespace() if socket == "successor" else None
+                if successor is not None:
+                    adapter._ws = successor
+                data = {"scope": "user-input", "cmd_ids": [], "released": []}
+                if reason is not None:
+                    data["reason"] = reason
                 started = time.monotonic()
-                await s.receive(
-                    json.dumps(
-                        {
-                            "type": "computer.input.nack",
-                            "data": {"scope": "user-input", "cmd_ids": []},
-                        }
-                    )
-                )
+                await s.receive(json.dumps({"type": "computer.input.nack", "data": data}))
                 await asyncio.gather(agent.turn, return_exceptions=True)
                 elapsed = time.monotonic() - started
 
             # Even if a fresh frame arrives right after takeover, the cancelled request must not resend.
             client.frame(2)
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
 
             assert elapsed < 0.5
             assert adapter.calls == []
-            assert adapter.closes >= 1
+            assert adapter._ws is successor
+            assert adapter.closes == adapter.aborts == int(socket == "owned")
             assert client.commands == []
             assert client.answers == []
-            assert adapter.aborts == 1
+            assert agent._interrupt_reason == ("user_takeover" if reason == "user_takeover" else "cancel_tools")
+            assert s._resume_watchdog is None
             assert agent.stats["takeovers"] == 1
             assert agent._queue.empty()
             assert not s.pending and not s.acting

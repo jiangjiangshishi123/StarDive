@@ -73,12 +73,40 @@ def matches_option(text: str, options: Sequence[str]) -> bool:
     return len(slots) == 1 and 1 <= slots.pop() <= len(labels)
 
 
+def named_focus(state: dict) -> bool:
+    """A receipt alone can never fill a gap in a client focus report."""
+    app = state.get("frontmost_app")
+    focus = state.get("ax_focus")
+    if not isinstance(focus, dict) or focus.keys() - {"role", "title", "context", "after_cmd"}:
+        return False
+    required = (state.get("frontmost_bundle"), focus.get("role"), focus.get("title"))
+    return (
+        all(isinstance(value, str) and value.strip() for value in required)
+        and (app is None or (isinstance(app, str) and bool(app.strip())))
+        and all(isinstance(focus[key], str) and focus[key].strip() for key in ("context", "after_cmd") if key in focus)
+    )
+
+
+def independent_instruction(text: str) -> bool:
+    words = _normalized(text)
+    return bool(
+        words
+        and not _SELECT.match(words)
+        and (
+            _NEW_REQUEST.match(words)
+            or has_desktop_action_intent(words)
+            or is_readonly_intent(words)
+            or is_self_quit_intent(words)
+        )
+    )
+
+
 def focus_identity(state: dict) -> tuple:
     """Ignore receipt metadata only when the app and named field can still be compared."""
     bundle = state.get("frontmost_bundle")
     focus = state.get("ax_focus")
     if isinstance(focus, dict):
-        named = all(isinstance(v, str) and v.strip() for v in (bundle, focus.get("role"), focus.get("title")))
+        named = named_focus(state)
         focus = tuple(sorted((key, value) for key, value in focus.items() if not named or key != "after_cmd"))
     return bundle, state.get("frontmost_app"), focus
 
@@ -100,14 +128,10 @@ class Clarification:
         return sum(_normalized(label) in words for label in options) > 1
 
     def independent_request(self, text: str, options: Sequence[str]) -> bool:
-        words = _normalized(text)
-        if not words or _SELECT.match(words) or is_choice_reply(text, self.choices) or self.ambiguous(text, options):
-            return False
-        return bool(
-            _NEW_REQUEST.match(words)
-            or has_desktop_action_intent(words)
-            or is_readonly_intent(words)
-            or is_self_quit_intent(words)
+        return (
+            not is_choice_reply(text, self.choices)
+            and not self.ambiguous(text, options)
+            and independent_instruction(text)
         )
 
     def accepts(self, text: str, options: Sequence[str], *, started_at: float | None, now: float) -> bool:

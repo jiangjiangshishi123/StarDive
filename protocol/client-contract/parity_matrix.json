@@ -51,6 +51,26 @@
       }
     },
     {
+      "id": "CAP-DIAG-02",
+      "area": "lifecycle",
+      "rule": "R-TIME-13",
+      "summary": "One optional local record per accepted new realtime connection, with four monotonic durations only. Warm reconfiguration, reuse and failed or superseded handshakes produce no new record.",
+      "brain": {
+        "code": ["src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_realtime_connection_phases.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/DiagnosticReport.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/bridge.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_agent_trace.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-PRIM-01",
       "area": "primitives",
       "rule": "R-PLAN-03",
@@ -174,20 +194,20 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, and symmetric live-streaming tipping/gifting & virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions (余额 450 钻石/理性消费/打赏记录/免费赠送/已送出/消费明细) plus sensitive_intent generic/empty fail-closed confirm_handoff. Typed and spoken replies must identify one current option. Preserve read-only and sensitive intent through follow-up questions. Selection grants no approval. Recheck focus independently of after_cmd, discard unclaimed predictions and separate question expiry from completed-goal cleanup.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, and symmetric live-streaming tipping/gifting & virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions (余额 450 钻石/理性消费/打赏记录/免费赠送/已送出/消费明细) plus sensitive_intent generic/empty fail-closed confirm_handoff. Typed and spoken replies must identify one current option. Preserve read-only and sensitive intent through follow-up questions. Selection grants no approval. Recheck focus independently of after_cmd, discard unclaimed predictions and separate question expiry from completed-goal cleanup. Pending choices use 600 ms duplex arbitration. A new question owns its digits and abandonment releases only its own ordinary goal. Only a verified local focus refresh before TTL may continue the binding. Lost focus or foreground changes require a new request.",
       "brain": {
         "code": ["src/freefall/server/action_approval.py", "src/freefall/live/clarification.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/server/session.py", "src/freefall/stardive/arbiter.py", "src/freefall/stardive/fast_lane.py"],
-        "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py", "tests/test_qwen_clarification.py", "tests/test_fastbrain_f0_contract.py"]
+        "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py", "tests/test_qwen_clarification.py", "tests/test_ws_reconnect_memory.py", "tests/test_fastbrain_f0_contract.py"]
       },
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "code": ["app/Sources/FreefallClient/LocalAXGuard.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/windows/src/win/ax_guard.rs"],
-        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs", "clients/core/src/ax_guard.rs"]
+        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/core/src/session/clarification.rs", "clients/core/src/privacy.rs", "clients/windows/src/win/probe.rs", "clients/windows/src/win/review.rs", "clients/windows/src/win/ax_guard.rs"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/src/session/feature_tests.rs", "clients/core/tests/session_fake.rs", "clients/core/src/ax_guard.rs"]
       }
     },
     {
@@ -492,15 +512,21 @@
       "id": "CAP-UX-06",
       "area": "ux",
       "rule": "R-PROD-20",
-      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved.",
+      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved. During unresolved speech, only complete draw_label and bare clear may update the temporary overlay without authorizing input. On failure only the current owner may retract its still-visible temporary label.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/stardive/dsl.py"],
+        "tests": ["tests/test_live_speech_ink.py", "tests/test_fastbrain_speech_hold_bounds.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": [
+          "app/Sources/FreefallClient/ClientSession.swift",
           "app/Sources/FreefallClient/UI/Overlay.swift",
           "app/Sources/FreefallClient/UI/BuddyModel.swift",
           "app/Sources/FreefallApp/SettingsView.swift"
         ],
         "tests": [
+          "app/Tests/FreefallCoreTests/ClientContractTests.swift",
           "app/Tests/FreefallClientTests/PointerDispatchTests.swift",
           "app/Tests/FreefallClientTests/DrawClientTests.swift"
         ]
@@ -508,11 +534,13 @@
       "windows": {
         "status": "implemented",
         "code": [
+          "clients/core/src/session.rs",
           "clients/windows-app/src-tauri/src/session_host.rs",
           "clients/windows-app/ui/app.js",
           "clients/windows-app/ui/index.html"
         ],
         "tests": [
+          "clients/core/tests/client_contract.rs",
           "clients/windows-app/tests/settings.cjs",
           "tests/test_windows_parity_frontend_ux.py",
           "tests/test_client_contract.py"
@@ -523,20 +551,20 @@
       "id": "CAP-PROTO-04",
       "area": "protocol",
       "rule": "R-TAKE-24",
-      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with fail-closed missing-reason semantics so explicit stops never auto-resume after a 2s idle window.",
+      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with explicit stop precedence, fresh read-only scene checks after 2s idle, and run-bound clarification via say or live.transcript without approval. A running read-only job owns its errors and cancellation. Typed and final spoken replies require a fresh target, even after an affirmative.",
       "brain": {
-        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py"],
-        "tests": ["tests/test_agent_os_v2.py"]
+        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py", "src/freefall/stardive/intent.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
+        "tests": ["tests/test_agent_os_v2.py", "tests/test_takeover_resume.py", "tests/test_takeover_handoff.py"]
       },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/core/src/session.rs", "clients/core/src/cursor_aura.rs"],
-        "tests": ["clients/core/tests/spec.rs", "clients/core/src/cursor_aura.rs"]
+        "tests": ["clients/core/tests/spec.rs", "clients/core/tests/client_contract.rs", "clients/core/src/cursor_aura.rs"]
       }
     },
     {

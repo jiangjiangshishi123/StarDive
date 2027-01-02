@@ -328,6 +328,11 @@ impl ProcessProbe for WinProbe {
         Some(frontmost())
     }
 
+    fn question_focus_stamp(&self, target: TargetBinding) -> Option<Vec<u8>> {
+        let spec = self.display_spec.as_ref().filter(|s| !s.trim().is_empty())?;
+        super::review::question_focus(target, spec.clone())
+    }
+
     fn process_at(&self, x: i32, y: i32) -> Option<Option<TargetBinding>> {
         if let Some(spec) = self.display_spec.as_deref()
             && super::input::selected_monitor_for(HWND::default(), Some(POINT { x, y }), Some(spec)).is_none()

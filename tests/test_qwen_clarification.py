@@ -741,3 +741,319 @@ def test_native_stop_and_idle_filler_do_not_rearm_a_choice(monkeypatch, transcri
             assert (len(ws.commands), adapter.idx) == before[:2]
 
     asyncio.run(run())
+
+
+_CHOICE_CASES = json.loads(_FIXTURE.with_name("clarification_cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("channel", ["text", "voice", "muted"])
+@pytest.mark.parametrize("case", _CHOICE_CASES["cases"], ids=lambda c: c["id"])
+def test_focus_evidence_stays_continuous_through_reply(monkeypatch, case, channel):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK], platform="windows", muted=channel == "muted", review=True) as (
+            a,
+            ws,
+            adapter,
+        ):
+
+            async def state(key):
+                await a.s.receive(json.dumps({"type": "client.state", "data": _CHOICE_CASES["states"][key]}))
+
+            await state("original")
+            await _turn(a, _DELETE, channel)
+            for key in case["observations"]:
+                await state(key)
+            await _turn(a, "就甲组吧", channel)
+            assert not any(c.get("confirm_token") for c in ws.commands)
+            if case["continue"]:
+                assert len(ws.commands) == 1 and ws.commands[0]["sensitive_intent"]
+                assert a._pending_confirm
+            else:
+                assert adapter.idx == 1 and not ws.commands and not a._pending_confirm
+                assert "重新" in ws.answers[-1]["text"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "focus",
+    [
+        None,
+        {},
+        {"role": "field", "title": "   "},
+        {"role": "", "title": "Page"},
+        {"role": "field", "title": 7},
+        {"role": "field", "title": "Page", "context": False},
+        {"role": "field", "title": "Page", "after_cmd": 7},
+        {"role": "field", "title": "Page", "unknown": "extra"},
+    ],
+)
+def test_repeated_incomplete_client_state_is_not_a_refresh(monkeypatch, focus):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK], platform="windows", review=True) as (a, ws, adapter):
+            state = dict(_CHOICE_CASES["states"]["missing"])
+            if focus is not None:
+                state["ax_focus"] = focus
+            raw = json.dumps({"type": "client.state", "data": state})
+            await a.s.receive(raw)
+            await _turn(a, _DELETE)
+            await a.s.receive(raw)
+            await _turn(a, "乙组")
+            assert not ws.commands and adapter.idx == 1 and not a._pending_confirm
+            assert "重新" in ws.answers[-1]["text"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("channel", ["text", "voice", "muted"])
+@pytest.mark.parametrize("original", [_READ, _DELETE])
+def test_new_free_form_question_owns_literal_numeric_labels(monkeypatch, platform, channel, original):
+    async def run():
+        index = int(channel == "voice")
+        prompt = _CHOICE_CASES["questions"][index]["data"]
+        followup = _CHOICE_CASES["followups"][index]["data"]
+        ask = "ask " + " | ".join([prompt["text"], *prompt["options"]])
+        async with _session(
+            monkeypatch,
+            [ask, "ask " + followup["text"], _CLICK, "done ok"],
+            platform=platform,
+            muted=channel == "muted",
+            review=True,
+        ) as (a, ws, adapter):
+            await _turn(a, original, channel)
+            await _turn(a, "1", channel)
+            assert a._awaiting_ask_reply and a._clarification and not a._pending_ask_options
+            assert not a._retired_options and a._question_expired_at is None
+            assert not any(a._stale_choice(str(i)) for i in range(100))
+            await _turn(a, "2", channel)
+            assert adapter.idx >= 3 and not a._awaiting_ask_reply
+            if original == _DELETE:
+                assert len(ws.commands) == 1 and ws.commands[0]["sensitive_intent"]
+                assert a._pending_confirm and not ws.commands[0].get("confirm_token")
+                assert _DELETE not in "".join(adapter.seen_texts[1:])
+            else:
+                assert not ws.commands and a.stats["readonly_blocks"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["new", "expired_new", "revoke", "expired_revoke", "replacement"])
+def test_new_request_or_revocation_forgets_old_choices(monkeypatch, end):
+    async def run():
+        later = "ask 哪个分组？ | 东 | 西" if end == "replacement" else "done 新任务"
+        async with _session(monkeypatch, ["ask 选哪一组？ | 1 | 2", later]) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            if end.startswith("expired"):
+                a._expire_question(a._clarification)
+                assert a._question_expired_at is not None
+            if end.endswith("revoke"):
+                a.revoke_memory()
+            elif end == "replacement":
+                await _turn(a, "1")
+                assert a._pending_ask_options == ["东", "西"]
+            else:
+                await _turn(a, "帮我查询下一份资料")
+                assert adapter.idx == 2
+            assert not ws.commands and not a._retired_options and a._retired_until == 0
+            assert a._question_expired_at is None and not a._stale_choice("1")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("noise", ["嗯", "啊", "停"])
+def test_native_filler_keeps_free_form_question_and_stop_wins(monkeypatch, noise):
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    async def run():
+        async with _session(monkeypatch, [_ASK, "ask 请说页码", _CLICK], review=True) as (a, ws, adapter):
+            await _turn(a, _DELETE)
+            await _turn(a, "甲组")
+            question = a._clarification
+            deadline = a._choice_expiry
+            before = len(ws.answers)
+            native = NativeVoiceTurn(
+                authority=a._capture_authority(),
+                key=(1, "1"),
+                onset_ts=time.monotonic(),
+                barge_in=False,
+                transcript=noise,
+                raw_frame=a.s.ring.newest(),
+            )
+            await a._run_utterance(bytes(640), native_vad_turn=native)
+            assert native.cancel_event.is_set() and not a._busy and not ws.commands and adapter.idx == 2
+            if noise == "停":
+                assert deadline.cancelled() and a._clarification is None and not a._awaiting_ask_reply
+                assert ws.answers[-1]["text"] == "已停止"
+                return
+            assert a._clarification is question and question.turn == a.stats["turns"]
+            assert a._awaiting_ask_reply and a._choice_expiry is deadline and not deadline.cancelled()
+            assert len(ws.answers) == before
+            await _turn(a, "42")
+            assert len(ws.commands) == 1 and ws.commands[0]["sensitive_intent"] and a._pending_confirm
+            assert "confirm_token" not in ws.commands[0]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("pending", [True, False])
+def test_duplex_speech_wait_only_expands_for_a_pending_question(monkeypatch, platform, pending):
+    from freefall.live import qwen_duplex
+    from test_fastbrain_full_duplex_e2e import SILENCE, _Peer, _Turn, live, until
+    from test_qwen_native_vad import _RecordingClient
+
+    async def run():
+        brain_host.as_brain_host(monkeypatch, platform)
+        client = _RecordingClient()
+        client.session.owner, client.session.platform = True, platform
+        client.session.capabilities.add("seed.direct")
+        peer = _Peer([_Turn(_ASK), _Turn(_CLICK), _Turn("done ok")] if pending else [_Turn("done ok")])
+        async with live(monkeypatch, [peer], client=client) as (a, _, mic, _):
+            if pending:
+                assert a.submit_text(_DELETE)
+                await until(lambda: a.turn is not None and a.turn.done())
+                assert a._clarification is not None
+            before = a.turn
+            release = asyncio.Event()
+            waits = []
+            original = qwen_duplex._await_probe_bounded
+
+            async def wait(task, timeout_s):
+                waits.append(timeout_s)
+                release.set()
+                return await original(task, timeout_s)
+
+            async def transcribe(pcm, rate):
+                await release.wait()
+                return "甲组" if pending else "解释这一页"
+
+            monkeypatch.setattr(qwen_duplex, "_await_probe_bounded", wait)
+            monkeypatch.setattr(mic, "transcribe", transcribe)
+            await mic.feed(12)
+            await mic.feed(30, SILENCE)
+            await until(lambda: a.turn is not before and a.turn and a.turn.done())
+            assert waits == [0.6 if pending else 0.12]
+            if pending:
+                commands = [m["data"]["cmds"][0] for m in client.all_events if m["type"] == "computer.commands"]
+                assert len(commands) == 1 and commands[0]["sensitive_intent"] and "confirm_token" not in commands[0]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["untranscribed", "unknown", "cancel", "expired", "stop", "takeover"])
+def test_abandoned_question_releases_only_its_active_ordinary_goal(monkeypatch, end):
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"], review=True) as (a, ws, adapter):
+            original = "整理这份排期表"
+            await _turn(a, original)
+            assert a.context.active_primary_goal_text == original and a._clarification
+            if end == "stop":
+                a.cancel_tools()
+            elif end == "takeover":
+                await a.takeover("input")
+            elif end == "expired":
+                a._expire_question(a._clarification)
+            elif end == "cancel":
+                await _turn(a, "取消")
+            else:
+                await _turn(a, "" if end == "untranscribed" else "不太确定", "voice")
+                assert "重新说明" in ws.answers[-1]["text"]
+            assert a._clarification is None and not a._pending_ask_options
+            assert not a._has_resumable_goal() and not a.context._voice_goal
+            assert original not in a.context.build_recovery_packet()
+            await a.context.writes.join()
+            assert not a.context.store.list_tasks(prefix=a.context._prefix)
+            assert not ws.commands and adapter.idx == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", ["done", "paused", "replaced", "same_text", "confirmation"])
+def test_abandoned_question_cannot_release_an_unrelated_goal(monkeypatch, status):
+    from freefall.live.qwen_direct import _PendingConfirm
+    from freefall.stardive.dsl import ActionCommand
+
+    async def run():
+        async with _session(monkeypatch, [_ASK, _CLICK, "done ok"], review=True) as (a, ws, adapter):
+            original = "整理这份排期表"
+            await _turn(a, original)
+            assert a.context.active_primary_goal_text == original and a._clarification
+            if status == "confirmation":
+                a._pending_confirm = _PendingConfirm(
+                    "other", "确认", ActionCommand("press", {}, raw="press x"), "press x", "drive", True, original
+                )
+            elif status in {"replaced", "same_text"}:
+                replacement = "整理另一份计划" if status == "replaced" else original
+                a.context.record_user_intent(
+                    replacement, step_id=a.context.primary_goal.step_id, force_new_goal=True, persist=False
+                )
+            else:
+                a.context.set_primary_goal_status(status, persist=False)
+            owner = a.context.primary_goal
+            pending = a._pending_confirm
+            await _turn(a, "甲组" if status in {"replaced", "same_text"} else "", "voice")
+            assert not ws.commands and adapter.idx == 1 and not a._clarification
+            assert a.context.primary_goal is owner and a._pending_confirm is pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["takeover", "expiry", "revoke", "pause", "clear_off", "clear_on"])
+@pytest.mark.parametrize("channel", ["text", "voice", "muted"])
+def test_late_free_form_answer_never_becomes_an_unbound_task(monkeypatch, end, channel):
+    async def run():
+        async with _session(monkeypatch, [_ASK, "ask 请说页码", "done 好"], muted=channel == "muted") as (
+            a,
+            ws,
+            adapter,
+        ):
+            await _turn(a, _DELETE, channel)
+            await _turn(a, "甲组", channel)
+            if end == "takeover":
+                await a.takeover("input")
+            elif end == "expiry":
+                a._expire_question(a._clarification)
+            elif end == "revoke":
+                a.revoke_memory()
+            else:
+                a.s.set_memory("", enabled=end == "clear_on", clear=end != "pause")
+            a._cancel_event.clear()
+            await _turn(a, "42", channel)
+            assert "重新" in ws.answers[-1]["text"] and adapter.idx == 2 and not ws.commands
+            if end == "revoke":
+                # Direct revocation invalidates the agent. Session normally
+                # selects a new binding before the next independent request.
+                a.s.set_memory("", enabled=False)
+                a._cancel_event.clear()
+            await _turn(a, "解释这个页面", channel)
+            assert adapter.idx == 3 and not ws.commands and not a._pending_confirm
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["lost", "cancelled", "expired"])
+def test_question_does_not_retire_a_replacement_voice_pin(monkeypatch, end):
+    from test_fastbrain_full_duplex_e2e import _Peer, _Turn, live, until
+
+    async def run():
+        old = _Peer([_Turn(_ASK)])
+        async with live(monkeypatch, [old]) as (a, client, _, _):
+            assert a.submit_text("整理排期表")
+            await until(lambda: a.turn is not None and a.turn.done())
+            assert a._clarification and a.context.primary_goal
+            replacement = "整理一份新的笔记"
+            a.context.record_user_intent(replacement, force_new_goal=True, persist=False)
+            a.adapter._active_voice_goal = replacement
+            a.adapter._pinned_voice_transcript = replacement
+            if end == "expired":
+                a._expire_question(a._clarification)
+            elif end == "cancelled":
+                await _turn(a, "取消")
+            else:
+                await _turn(a, "", "voice")
+            assert not client.commands and not a._clarification
+            assert a.context.active_primary_goal_text == replacement
+            assert a.adapter._active_voice_goal == a.adapter._pinned_voice_transcript == replacement
+
+    asyncio.run(run())
