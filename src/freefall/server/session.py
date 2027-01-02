@@ -87,6 +87,7 @@ from freefall.stardive.agent_os.takeover_resume import (
     parse_nack_reason,
 )
 from freefall.stardive.intent import is_readonly_intent, is_self_quit_intent
+from freefall.stardive.uncertain_input import UncertainInput
 
 _log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
@@ -874,6 +875,7 @@ class Session:
         )
         self._last_human_pointer = None
         self.takeover_resume = TakeoverResumeController()
+        self.uncertain_input = UncertainInput()
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self.roi_ring = FrameRing(4)
@@ -3289,6 +3291,7 @@ class Session:
             # startup and any late cleanup must leave a newer yield intact.
             return
         if reason is not None:
+            self.uncertain_input.reset()
             self.takeover_resume.on_interrupt(reason)
         elif self.takeover_resume.mode != "stopped" and (
             self._yielded_resume_ctx is not None or self.takeover_resume.mode in ("yielding", "asking")
@@ -4049,6 +4052,7 @@ class Session:
             self.mark_user_task(t)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
+        self.uncertain_input.reset()
         self.current = t.id
         job = self.plan(b, t, routine)
         self.job = asyncio.create_task(job)
@@ -4453,6 +4457,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
+        self.uncertain_input.reset()
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         if self._readonly_resume.get() is not None:
@@ -5254,6 +5259,8 @@ class Session:
             # A failed worker may have waited behind a restart. Only detach its own stream.
             if expected_agent is not None and self.live is not expected_agent:
                 return
+            if explicit and not keep_task:
+                self.uncertain_input.reset()
             if (
                 keep_task
                 and notify
@@ -5519,6 +5526,7 @@ class Session:
             raise ValueError("invalid answer")
         self.idle()
         self.validate_mode(self.mode)
+        self.uncertain_input.reset()
 
         async def run():
             result = []
@@ -5869,6 +5877,7 @@ class Session:
                     mode = self.validate_mode(args["mode"])
                     self.idle()
                     if mode != self.mode:
+                        self.uncertain_input.reset()
                         self.cancel_yield_resume()
                     if mode != self.mode and isinstance(self.live, (ArkConversation, SeedRealtimeAgent)):
                         await self.live_stop()

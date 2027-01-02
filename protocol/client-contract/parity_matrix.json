@@ -19,6 +19,26 @@
       }
     },
     {
+      "id": "CAP-RECEIPT-01",
+      "area": "safety",
+      "rule": "R-RCPT-10",
+      "summary": "After a missing ordinary Live click or typing receipt, the shared brain asks the same owner to check the result before resuming. A bare request to continue never triggers another input, approval, model request or frame request.",
+      "brain": {
+        "code": ["src/freefall/stardive/uncertain_input.py", "src/freefall/live/qwen_direct.py", "src/freefall/server/session.py", "src/freefall/server/dispatch.py"],
+        "tests": ["tests/test_uncertain_input.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallCore/Protocol.swift"],
+        "tests": ["tests/test_uncertain_input.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/brain.rs", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["tests/test_uncertain_input.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-PROTO-02",
       "area": "protocol",
       "rule": "R-SESS-01",

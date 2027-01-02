@@ -27,6 +27,7 @@ Run the three contract test suites directly from the repo root:
 | `file_fallback_cases.json` | No-action file claim after the existing correction budget, standalone task error and non-final Live notice (`CAP-FILE-01`) | Python (`test_qwen_file_fallback.py`), Swift and Rust (wire decode), macOS and Windows (completion counters and next answer) |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
+| `uncertain_input_cases.json` | Standalone resume phrases and questions after an unacknowledged Live click or text input (`R-RCPT-10`) | Python (session and wire events), Swift and Rust (question decoding) |
 | `takeover_resume_cases.json` | Initial and follow-up questions over text and Live, with no options or approval tokens | Python, Swift, Rust |
 | `keys_cases.json` | Key alias normalization & combo parsing (`press`, `hold`, `release`) | Python (`darwin` + `win32`), Swift, Rust |
 | `open_resolution.json` | Symmetric `CAP-OPEN-01` open target resolution fixtures (URL scheme/format validation, well-known & plain folder resolution, multi-ID app matching with `Identity` > `Localized` and fail-closed ties) | Python, Swift (`FreefallClientTests`), Rust (`freefall-windows` + `client_contract.rs`) |

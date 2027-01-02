@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .. import raixis_auth
 from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key
@@ -151,6 +151,7 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from ..stardive.uncertain_input import VERIFY_INPUT, UncertainInput, is_short_resume
 from freefall.stardive.agent_os.memory_scope import extract_ephemeral_session_constraint
 from freefall.stardive.agent_os.models import evidence_from_receipt
 from freefall.stardive.eou import is_abort_phrase
@@ -251,6 +252,9 @@ from . import spoken_decision
 from .agent import live_platform, offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
+
+if TYPE_CHECKING:
+    from ..server.dispatch import LiveStep
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -5954,6 +5958,7 @@ class QwenDirectLiveAgent:
             self.replay.detail("speech_skip", speech=speech, reason=reason)
 
     def _stop_pending_resume(self) -> None:
+        self._forget_uncertain_input()
         self._pending_silent_resume = False
         # Local stop decisions can finish before any transcript reaches the turn.
         if self.s.live is self and getattr(self.s, "awaiting_resume_reply", False):
@@ -6124,6 +6129,7 @@ class QwenDirectLiveAgent:
         """Invalidate the active generation before detaching the current socket."""
         self._cancel_ltm_distillation()
         self._memory_revoked = True
+        self._forget_uncertain_input()
         self._paused_voice_ask_goal = ""
         self.context._dialogue_enabled = False
         self.context.clear_dialogue_isolation()
@@ -6214,6 +6220,7 @@ class QwenDirectLiveAgent:
                     task.add_done_callback(self._revoke_tasks.discard)
 
     def record_takeover(self, scope: str) -> None:
+        self._forget_uncertain_input()
         self._last_takeover_scope = scope
         if scope != "input":
             self._voice_question = ""
@@ -6455,6 +6462,9 @@ class QwenDirectLiveAgent:
         return True
 
     def cancel_tools(self) -> list[asyncio.Task]:
+        # Retiring a socket to change input channels is not a user stop.
+        if not self._closed:
+            self._forget_uncertain_input()
         takeover_input = self._last_takeover_scope == "input"
         self._last_takeover_scope = ""
         if takeover_input and (self._in_readonly_slow_brain or self._in_background_slow_brain):
@@ -6758,7 +6768,8 @@ class QwenDirectLiveAgent:
             if self._begin_ai_pointer_move(cmd.verb, cmd.args, raw_frame):
                 began_ai_cmds.append(cmd)
         try:
-            results = await self.s.live_act(planned.lines, step=step) or []
+            single = planned.commands[0] if len(planned.commands) == 1 else None
+            results = await self._send_live_step(planned.lines, step, single) or []
             busy_rejected = any(isinstance(r, str) and r.startswith("busy:") for r in results)
         finally:
             self.stats["commands_dispatched"] += int(step.sent)
@@ -7104,6 +7115,8 @@ class QwenDirectLiveAgent:
                     if steered:
                         await self._emit_reply("已收到补充要求，会融入当前作品继续制作。", text_input=True)
                         return
+        if await self._intercept_uncertain_resume(cleaned, text_input=True):
+            return
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         turn_adapter = self.adapter
@@ -7698,6 +7711,86 @@ class QwenDirectLiveAgent:
     def _reset_replay_state(self) -> None:
         self._replay_lock.reset()
 
+    def _input_receipt_guard(self) -> UncertainInput | None:
+        if (getattr(self.s, "live", None) or getattr(self.s, "_qwen_text_agent", None)) is self:
+            return getattr(self.s, "uncertain_input", None)
+        return None
+
+    async def _send_live_step(self, lines: list[str], step: LiveStep, single: Command | None) -> list[str]:
+        """Only the original sender may mark a missing receipt after the actual ACK wait."""
+        guard = self._input_receipt_guard() if single is not None and single.verb in ("click", "type") else None
+        origin = guard.origin(self.s) if guard is not None else None
+        results = await self.s.live_act(lines, step=step)
+        if (
+            guard is not None
+            and single is not None
+            and not self._closed
+            and not self._cancel_event.is_set()
+            and self._input_receipt_guard() is guard
+        ):
+            guard.record(self.s, origin, single, step)
+        return results
+
+    def _forget_uncertain_input(self) -> None:
+        guard = self._input_receipt_guard()
+        if guard is not None:
+            guard.reset()
+
+    async def _intercept_uncertain_resume(
+        self,
+        text: str,
+        *,
+        text_input: bool,
+        native: NativeVoiceTurn | None = None,
+        prestreamed: bool = False,
+    ) -> bool:
+        """Ask locally before a new model request, replay reset or consumption of speculative speech."""
+        guard = self._input_receipt_guard()
+        if guard is None or not text.strip() or (not text_input and is_filler_transcript(text)):
+            return False
+        if (
+            not guard.pending(self.s)
+            or self._checkpoint_paused
+            or self._takeover_paused
+            or self.s.awaiting_resume_reply
+            or self._pending_confirm is not None
+            or self.s._pending_confirms
+            or self._pending_ask_options
+            or self._awaiting_ask_reply
+            or not is_short_resume(text)
+        ):
+            guard.reset()
+            return False
+        try:
+            origin = guard.origin(self.s)
+            if native is not None and self.native_vad is not None:
+                await self.native_vad.abort_turn(native, "cancelled", preserve_goal=False)
+            elif prestreamed:
+                await self._retire_prestreamed_audio("cancelled")
+
+            def current() -> bool:
+                return (
+                    not self._closed
+                    and not self._cancel_event.is_set()
+                    and self._input_receipt_guard() is guard
+                    and origin == guard.origin(self.s)
+                )
+
+            # Clients settle a typed task at Working -> Listening. The intervening
+            # question must reach them before they decide whether it completed.
+            if not text_input and current():
+                await self.s.emit("live.activity", who="user", active=False)
+            if current():
+                await self.s.label("Working")
+            if current():
+                await self._emit_reply(VERIFY_INPUT, text_input=text_input, kind="question")
+            if current() and not self._has_queued_task():
+                await self.s.label("Listening")
+            return True
+        finally:
+            if self._active_turn is None or self._active_turn is asyncio.current_task():
+                self._busy = False
+
     async def _intercept_takeover_reply(
         self,
         text: str,
@@ -7752,6 +7845,7 @@ class QwenDirectLiveAgent:
         voiced_ms: int = 0,
     ) -> None:
         if stop and audio_pcm:
+            self._forget_uncertain_input()
             self._voice_question = ""
             self._pending_silent_resume = False
             if not self._closed and not self.s.stopping:
@@ -7770,6 +7864,13 @@ class QwenDirectLiveAgent:
             if await self._intercept_takeover_reply(
                 user_note if text_input else transcript,
                 started_at=utterance_started_at,
+                native=native_vad_turn,
+                prestreamed=prestreamed_audio,
+            ):
+                return
+            if await self._intercept_uncertain_resume(
+                user_note if text_input else transcript,
+                text_input=text_input,
                 native=native_vad_turn,
                 prestreamed=prestreamed_audio,
             ):
@@ -15978,7 +16079,9 @@ class QwenDirectLiveAgent:
                 if owner_native_turn is not None:
                     owner_native_turn.dispatch_pending = True
                 try:
-                    await self.s.live_act([line], step=step)
+                    # Combo steps already belong to their batch ledger.
+                    single = parsed if user_initiated and delivery_out is None else None
+                    await self._send_live_step([line], step, single)
                 finally:
                     self._dispatch_pending_count = max(0, self._dispatch_pending_count - 1)
                     if (

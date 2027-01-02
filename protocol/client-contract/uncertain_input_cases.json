@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "rule": "R-RCPT-10",
+  "resume": ["继续", "接着做上一项", "请继续执行", "resume", "keep going", "继续刚才的任务。"],
+  "questions": [
+    {
+      "type": "say", "id": "evt_missing_typed", "session": "s_test", "ts": 2.0,
+      "data": { "kind": "question", "text": "上一步没有收到回执，可能已经生效。请先核对结果，再告诉我下一步要做什么。" }
+    },
+    {
+      "type": "live.transcript", "id": "evt_missing_live", "session": "s_test", "ts": 2.0,
+      "data": { "role": "agent", "final": true, "kind": "question", "text": "上一步没有收到回执，可能已经生效。请先核对结果，再告诉我下一步要做什么。" }
+    }
+  ]
+}
