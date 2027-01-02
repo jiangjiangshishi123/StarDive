@@ -617,6 +617,33 @@ class SlowBrainHost:
             return False
         return bool(await self.engine.steer_task(run.task, instruction))
 
+    def revoke_active_sync(self) -> bool:
+        """Synchronous fail-closed stop when memory is revoked or suspended outside an async handler."""
+        run = self._active_run
+        if run is None:
+            return False
+        was_live = run.is_live
+        run.status = "interrupted"
+        run.milestone = "已停止"
+        run.updated_at = time.monotonic()
+        bridge = getattr(self.engine, "active_desktop_bridge", None)
+        if bridge is not None and hasattr(bridge, "revoke"):
+            try:
+                bridge.revoke()
+            except Exception:
+                pass
+        bg = run.asyncio_task
+        if bg is not None and not bg.done():
+            bg.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+            if hasattr(self.engine, "interrupt_task"):
+                loop.create_task(self.engine.interrupt_task(run.task))
+        except RuntimeError:
+            pass
+        self._active_run = None
+        return was_live
+
     async def cancel_active(self) -> bool:
         """Two-phase hard stop for any active or paused slow-brain run."""
         run = self._active_run

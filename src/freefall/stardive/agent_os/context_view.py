@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from freefall.stardive.agent_os.conversation import ConversationCoordinator
+from freefall.stardive.agent_os.memory_scope import summary_excerpt
 from freefall.stardive.agent_os.models import ArtifactRecord, MemoryRule, TaskRecord
 
 CODEX_USER_FACING_INSTRUCTIONS: str = (
@@ -198,7 +199,7 @@ class ContextViewBuilder:
                 )
             )
         if summary_md:
-            blocks.append("事项摘要：\n" + summary_md[:800])
+            blocks.append("事项摘要：\n" + summary_excerpt(summary_md, 800))
         if facts:
             blocks.append("实时事实与动作证据（以最新 seq 为准）：\n" + "\n".join(facts[-10:]))
         if task_deltas and latest_seq >= since_state_seq:
@@ -262,7 +263,7 @@ class ContextViewBuilder:
                 + "\n".join(f"- [{r.rule_key}] {r.value}" for r in rules)
             )
         if summary_md:
-            parts.append("事项背景：\n" + summary_md[:1200])
+            parts.append("事项背景：\n" + summary_excerpt(summary_md, 1200))
         if facts:
             parts.append("最新事实与证据：\n" + "\n".join(facts[-12:]))
         if art is not None:

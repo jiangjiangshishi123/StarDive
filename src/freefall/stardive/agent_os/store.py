@@ -1345,8 +1345,52 @@ class AgentOSStore:
                 shutil.rmtree(mdir, ignore_errors=True)
         return new_epoch
 
+    @staticmethod
+    def _atomic_remove_path(path: Path) -> bool:
+        """Atomically rename a file/directory out of active lookup paths before deleting it."""
+        if not path.exists() and not path.is_symlink():
+            return True
+        tomb = path.parent / f".purge-{uuid.uuid4().hex}-{path.name}"
+        try:
+            os.replace(path, tomb)
+            target = tomb
+        except OSError:
+            target = path
+        try:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return not path.exists()
+
+    def _cleanup_markdown_exports(self) -> bool:
+        """Crash-safe cleanup of `matters/`, `USER.md`, and any stale temp/tombstone files."""
+        if self.markdown_dir is None or not self.markdown_dir.exists():
+            return True
+        ok_matters = self._atomic_remove_path(self.markdown_dir / "matters")
+        ok_user = self._atomic_remove_path(self.markdown_dir / "USER.md")
+        try:
+            for leftover in list(self.markdown_dir.iterdir()):
+                if leftover.name.startswith(".purge-") or leftover.name.startswith("USER.md."):
+                    try:
+                        if leftover.is_dir() and not leftover.is_symlink():
+                            shutil.rmtree(leftover, ignore_errors=True)
+                        else:
+                            leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return ok_matters and ok_user
+
     def purge_all(self, *, purge_cold_store: bool = True) -> int:
-        """Crash-safe full memory purge across all Agent OS tables, Markdown exports, and ColdMemoryStore."""
+        """Crash-safe full memory purge across all Agent OS tables, Markdown exports, and ColdMemoryStore.
+
+        Keeps `pending_purge_epoch` armed until BOTH SQLite rows AND disk exports (`matters/`, `USER.md`)
+        are cleanly removed so a crash mid-purge never resurrects `USER.md` on the next launch.
+        """
         with self._lock, self.db:
             new_epoch = self._bump_privacy_epoch_locked()
             self.db.execute(
@@ -1365,22 +1409,15 @@ class AgentOSStore:
             ):
                 self.db.execute(f"DELETE FROM {tbl}")
             self.db.execute("DELETE FROM os_meta WHERE key = 'user_profile_enc'")
-            self.db.execute(
-                "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
-                "ON CONFLICT(key) DO UPDATE SET value = '0'"
-            )
-        if self.markdown_dir is not None:
-            matters_root = self.markdown_dir / "matters"
-            if matters_root.exists():
-                shutil.rmtree(matters_root, ignore_errors=True)
-            user_md = self.markdown_dir / "USER.md"
-            if user_md.exists():
-                try:
-                    user_md.unlink()
-                except OSError:
-                    pass
+        disk_clean = self._cleanup_markdown_exports()
         if purge_cold_store:
             self.cold_store.purge_scope("", vacuum=False)
+        if disk_clean:
+            with self._lock, self.db:
+                self.db.execute(
+                    "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '0'"
+                )
         return new_epoch
 
     # ------------------------------------------------------------------
@@ -1392,10 +1429,12 @@ class AgentOSStore:
             return None
         return self.markdown_dir / "USER.md"
 
-    def get_user_profile(self, *, import_markdown: bool = True) -> UserProfile:
-        """Read the user's lightweight role/domain/style profile, honoring privacy_epoch."""
+    def get_user_profile(self, *, import_markdown: bool = True, allow_history: bool = True) -> UserProfile:
+        """Read the user's lightweight role/domain/style profile, honoring privacy_epoch and session isolation."""
+        if not allow_history:
+            return UserProfile(privacy_epoch=self.privacy_epoch())
         if import_markdown:
-            self.import_edited_user_profile()
+            self.import_edited_user_profile(allow_history=allow_history)
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'user_profile_enc'").fetchone()
             epoch = self.privacy_epoch()
@@ -1474,8 +1513,11 @@ class AgentOSStore:
         if path is None:
             return None
         eff = profile if profile is not None else self.get_user_profile(import_markdown=False)
+        if eff.privacy_epoch != self.privacy_epoch():
+            return None
         lines = [
             "# 个人画像（USER.md）",
+            f"<!-- privacy_epoch: {eff.privacy_epoch} -->",
             "",
             f"- 身份：{eff.role_summary or '（未填写）'}",
             f"- 领域：{'、'.join(eff.work_domains) if eff.work_domains else '（未填写）'}",
@@ -1485,13 +1527,21 @@ class AgentOSStore:
         _atomic_write_text(path, "\n".join(lines))
         return path
 
-    def import_edited_user_profile(self) -> UserProfile | None:
+    def import_edited_user_profile(self, *, allow_history: bool = True) -> UserProfile | None:
+        if not allow_history:
+            return None
         path = self.user_profile_markdown_path()
         if path is None or not path.exists():
             return None
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
+            return None
+        cur_epoch = self.privacy_epoch()
+        epoch_match = re.search(r"<!--\s*privacy_epoch:\s*(\d+)\s*-->", text)
+        if epoch_match is not None and int(epoch_match.group(1)) < cur_epoch:
+            # Stale USER.md from before a memory purge must never resurrect erased profile data.
+            self._atomic_remove_path(path)
             return None
         role: str | None = None
         domains: list[str] | None = None

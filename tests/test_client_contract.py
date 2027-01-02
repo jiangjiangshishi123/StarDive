@@ -300,6 +300,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "timed_input_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
+        "voice_steering_cases.json",
         "platform_forks_allowlist.json",
         "pending_python.json",
         "pending_swift.json",
