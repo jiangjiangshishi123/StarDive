@@ -1277,6 +1277,13 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
         # The planner can activate another task or finish this one explicitly.
         if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
             tasks.done(request.id)
+        elif result.status == "unverified":
+            import sqlite3
+
+            try:
+                tasks.finish_unverified(request)
+            except sqlite3.Error:
+                out("Could not save the unverified status. The request may still appear in the task list.")
 
     # Release held input and stop capture before printing a potentially long report.
     await cleanup.aclose()

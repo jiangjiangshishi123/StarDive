@@ -96,6 +96,8 @@ class TaskStore:
             raise
         self.session = session
         self.next_id = next_id
+        self._summary_cursor = 0
+        self._unverified: set[int] = set()
 
     def _harden_db_files(self) -> None:
         """Probe sidecars on each write because journal mode can change after construction."""
@@ -178,6 +180,30 @@ class TaskStore:
         self._harden_db_files()
         return self.get(task_id)
 
+    def finish_unverified(self, request: Task) -> None:
+        """Park only the one-shot request created by this CLI invocation.
+
+        An overlapping invocation can already have moved it back to the queue.
+        Never withdraw a later activation, even one with the same title.
+        """
+        if not self.session or request.status != "active":
+            return
+        with self.db:
+            changed = self.db.execute(
+                """UPDATE tasks SET status='queued', updated=?
+                   WHERE id=? AND title=? AND status IN ('active','queued')
+                     AND (SELECT kind='task_add' AND session=?
+                          FROM history WHERE task_id=tasks.id
+                            AND kind IN ('task_add','task_activate','task_done','task_unverified')
+                          ORDER BY id DESC LIMIT 1)""",
+                (time.time(), request.id, request.title, self.session),
+            )
+            if changed.rowcount:
+                self._insert_history("task_unverified", "", request.id)
+                if self.db.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise sqlite3.IntegrityError("unverified task marker not saved")
+        self._harden_db_files()
+
     def get(self, task_id: int) -> Task | None:
         r = self.db.execute("SELECT id, title, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         return self._row(r) if r else None
@@ -255,5 +281,32 @@ class TaskStore:
         )
 
     def summary(self) -> str:
-        rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")
-        return "\n".join(f"#{task_id} [{status}] {title}" for task_id, title, status in rows) or "none"
+        # Read the task list and its history boundary in a single snapshot. The
+        # CLI shares the database across processes. Only fold new lifecycle
+        # events into the local set instead of rereading history on every step.
+        rows = self.db.execute(
+            """SELECT id, title, status, (SELECT COALESCE(MAX(id), 0) FROM history)
+               FROM tasks WHERE status!='done' ORDER BY id"""
+        ).fetchall()
+        if not rows:
+            return "none"
+        end = rows[0][3]
+        hidden = self._unverified
+        if end > self._summary_cursor:
+            hidden = hidden.copy()
+            for task_id, kind in self.db.execute(
+                """SELECT task_id, kind FROM history WHERE id>? AND id<=?
+                   AND kind IN ('task_unverified','task_activate') ORDER BY id""",
+                (self._summary_cursor, end),
+            ):
+                if kind == "task_unverified":
+                    hidden.add(task_id)
+                else:
+                    hidden.discard(task_id)
+            if not self.db.in_transaction:
+                self._unverified = hidden
+                self._summary_cursor = end
+        return (
+            "\n".join(f"#{task_id} [{status}] {title}" for task_id, title, status, _ in rows if task_id not in hidden)
+            or "none"
+        )

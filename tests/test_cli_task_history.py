@@ -30,6 +30,117 @@ def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
     return [call["messages"][-1].content for call in planner.calls]
 
 
+def test_unverified_cli_request_stays_local_until_explicit_reactivation(monkeypatch, tmp_path):
+    from freefall.act.quartz import RecordingBackend
+
+    _fake_capture(monkeypatch)
+    cfg = cli.Config(
+        provider="ollama:scripted",
+        decider="local",
+        data_dir=str(tmp_path),
+        runs_dir=str(tmp_path / "runs"),
+    )
+    monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
+    path = tmp_path / "tasks.sqlite"
+    for title in ("first draft", "second draft", "independent job"):
+        planner = FakeProvider(script='done "reported only"\n')
+        monkeypatch.setattr("freefall.providers.get_provider", lambda *_, model=planner: model)
+        assert cli.main(["run", "--yes-live", "--text", title]) == 1
+        (call,) = planner.calls
+        prompt = call["messages"][-1].content
+        assert f"[active] {title}" in prompt
+        with closing(TaskStore(path)) as store:
+            assert store.active() is None
+            assert store.summary() == "none"
+            assert all(t.status == "queued" and t.title not in prompt for t in store.list() if t.title != title)
+            assert store.db.execute(
+                "SELECT task_id, text FROM history WHERE kind='task_unverified' ORDER BY id"
+            ).fetchall() == [(t.id, "") for t in store.list()]
+    with closing(TaskStore(path)) as store:
+        store.activate(1)
+        assert store.summary() == "#1 [active] first draft"
+        store.add("later", activate=True)
+        assert store.summary() == "#1 [queued] first draft\n#4 [active] later"
+
+
+@pytest.mark.parametrize("takeover", ["other_request", "reactivate", "revision", "finish"])
+def test_late_unverified_result_cannot_retire_the_new_owner(tmp_path, takeover):
+    path = tmp_path / "tasks.sqlite"
+    with closing(TaskStore(path, session="first")) as first, closing(TaskStore(path, session="second")) as second:
+        original = first.add("old", activate=True)
+        pending = first.add("intentionally queued")
+        first.note("retain this note", original.id)
+        if takeover == "other_request":
+            second.add("new", activate=True)
+        elif takeover == "finish":
+            second.done(original.id)
+        else:
+            second.activate(original.id, revision="revised" if takeover == "revision" else None)
+        other = second.active()
+        first.finish_unverified(original)
+        assert other == second.active()
+        assert first.notes(original.id) == ["retain this note"]
+        assert f"#{pending.id} [queued] intentionally queued" in first.summary()
+        if takeover == "other_request":
+            assert "old" not in second.summary()
+            assert "#3 [active] new" in second.summary()
+        elif takeover == "finish":
+            assert first.get(original.id).status == "done"
+        else:
+            assert f"#1 [active] {other.title}" in first.summary()
+        assert first.db.execute("SELECT count(*) FROM history WHERE kind='task_unverified'").fetchone()[0] == int(
+            takeover == "other_request"
+        )
+
+
+@pytest.mark.parametrize("trigger", ["RAISE(ABORT, 'marker failed')", "RAISE(IGNORE)"])
+def test_unverified_marker_is_atomic_and_reactivation_survives_a_reopen(tmp_path, trigger):
+    path = tmp_path / "tasks.sqlite"
+    with closing(TaskStore(path, session="first")) as first, closing(TaskStore(path, session="second")) as second:
+        original = first.add("old", activate=True)
+        later = first.add("later")
+        assert "old" in second.summary()
+        second.finish_unverified(original)
+        first.finish_unverified(later)
+        assert first.active() == original and "later" in first.summary()
+        first.db.execute(f"""
+            CREATE TEMP TRIGGER reject_marker BEFORE INSERT ON history
+            WHEN NEW.kind='task_unverified' BEGIN SELECT {trigger}; END
+        """)
+        with pytest.raises(sqlite3.IntegrityError):
+            first.finish_unverified(original)
+        assert not first.db.in_transaction
+        assert second.active() == original and "old" in second.summary()
+        first.db.execute("DROP TRIGGER reject_marker")
+        first.finish_unverified(original)
+        first.finish_unverified(original)
+        assert first.summary() == second.summary() == "#2 [queued] later"
+        second.log("event", "unrelated", original.id)
+        assert "old" not in first.summary()
+        assert first.db.execute("SELECT count(*) FROM history WHERE kind='task_unverified'").fetchone() == (1,)
+        second.activate(original.id, revision="recover")
+        assert first.summary() == "#1 [active] recover\n#2 [queued] later"
+    with closing(TaskStore(path)) as again:
+        assert again.summary() == "#1 [active] recover\n#2 [queued] later"
+
+
+def test_unverified_summary_only_scans_new_history_after_first_read(tmp_path):
+    with closing(TaskStore(tmp_path / "tasks.sqlite", session="first")) as store:
+        old = store.add("retired", activate=True)
+        store.finish_unverified(old)
+        store.add("new", activate=True)
+        store.db.executemany(
+            "INSERT INTO history (task_id, session, kind, text, created) VALUES (1, 'first', 'event', '', ?)",
+            ((i,) for i in range(2000)),
+        )
+        store.db.commit()
+        assert store.summary() == "#2 [active] new"
+        store.log("event", "unrelated", old.id)
+        store.db.set_progress_handler(lambda: 1, 1000)
+        assert store.summary() == "#2 [active] new"
+
+
 def test_new_request_never_uses_the_previous_task_for_notes(monkeypatch, tmp_path):
     run_request(monkeypatch, tmp_path, "first job", 'note "blue sample"\ndone "finished"\n')
     prompts = run_request(monkeypatch, tmp_path, "second job", 'note "green sample"\ndone "finished"\n')
