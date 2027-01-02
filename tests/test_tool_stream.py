@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from freefall import raixis_auth
@@ -16,6 +19,7 @@ from freefall.config import (
     ConfigError,
     load_config,
 )
+from freefall.providers import _http
 from freefall.providers.base import ToolSpec
 from freefall.providers.tool_stream import (
     AgentMessage,
@@ -39,6 +43,51 @@ def _sample_tool() -> ToolSpec:
         description="Write a file in workspace",
         parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
     )
+
+
+@pytest.mark.parametrize("spec", [RAIXIS_STAR_SLOW_AUTO, RAIXIS_SEED])
+def test_raixis_responses_use_the_default_sse_reader(monkeypatch, spec):
+    """Keep the actual reader in the path so its keyword contract is exercised."""
+    vendor, model = spec.split(":", 1)
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"type":"response.output_text.delta","delta":"ready"}\n\n'
+                b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False) as http:
+            stream = Mock(wraps=http.stream)
+            monkeypatch.setattr(http, "stream", stream)
+            monkeypatch.setattr(_http, "client", lambda _: http)
+            client = ResponsesToolClient(vendor=vendor, model=model, config=Config(), token_loader=lambda: "offline")
+            events = [event async for event in client.stream_turn([AgentMessage("user", "Summarize the sample.")])]
+            assert len(requests) == 1 and requests[0].method == "POST"
+            assert json.loads(requests[0].content)["model"] == model
+            assert stream.call_count == 1 and stream.call_args.kwargs["follow_redirects"] is False
+            assert events == [TextDelta("ready"), TurnDone("stop")]
+
+    asyncio.run(run())
+
+
+def test_sse_reader_cannot_enable_redirects(monkeypatch):
+    def unexpected_client(_):
+        pytest.fail("An unsupported redirect option should fail before opening a client")
+
+    async def run():
+        monkeypatch.setattr(_http, "client", unexpected_client)
+        with pytest.raises(ValueError, match="redirects"):
+            await anext(_http.sse_json("https://example.invalid", headers={}, payload={}, follow_redirects=True))
+
+    asyncio.run(run())
 
 
 def test_responses_client_parses_text_reasoning_tool_call_and_routing_headers() -> None:
