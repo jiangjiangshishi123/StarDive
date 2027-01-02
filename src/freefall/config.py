@@ -33,6 +33,7 @@ RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
 RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 RAIXIS_QWEN4_35B_A3B = "raixis:qwen4-35b-a3b"
+RAIXIS_STAR_SLOW_AUTO = "raixis:star-slow-auto"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
 RAIXIS_STARDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
@@ -176,6 +177,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # to live_provider, and screen crops to the grounder/advisor_provider.
         "live_provider",
         "advisor_provider",
+        "slow_brain_provider",
         "bailian_workspace",
         "bailian_platform",
         "grounder",
@@ -373,6 +375,7 @@ class Config:
     # live mode (README: Live mode)
     live_provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")
     advisor_provider: str = ""
+    slow_brain_provider: str = ""
     grounder: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
     # Progress-driven autonomy guardrails for fast-brain live runs.
@@ -773,6 +776,12 @@ def load_config(
         named.add("advisor_provider")
     if isinstance(cfg.advisor_provider, str):
         cfg.advisor_provider = cfg.advisor_provider.strip()
+    slow_env = (os.environ.get("STARDIVE_SLOW_BRAIN_MODEL") or "").strip()
+    if slow_env:
+        cfg.slow_brain_provider = slow_env
+        named.add("slow_brain_provider")
+    if isinstance(cfg.slow_brain_provider, str):
+        cfg.slow_brain_provider = cfg.slow_brain_provider.strip()
     if overrides:
         named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     if app_provider and not (overrides or {}).get("provider"):

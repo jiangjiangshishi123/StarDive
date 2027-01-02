@@ -2550,3 +2550,53 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
         "clients/windows/src/uia.rs",
     ):
         assert rel in guard.CONTRACTED_EXACT, f"{rel} missing from CONTRACTED_EXACT"
+
+
+def test_cap_agentos_03_native_slow_brain_contract_and_config_guards():
+    """CAP-AGENTOS-03 / R-AGENTOS-03: Native slow-brain Harness, dual-edition routing config guards,
+    Sidecar host, Skill engine, and Personal Agent pre-flight alignment stay synced in contract & guard."""
+    import importlib.util
+
+    from freefall.config import CWD_CONFIG_UNTRUSTED, RAIXIS_STAR_SLOW_AUTO
+    from freefall.raixis_auth import is_raixis_slow_brain_provider
+
+    assert RAIXIS_STAR_SLOW_AUTO == "raixis:star-slow-auto"
+    assert "slow_brain_provider" in CWD_CONFIG_UNTRUSTED
+    assert is_raixis_slow_brain_provider(RAIXIS_STAR_SLOW_AUTO) is True
+    assert is_raixis_slow_brain_provider("deepseek:deepseek-chat") is False
+
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-AGENTOS-03" in caps_by_id, "parity_matrix.json missing CAP-AGENTOS-03"
+    cap = caps_by_id["CAP-AGENTOS-03"]
+    assert cap["rule"] == "R-AGENTOS-03"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    for rel in (
+        "src/freefall/providers/tool_stream.py",
+        "src/freefall/stardive/engines/host.py",
+        "src/freefall/stardive/engines/native/engine.py",
+    ):
+        assert rel in cap["brain"]["code"], f"{rel} missing from CAP-AGENTOS-03 brain.code"
+
+    doc = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for token in (
+        "CAP-AGENTOS-03",
+        "R-AGENTOS-03",
+        "NativeSlowBrainEngine",
+        "slow_brain_provider",
+        "raixis:star-slow-auto",
+        "SlowBrainHost",
+        "PreFlightAlignment",
+    ):
+        assert token in doc, f"{DOC_REL} missing {token!r}"
+
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_agentos_03", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert "src/freefall/providers/tool_stream.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/host.py" in guard.CONTRACTED_EXACT
+    assert "src/freefall/stardive/engines/native/" in guard.CONTRACTED_PREFIXES
+

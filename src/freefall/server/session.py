@@ -862,6 +862,7 @@ class Session:
         self.consolidator = None
         self.consolidator_scheduler = None
         self.slow_brain_engine = None
+        self.slow_brain_host = None
         self._codex_probe_result = None
         self._active_slow_brain_task = None
         self._resume_watchdog = None
@@ -3192,7 +3193,7 @@ class Session:
             DeepSeekMemoryConsolidator,
         )
         from freefall.stardive.agent_os.store import AgentOSStore
-        from freefall.stardive.engines.codex import CodexSlowBrainEngine
+        from freefall.stardive.engines import SlowBrainHost, create_slow_brain_engine
 
         if (
             self.coordinator is not None
@@ -3223,20 +3224,31 @@ class Session:
         if prev_matter:
             self.coordinator.set_current_matter(prev_matter)
         self.context_views = ContextViewBuilder(self.coordinator)
-        self.consolidator = DeepSeekMemoryConsolidator(self.agent_os_store)
+        self.consolidator = DeepSeekMemoryConsolidator(self.agent_os_store, config=self.cfg)
         self.consolidator_scheduler = AgentOSConsolidationScheduler(
             self.consolidator,
             is_idle=lambda: not self.stopping and self.job is None and self._active_slow_brain_task is None,
             is_enabled=lambda: bool(self.memory_on and not self._closed),
         )
-        self.slow_brain_engine = CodexSlowBrainEngine(
+        self.slow_brain_engine = create_slow_brain_engine(
             self.coordinator,
+            config=self.cfg,
             safety_gate=SafetyGate(risk_profile=resolve_risk_profile(self.cfg)),
         )
+        self.slow_brain_host = SlowBrainHost(
+            self.coordinator,
+            self.context_views,
+            self.slow_brain_engine,
+            config=self.cfg,
+        )
+        self.slow_brain_host.recover_interrupted_on_startup()
         from freefall.providers.chatgpt import find_codex
 
         codex_installed = bool(find_codex())
-        log(f"stardive agent_os ready safety_profile={resolve_risk_profile(self.cfg)} codex_installed={int(codex_installed)}")
+        log(
+            f"stardive agent_os ready engine={self.slow_brain_engine.engine_kind} "
+            f"safety_profile={resolve_risk_profile(self.cfg)} codex_installed={int(codex_installed)}"
+        )
         if start_scheduler:
             try:
                 loop = asyncio.get_running_loop()
@@ -3260,6 +3272,7 @@ class Session:
         self.context_views = None
         self.consolidator = None
         self.slow_brain_engine = None
+        self.slow_brain_host = None
 
     def cancel_yield_resume(self, *, reason: NackReason | None = None) -> None:
         """Invalidate the original run even when a cleanup or provider swallows cancellation."""
@@ -5554,6 +5567,9 @@ class Session:
                     tools = self.live.cancel_tools()
                 elif self._qwen_text_agent is not None:
                     tools = self._qwen_text_agent.cancel_tools()
+                if self.slow_brain_host is not None and self.slow_brain_host.active_run is not None:
+                    with suppress(Exception):
+                        await self.slow_brain_host.cancel_active()
                 if self.slow_brain_engine is not None and self._active_slow_brain_task is not None:
                     active_sb = self._active_slow_brain_task
                     with suppress(Exception):
