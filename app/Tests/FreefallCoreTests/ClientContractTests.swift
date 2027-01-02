@@ -819,6 +819,26 @@ struct ClientContractTests {
         let cases: [Case]
     }
 
+    @Test("Temporary Live labels respect the annotation epoch and clear only the overlay")
+    func liveTemporaryInk() throws {
+        struct Fixture: Decodable {
+            let events: [Envelope]
+            let interrupted_after_label: [String]
+        }
+        let fixture: Fixture = try Self.load("live_ink_cases.json")
+        #expect(fixture.interrupted_after_label == ["text", "clear"])
+        try #require(fixture.events.map(\.type) == [EventType.inkDraw, EventType.inkDraw])
+        let label = try fixture.events[0].payload(InkDraw.self)
+        #expect(label.shape == "text" && label.coord_space == "norm_1000")
+        #expect(label.frame_seq == 1 && label.params["text"]?.string == "这里")
+        let gate = FinalReviewGate()
+        #expect(gate.evaluateAnnotation(frameTs: label.frame_ts, epoch: label.epoch).isAllowed)
+        gate.recordInterrupt(at: 2)
+        #expect(!gate.evaluateAnnotation(frameTs: label.frame_ts, epoch: label.epoch).isAllowed)
+        let clear = try fixture.events[1].payload(InkDraw.self)
+        #expect(clear == InkDraw(shape: "clear", params: [:]))
+    }
+
     @Test("Swift structured ErrorEvent classification matches all shared error_feedback_cases.json fixtures")
     func swiftStructuredErrorFeedbackMatchesSharedContract() throws {
         let file = try Self.load("error_feedback_cases.json", as: ErrorFeedbackFile.self)
