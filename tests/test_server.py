@@ -1012,6 +1012,16 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     asyncio.run(run())
 
 
+def test_ws_operation_label_survives_a_parser_recursion_error(monkeypatch):
+    from freefall import server
+
+    def fail_parse(_message):
+        raise RecursionError
+
+    monkeypatch.setattr(server, "json", SimpleNamespace(loads=fail_parse))
+    assert server._safe_ws_op('{"type":"client.state"}') == "invalid_json"
+
+
 def test_malformed_media_does_not_end_session():
     async def run():
         async with client() as (ws, s):
